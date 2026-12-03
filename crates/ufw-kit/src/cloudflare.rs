@@ -10,7 +10,9 @@
 //! [`cloudflare_ssh_lockdown`] scopes inbound SSH to Cloudflare ranges plus
 //! caller-supplied admin CIDRs; [`cloudflare_proxy`] scopes 80/443 the same
 //! way. Both stamp managed comments under the `toride:` namespace so the
-//! rules are discoverable and removable as a group.
+//! rules are discoverable and removable as a group; every index segment in
+//! those comments is terminated with a trailing `:`, so a contains-based
+//! delete of one comment can never also match a wider index's comment.
 
 use std::path::Path;
 use std::time::Duration;
@@ -249,7 +251,9 @@ pub async fn fetch_cloudflare_ranges(
 ///
 /// Applying this preset without reaching SSH through Cloudflare (tunnel or
 /// Spectrum) or one of `admin` locks the operator out; the caller owns that
-/// policy and must refuse empty sources.
+/// policy and must refuse empty sources. Rule comments look like
+/// `toride:cf-ssh:cf4:<idx>:` (also `cf6`/`admin`), the terminated index
+/// keeping substring deletes scoped to one range.
 ///
 /// # Errors
 ///
@@ -267,19 +271,19 @@ pub fn cloudflare_ssh_lockdown(ranges: &CloudflareRanges, admin: &[IpNet]) -> Re
     for (idx, net) in ranges.v4.iter().enumerate() {
         rules.push(ssh_allow_from(
             net,
-            format!("{CF_SSH_COMMENT_PREFIX}cf4:{idx}"),
+            format!("{CF_SSH_COMMENT_PREFIX}cf4:{idx}:"),
         )?);
     }
     for (idx, net) in ranges.v6.iter().enumerate() {
         rules.push(ssh_allow_from(
             net,
-            format!("{CF_SSH_COMMENT_PREFIX}cf6:{idx}"),
+            format!("{CF_SSH_COMMENT_PREFIX}cf6:{idx}:"),
         )?);
     }
     for (idx, net) in admin.iter().enumerate() {
         rules.push(ssh_allow_from(
             net,
-            format!("{CF_SSH_COMMENT_PREFIX}admin:{idx}"),
+            format!("{CF_SSH_COMMENT_PREFIX}admin:{idx}:"),
         )?);
     }
 
@@ -299,7 +303,9 @@ pub fn cloudflare_ssh_lockdown(ranges: &CloudflareRanges, admin: &[IpNet]) -> Re
 /// HTTP (80/tcp) and HTTPS (443/tcp) allowed only from Cloudflare ranges.
 ///
 /// The origin behind this preset must sit behind Cloudflare's proxy; direct
-/// visitor IPs are dropped.
+/// visitor IPs are dropped. Rule comments look like
+/// `toride:cf-proxy:http:<idx>:` (also `https`), the terminated index
+/// keeping substring deletes scoped to one range.
 ///
 /// # Errors
 ///
@@ -315,12 +321,12 @@ pub fn cloudflare_proxy(ranges: &CloudflareRanges) -> Result<Preset> {
         rules.push(web_allow_from(
             net,
             80,
-            format!("{CF_PROXY_COMMENT_PREFIX}http:{idx}"),
+            format!("{CF_PROXY_COMMENT_PREFIX}http:{idx}:"),
         )?);
         rules.push(web_allow_from(
             net,
             443,
-            format!("{CF_PROXY_COMMENT_PREFIX}https:{idx}"),
+            format!("{CF_PROXY_COMMENT_PREFIX}https:{idx}:"),
         )?);
         idx += 1;
     }

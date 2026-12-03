@@ -97,6 +97,44 @@ fn ssh_lockdown_comments_are_unique_and_namespace_clean() {
     );
 }
 
+/// Deletes match comments by substring, so every managed comment's index
+/// segment must be terminated: an unterminated `cf4:1` would also match
+/// `cf4:10` and over-delete that range's rule group.
+#[test]
+fn lockdown_comments_do_not_collide_across_indices() {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    let mut admin = Vec::new();
+    for i in 0..12u32 {
+        v4.push(format!("10.{i}.0.0/16").parse::<IpNet>().unwrap());
+        v6.push(format!("2400:cb00:{i}::/48").parse::<IpNet>().unwrap());
+        admin.push(format!("203.0.113.{i}/32").parse::<IpNet>().unwrap());
+    }
+    let ranges = CloudflareRanges {
+        v4,
+        v6,
+        source: RangeSource::Live,
+    };
+    let preset = cloudflare_ssh_lockdown(&ranges, &admin).unwrap();
+
+    let comments: Vec<String> = preset
+        .rules
+        .iter()
+        .filter_map(|r| r.comment.clone())
+        .collect();
+    assert_eq!(comments[0], "toride:cf-ssh:cf4:0:");
+    assert_eq!(comments[12], "toride:cf-ssh:cf6:0:");
+    assert_eq!(comments[24], "toride:cf-ssh:admin:0:");
+    for a in &comments {
+        for b in &comments {
+            assert!(
+                a == b || !b.contains(a.as_str()),
+                "{a:?} must not match inside {b:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn proxy_preset_pairs_http_and_https_per_range() {
     let ranges = embedded_fallback();
@@ -117,6 +155,40 @@ fn proxy_preset_pairs_http_and_https_per_range() {
         .count();
     assert_eq!(port_80_rules, ranges.v4.len());
     assert_eq!(port_443_rules, ranges.v4.len());
+}
+
+/// Same substring-collision contract as the lockdown comments: with more
+/// than ten ranges, an unterminated `http:1` would also match `http:10`.
+#[test]
+fn proxy_comments_do_not_collide_across_indices() {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for i in 0..12u32 {
+        v4.push(format!("10.{i}.0.0/16").parse::<IpNet>().unwrap());
+        v6.push(format!("2400:cb00:{i}::/48").parse::<IpNet>().unwrap());
+    }
+    let ranges = CloudflareRanges {
+        v4,
+        v6,
+        source: RangeSource::Live,
+    };
+    let preset = cloudflare_proxy(&ranges).unwrap();
+
+    let comments: Vec<String> = preset
+        .rules
+        .iter()
+        .filter_map(|r| r.comment.clone())
+        .collect();
+    assert_eq!(comments[0], "toride:cf-proxy:http:0:");
+    assert_eq!(comments[1], "toride:cf-proxy:https:0:");
+    for a in &comments {
+        for b in &comments {
+            assert!(
+                a == b || !b.contains(a.as_str()),
+                "{a:?} must not match inside {b:?}"
+            );
+        }
+    }
 }
 
 #[test]

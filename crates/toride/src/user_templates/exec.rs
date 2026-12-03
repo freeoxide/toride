@@ -202,11 +202,12 @@ pub struct RollbackOutcome {
 
 /// Apply a validated template end to end: backup, wipe the template's
 /// managed firewall comments, install packages, ensure rules, write files,
-/// drive services, then persist the apply state. The state is persisted at
-/// every rollback-relevant boundary (after installs, after the firewall
-/// step, and after each service step), so a failure partway through leaves
-/// an accurate on-disk record of what already mutated instead of losing
-/// the apply to [`TemplateError::NoApplyState`] on rollback.
+/// then drive services. The apply state is persisted immediately after
+/// every rollback-relevant mutation — the package installs, backup
+/// creation, each ensured rule, each unit deploy, each service state
+/// change — so a failure partway through leaves an accurate on-disk record
+/// of what already mutated instead of losing the apply to
+/// [`TemplateError::NoApplyState`] on rollback.
 ///
 /// Package failures do not abort the apply (each failure lands in
 /// [`ApplyOutcome::packages_failed`]); a firewall or service failure does.
@@ -261,7 +262,6 @@ pub fn apply_template(
             &mut outcome,
             &mut state,
         )?;
-        persist_state(&state, paths)?;
     }
 
     for file in &template.files {
@@ -284,6 +284,7 @@ pub fn apply_template(
                 outcome
                     .service_actions
                     .push(format!("deployed {} (reload, enable, start)", svc.name));
+                persist_state(&state, paths)?;
             }
             apply_service_state(&manager, svc, &mut state, &mut outcome)?;
             persist_state(&state, paths)?;
@@ -299,7 +300,10 @@ pub fn apply_template(
 
 /// Apply one curated setup row: installs through the facade, hints through
 /// the `O_EXCL` writer, units through deploy, firewall ports through the
-/// sudo-wrapped client, manual steps reported.
+/// sudo-wrapped client, manual steps reported. The firewall portion records
+/// `templates-state/<row_id>.json` at every rollback-relevant boundary (see
+/// [`apply_template`]), so a firewall apply that fails partway — and the
+/// completed one — can be rolled back with [`rollback_template`].
 ///
 /// # Errors
 ///
@@ -476,11 +480,36 @@ pub fn apply_managed_firewall_rules(
     deps: &ExecDeps,
     paths: &ExecPaths,
 ) -> Result<(u32, Vec<String>, PathBuf), TemplateError> {
+    apply_managed_firewall_rules_with_progress(rules, wipe_prefixes, deps, paths, |_| Ok(()))
+}
+
+enum FirewallProgress<'a> {
+    Backup(&'a Path),
+    Ensured(&'a str),
+}
+
+/// [`apply_managed_firewall_rules`] with a callback fired right after each
+/// rollback-relevant mutation (backup created, rule ensured) so callers can
+/// record progress incrementally and a mid-apply failure still leaves the
+/// completed part on disk.
+///
+/// # Errors
+///
+/// [`TemplateError::Ufw`] when the backup, wipe, or any ensure fails;
+/// [`TemplateError`] verbatim when the callback fails.
+fn apply_managed_firewall_rules_with_progress(
+    rules: &[(String, RuleSpec)],
+    wipe_prefixes: &[String],
+    deps: &ExecDeps,
+    paths: &ExecPaths,
+    mut on_progress: impl FnMut(FirewallProgress<'_>) -> Result<(), TemplateError>,
+) -> Result<(u32, Vec<String>, PathBuf), TemplateError> {
     deps.ufw.find_ufw().map_err(TemplateError::from)?;
 
     let bundle = ufw_kit::backup::create_backup(&deps.ufw_paths).map_err(TemplateError::from)?;
     let backup_dir = paths.backup_dir.join(&bundle.timestamp);
     ufw_kit::backup::write_backup(&bundle, &backup_dir).map_err(TemplateError::from)?;
+    on_progress(FirewallProgress::Backup(&backup_dir))?;
 
     let mut wiped = 0u32;
     for prefix in wipe_prefixes {
@@ -491,9 +520,10 @@ pub fn apply_managed_firewall_rules(
     }
 
     let mut actions = Vec::with_capacity(rules.len());
-    for (_comment, spec) in rules {
+    for (comment, spec) in rules {
         let report = deps.ufw.ensure_rule(spec).map_err(TemplateError::from)?;
         actions.push(report.action);
+        on_progress(FirewallProgress::Ensured(comment))?;
     }
     Ok((wiped, actions, backup_dir))
 }
@@ -510,7 +540,18 @@ fn apply_firewall(
     let mut prefixes = Vec::with_capacity(extra_wipe_prefixes.len() + 1);
     prefixes.push(wipe_prefix.to_string());
     prefixes.extend(extra_wipe_prefixes.iter().map(|p| (*p).to_string()));
-    let (wiped, actions, backup_dir) = apply_managed_firewall_rules(rules, &prefixes, deps, paths)?;
+    let (wiped, actions, backup_dir) =
+        apply_managed_firewall_rules_with_progress(rules, &prefixes, deps, paths, |progress| {
+            match progress {
+                FirewallProgress::Backup(dir) => {
+                    state.backup_dir = Some(dir.display().to_string());
+                }
+                FirewallProgress::Ensured(comment) => {
+                    state.rule_comments.push(comment.to_string());
+                }
+            }
+            persist_state(state, paths)
+        })?;
 
     outcome.rules_deleted_on_reapply = wiped;
     if wiped > 0 {
@@ -519,11 +560,7 @@ fn apply_firewall(
         ));
     }
     outcome.firewall_actions = actions;
-    outcome.firewall_backup_dir = Some(backup_dir.clone());
-    state.backup_dir = Some(backup_dir.display().to_string());
-    for (comment, _) in rules {
-        state.rule_comments.push(comment.clone());
-    }
+    outcome.firewall_backup_dir = Some(backup_dir);
     Ok(())
 }
 

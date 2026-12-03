@@ -368,14 +368,8 @@ struct FakeWorld {
     _service_fake: Arc<toride_runner::FakeRunner>,
 }
 
-fn fake_world() -> FakeWorld {
-    let data = TempDir::new().unwrap();
-    let units = TempDir::new().unwrap();
-    let apps_fake = Arc::new(toride_runner::FakeRunner::new());
-    let service_fake = Arc::new(toride_runner::FakeRunner::new().push_response(
-        toride_runner::CommandOutput::new("active".to_string(), String::new(), Some(0)),
-    ));
-    let ufw_fake = ufw_kit::command::FakeRunner::new().respond(
+fn ufw_status_fake() -> ufw_kit::command::FakeRunner {
+    ufw_kit::command::FakeRunner::new().respond(
         "ufw",
         &[],
         Ok(ufw_kit::spec::CommandResult {
@@ -383,7 +377,24 @@ fn fake_world() -> FakeWorld {
             stderr: String::new(),
             exit_code: Some(0),
         }),
-    );
+    )
+}
+
+fn service_active_fake() -> toride_runner::FakeRunner {
+    toride_runner::FakeRunner::new().push_response(toride_runner::CommandOutput::new(
+        "active".to_string(),
+        String::new(),
+        Some(0),
+    ))
+}
+
+fn fake_world_with(
+    ufw_fake: ufw_kit::command::FakeRunner,
+    service_fake: Arc<toride_runner::FakeRunner>,
+) -> FakeWorld {
+    let data = TempDir::new().unwrap();
+    let units = TempDir::new().unwrap();
+    let apps_fake = Arc::new(toride_runner::FakeRunner::new());
     let deps = ExecDeps {
         apps_runner: toride_apps::CommandRunner::new(apps_fake.clone()),
         ufw: ufw_kit::Ufw::with_runner(ufw_fake),
@@ -401,6 +412,10 @@ fn fake_world() -> FakeWorld {
         _apps_fake: apps_fake,
         _service_fake: service_fake,
     }
+}
+
+fn fake_world() -> FakeWorld {
+    fake_world_with(ufw_status_fake(), Arc::new(service_active_fake()))
 }
 
 fn firewall_only_template(id: &str) -> UserTemplate {
@@ -484,6 +499,75 @@ fn failed_file_step_after_firewall_still_records_apply_state() {
     assert!(!world.paths.state_dir.join("partial.json").exists());
 }
 
+/// An ensure failure at rule k+1 must not lose rules 1..k: the record is
+/// persisted as each rule lands, so the partial firewall apply stays
+/// rollbackable.
+#[test]
+fn failed_rule_ensure_still_records_the_rules_ensured_so_far() {
+    let template = parse_str(
+        "template = \"1\"\nid = \"partial-fw\"\nname = \"n\"\n[[firewall]]\naction = \"allow\"\nfrom = \"any\"\nto_port = 80\n[[firewall]]\naction = \"allow\"\nfrom = \"any\"\nto_port = 443\n",
+    )
+    .unwrap();
+    let ranges = ufw_kit::cloudflare::embedded_fallback();
+    let rules = template.firewall_rules(&ranges).unwrap();
+    let second_args = ufw_kit::rule::render_rule_args(&rules[1].1);
+    let second_args: Vec<&str> = second_args.iter().map(String::as_str).collect();
+    let world = fake_world_with(
+        ufw_status_fake().respond_err("ufw", &second_args, "simulated rule add failure", 1),
+        Arc::new(service_active_fake()),
+    );
+
+    let result = apply_template(&template, &ranges, &world.deps, &world.paths);
+    assert!(
+        result.is_err(),
+        "the scripted second-rule failure must abort the apply"
+    );
+
+    let body = std::fs::read_to_string(world.paths.state_dir.join("partial-fw.json")).unwrap();
+    let state: super::exec::TemplateApplyState = serde_json::from_str(&body).unwrap();
+    assert_eq!(state.rule_comments, vec![rules[0].0.clone()]);
+    assert!(state.backup_dir.is_some());
+
+    let rolled = rollback_template("partial-fw", &world.deps, &world.paths).unwrap();
+    assert_eq!(rolled.rules_deleted.len(), 1);
+    assert!(!world.paths.state_dir.join("partial-fw.json").exists());
+}
+
+/// A unit that deployed but whose subsequent state step failed must already
+/// be in the on-disk record, or rollback cannot stop and disable it.
+#[test]
+fn failed_service_state_after_deploy_still_records_the_deployed_unit() {
+    let service_fake = service_active_fake().respond_err(
+        toride_runner::CommandSpec::new("systemctl").args(["restart", "--", "fake.service"]),
+        toride_runner::Error::Other("simulated restart failure".into()),
+    );
+    let world = fake_world_with(ufw_status_fake(), Arc::new(service_fake));
+    let template = parse_str(
+        "template = \"1\"\nid = \"svc-boundary\"\nname = \"n\"\n[[services]]\nname = \"fake.service\"\ncontents = \"[Unit]\\nDescription=fake\\n\"\nstate = \"restarted\"\n",
+    )
+    .unwrap();
+    let ranges = ufw_kit::cloudflare::embedded_fallback();
+
+    let result = apply_template(&template, &ranges, &world.deps, &world.paths);
+    assert!(
+        result.is_err(),
+        "the scripted restart failure must abort the apply"
+    );
+
+    let body = std::fs::read_to_string(world.paths.state_dir.join("svc-boundary.json")).unwrap();
+    let state: super::exec::TemplateApplyState = serde_json::from_str(&body).unwrap();
+    assert_eq!(state.services_deployed, vec!["fake.service".to_string()]);
+
+    let rolled = rollback_template("svc-boundary", &world.deps, &world.paths).unwrap();
+    assert!(
+        rolled
+            .service_actions
+            .iter()
+            .any(|a| a.contains("fake.service"))
+    );
+    assert!(!world.paths.state_dir.join("svc-boundary.json").exists());
+}
+
 #[test]
 fn apply_template_installs_packages_through_the_facade() {
     let world = fake_world();
@@ -565,4 +649,12 @@ fn setup_row_executes_hints_manual_and_firewall() {
     );
     assert_eq!(outcome.manual, vec!["run me by hand"]);
     assert_eq!(outcome.firewall_actions.len(), 1);
+
+    let body = std::fs::read_to_string(world.paths.state_dir.join("test-row.json")).unwrap();
+    let state: super::exec::TemplateApplyState = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        state.rule_comments,
+        vec!["toride:setup:test-row:2:".to_string()]
+    );
+    assert!(state.backup_dir.is_some());
 }
