@@ -435,6 +435,304 @@ pub fn remove_user_from_deny(ast: &mut ConfigAst, user: &str) -> Result<()> {
     upsert_user_in_directive(ast, "DenyUsers", user, Action::Remove)
 }
 
+/// A validated `yes`/`no` value for a global boolean `sshd_config` directive.
+///
+/// This enum is the allowlist: the directive setters accept only this type, so
+/// an out-of-allowlist spelling can never reach the AST.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YesNo {
+    /// `yes`
+    Yes,
+    /// `no`
+    No,
+}
+
+impl YesNo {
+    /// The canonical lowercase spelling written to `sshd_config`.
+    #[must_use]
+    pub fn as_sshd_value(self) -> &'static str {
+        match self {
+            Self::Yes => "yes",
+            Self::No => "no",
+        }
+    }
+
+    /// Parse an `sshd_config` value against the allowlist
+    /// (case-insensitive, matching OpenSSH's own parsing).
+    #[must_use]
+    pub fn from_sshd_value(value: &str) -> Option<Self> {
+        if value.eq_ignore_ascii_case("yes") {
+            Some(Self::Yes)
+        } else if value.eq_ignore_ascii_case("no") {
+            Some(Self::No)
+        } else {
+            None
+        }
+    }
+}
+
+/// A validated `PermitRootLogin` value.
+///
+/// This enum is the allowlist for [`set_permit_root_login`]:
+/// `forced-commands-only` is intentionally not representable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermitRootLogin {
+    /// `yes`: root may log in without restriction.
+    Yes,
+    /// `no`: root may not log in interactively.
+    No,
+    /// `prohibit-password`: root may log in only with key-based auth.
+    ProhibitPassword,
+}
+
+impl PermitRootLogin {
+    /// The canonical lowercase spelling written to `sshd_config`.
+    #[must_use]
+    pub fn as_sshd_value(self) -> &'static str {
+        match self {
+            Self::Yes => "yes",
+            Self::No => "no",
+            Self::ProhibitPassword => "prohibit-password",
+        }
+    }
+
+    /// Parse an `sshd_config` value against the allowlist
+    /// (case-insensitive, matching OpenSSH's own parsing).
+    #[must_use]
+    pub fn from_sshd_value(value: &str) -> Option<Self> {
+        if value.eq_ignore_ascii_case("yes") {
+            Some(Self::Yes)
+        } else if value.eq_ignore_ascii_case("no") {
+            Some(Self::No)
+        } else if value.eq_ignore_ascii_case("prohibit-password") {
+            Some(Self::ProhibitPassword)
+        } else {
+            None
+        }
+    }
+}
+
+/// Inclusive upper bound accepted by [`set_max_auth_tries`].
+pub const MAX_AUTH_TRIES_LIMIT: u32 = 100;
+
+/// Set the global `PasswordAuthentication` directive to `value`.
+///
+/// Upserts the first global occurrence (later occurrences are consolidated into
+/// it: OpenSSH uses first-obtained-wins, so they are dead config) or appends
+/// the directive before the first `Match`/`Host` block when absent.
+/// `Match`-scoped lines are untouched. The [`YesNo`] type is the allowlist, so
+/// an invalid spelling is unrepresentable.
+///
+/// # Errors
+///
+/// Returns `Error::SshdConfigInvalid` without mutating the AST when a global
+/// occurrence follows a `Match`/`Host` block (its scope is ambiguous).
+pub fn set_password_authentication(ast: &mut ConfigAst, value: YesNo) -> Result<()> {
+    upsert_global_single_value(ast, "PasswordAuthentication", value.as_sshd_value())
+}
+
+/// Set the global `PermitRootLogin` directive to `value`.
+///
+/// Same global-upsert discipline as [`set_password_authentication`];
+/// [`PermitRootLogin`] is the allowlist (`forced-commands-only` is
+/// intentionally out of scope).
+///
+/// # Errors
+///
+/// Returns `Error::SshdConfigInvalid` without mutating the AST when a global
+/// occurrence follows a `Match`/`Host` block (its scope is ambiguous).
+pub fn set_permit_root_login(ast: &mut ConfigAst, value: PermitRootLogin) -> Result<()> {
+    upsert_global_single_value(ast, "PermitRootLogin", value.as_sshd_value())
+}
+
+/// Set the global `PubkeyAuthentication` directive to `value`.
+///
+/// Same global-upsert discipline as [`set_password_authentication`].
+///
+/// # Errors
+///
+/// Returns `Error::SshdConfigInvalid` without mutating the AST when a global
+/// occurrence follows a `Match`/`Host` block (its scope is ambiguous).
+pub fn set_pubkey_authentication(ast: &mut ConfigAst, value: YesNo) -> Result<()> {
+    upsert_global_single_value(ast, "PubkeyAuthentication", value.as_sshd_value())
+}
+
+/// Set the global `X11Forwarding` directive to `value`.
+///
+/// Same global-upsert discipline as [`set_password_authentication`].
+///
+/// # Errors
+///
+/// Returns `Error::SshdConfigInvalid` without mutating the AST when a global
+/// occurrence follows a `Match`/`Host` block (its scope is ambiguous).
+pub fn set_x11_forwarding(ast: &mut ConfigAst, value: YesNo) -> Result<()> {
+    upsert_global_single_value(ast, "X11Forwarding", value.as_sshd_value())
+}
+
+/// Set the global `AllowTcpForwarding` directive to `value`.
+///
+/// Same global-upsert discipline as [`set_password_authentication`].
+///
+/// # Errors
+///
+/// Returns `Error::SshdConfigInvalid` without mutating the AST when a global
+/// occurrence follows a `Match`/`Host` block (its scope is ambiguous).
+pub fn set_allow_tcp_forwarding(ast: &mut ConfigAst, value: YesNo) -> Result<()> {
+    upsert_global_single_value(ast, "AllowTcpForwarding", value.as_sshd_value())
+}
+
+/// Set the global `MaxAuthTries` directive to `tries`.
+///
+/// The value is validated against a hard allowlist before any write:
+/// `1..=[MAX_AUTH_TRIES_LIMIT]`. `0` is refused unconditionally (every
+/// authentication would fail, a total self-lockout) and values above the bound
+/// are refused as unsafe brute-force headroom.
+///
+/// # Errors
+///
+/// Returns `Error::SshdConfigInvalid` without mutating the AST when `tries` is
+/// outside the allowlisted range, or when a global occurrence follows a
+/// `Match`/`Host` block (its scope is ambiguous).
+pub fn set_max_auth_tries(ast: &mut ConfigAst, tries: u32) -> Result<()> {
+    if tries == 0 || tries > MAX_AUTH_TRIES_LIMIT {
+        return Err(toride_ssh_core::Error::SshdConfigInvalid(format!(
+            "MaxAuthTries {tries} refused: allowed range is 1..={MAX_AUTH_TRIES_LIMIT} \
+             (0 would fail every authentication)"
+        )));
+    }
+    upsert_global_single_value(ast, "MaxAuthTries", &tries.to_string())
+}
+
+/// Set the global `Port` directive to `port` — caller-guarded.
+///
+/// This setter cannot be made safe inside the library: whether a port change
+/// locks out remote administration depends on state outside the AST (the port
+/// `sshd` is actually listening on, firewall rules). `listener_verified` is
+/// therefore the CALLER's explicit guard assertion, mirroring the UI layer's
+/// `would_lock_out` discipline: pass `true` only after confirming that `sshd`
+/// really listens on `port` (or that the listener and firewall have been
+/// arranged for `port` before the next `sshd` restart). With `false`, the call
+/// refuses without touching the AST.
+///
+/// `Port` is additive in OpenSSH (every global `Port` line is listened on), so
+/// a config holding several global `Port` directives is refused rather than
+/// silently collapsed; use [`remove_port`] to return to the compiled-in
+/// default. `port == 0` is refused unconditionally (an `sshd` listening on no
+/// configured port is a lockout).
+///
+/// # Errors
+///
+/// Returns `Error::SshdConfigInvalid` without mutating the AST when
+/// `listener_verified` is `false`, `port` is `0`, any global `Port` follows a
+/// `Match`/`Host` block (ambiguous scope), or more than one global `Port`
+/// directive exists.
+pub fn set_port(ast: &mut ConfigAst, port: u16, listener_verified: bool) -> Result<()> {
+    if !listener_verified {
+        return Err(toride_ssh_core::Error::SshdConfigInvalid(
+            "set Port refused: caller must verify the active sshd listener first \
+             (pass listener_verified=true only after confirming the change cannot \
+             lock out remote administration)"
+                .to_owned(),
+        ));
+    }
+    if port == 0 {
+        return Err(toride_ssh_core::Error::SshdConfigInvalid(
+            "Port 0 refused: sshd would listen on no configured port".to_owned(),
+        ));
+    }
+
+    let indices = global_directive_indices(ast, "Port");
+    if directive_follows_match_or_host(&ast.nodes, &indices) {
+        return Err(toride_ssh_core::Error::SshdConfigInvalid(
+            "refusing to edit Port: directive follows a Match/Host block and its \
+             scope is ambiguous (unindented Match body)"
+                .to_owned(),
+        ));
+    }
+    if indices.len() > 1 {
+        return Err(toride_ssh_core::Error::SshdConfigInvalid(format!(
+            "refusing to set Port: {} global Port directives exist and Port is \
+             additive (sshd listens on all of them)",
+            indices.len()
+        )));
+    }
+
+    let value = port.to_string();
+    match indices.first() {
+        Some(&first) => {
+            if let ConfigNode::Directive(d) = &mut ast.nodes[first]
+                && d.value != value
+            {
+                d.value = value;
+                d.comment = None;
+            }
+        }
+        None => append_global_directive(ast, "Port", &value),
+    }
+    Ok(())
+}
+
+/// Remove every global `Port` directive, so `sshd` falls back to its
+/// compiled-in default (22) at the next reload/restart — caller-guarded.
+///
+/// Like [`set_port`], this cannot be verified inside the library:
+/// `listener_verified` is the caller's explicit assertion that falling back to
+/// port 22 cannot lock out remote administration (e.g. the daemon really is
+/// listening on 22 today, or port 22 is opened in the firewall first). All
+/// global `Port` lines are removed (`Port` is additive, so a multi-line config
+/// means sshd listens on all of them today); `Match`-scoped lines are never
+/// touched. Absent `Port` is a no-op.
+///
+/// # Errors
+///
+/// Returns `Error::SshdConfigInvalid` without mutating the AST when
+/// `listener_verified` is `false`, or when a global `Port` follows a
+/// `Match`/`Host` block (ambiguous scope).
+pub fn remove_port(ast: &mut ConfigAst, listener_verified: bool) -> Result<()> {
+    if !listener_verified {
+        return Err(toride_ssh_core::Error::SshdConfigInvalid(
+            "remove Port refused: caller must verify the active sshd listener first \
+             (pass listener_verified=true only after confirming the fallback to \
+             port 22 cannot lock out remote administration)"
+                .to_owned(),
+        ));
+    }
+
+    let indices = global_directive_indices(ast, "Port");
+    if directive_follows_match_or_host(&ast.nodes, &indices) {
+        return Err(toride_ssh_core::Error::SshdConfigInvalid(
+            "refusing to edit Port: directive follows a Match/Host block and its \
+             scope is ambiguous (unindented Match body)"
+                .to_owned(),
+        ));
+    }
+    for &i in indices.iter().rev() {
+        ast.nodes.remove(i);
+    }
+    Ok(())
+}
+
+/// The raw value of the first non-ambiguous global `<key>` directive.
+///
+/// `Match`-scoped occurrences are skipped, as are scope-ambiguous directives
+/// leaked to top level after a `Match`/`Host` block (see
+/// [`collect_global_users`]). Returns `None` when no global occurrence exists;
+/// parse the result with [`YesNo::from_sshd_value`] or
+/// [`PermitRootLogin::from_sshd_value`].
+#[must_use]
+pub fn get_global_directive<'a>(ast: &'a ConfigAst, key: &str) -> Option<&'a str> {
+    let indices = global_directive_indices(ast, key);
+    let leaked = directive_follows_match_or_host_set(&ast.nodes, &indices);
+    let leaked_set: std::collections::HashSet<usize> = leaked.into_iter().collect();
+    indices
+        .iter()
+        .find(|i| !leaked_set.contains(i))
+        .and_then(|&i| match &ast.nodes[i] {
+            ConfigNode::Directive(d) => Some(d.value.as_str()),
+            _ => None,
+        })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Add,
@@ -612,6 +910,76 @@ fn append_global_directive(ast: &mut ConfigAst, key: &str, value: &str) {
         .unwrap_or(ast.nodes.len());
 
     ast.nodes.insert(insert_pos, directive);
+}
+
+/// Indices of every top-level `<key>` directive (unfiltered by scope).
+fn global_directive_indices(ast: &ConfigAst, key: &str) -> Vec<usize> {
+    ast.nodes
+        .iter()
+        .enumerate()
+        .filter(
+            |(_, n)| matches!(n, ConfigNode::Directive(d) if d.keyword.eq_ignore_ascii_case(key)),
+        )
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Validate-scope-then-upsert a global single-value `<key>` directive.
+///
+/// The new `value` replaces the first global occurrence's value in place
+/// (keeping its separator and indentation), and later occurrences are deleted:
+/// these keywords are first-obtained-wins in OpenSSH, so occurrences 2..N are
+/// dead config and the merge is lossless from the daemon's perspective. When
+/// no global occurrence exists, one is appended before the first `Match`/`Host`
+/// block via [`append_global_directive`]. `Match`-scoped occurrences are never
+/// touched.
+///
+/// The first occurrence's inline comment is dropped whenever the value changes
+/// (it would otherwise describe a stale value) and is left untouched on an
+/// idempotent no-op; discarded comments from occurrences 2..N surface as a
+/// warning, mirroring [`upsert_user_in_directive`]. Value validation itself
+/// belongs to the caller: the typed setters guarantee an allowlisted value
+/// before reaching here.
+///
+/// # Errors
+///
+/// Returns `Error::SshdConfigInvalid` without mutating the AST when any global
+/// occurrence of `<key>` immediately follows a `Match`/`Host` block (the
+/// `parse_block_body` leak: see [`directive_follows_match_or_host`]).
+fn upsert_global_single_value(ast: &mut ConfigAst, key: &str, value: &str) -> Result<()> {
+    let indices = global_directive_indices(ast, key);
+
+    if directive_follows_match_or_host(&ast.nodes, &indices) {
+        return Err(toride_ssh_core::Error::SshdConfigInvalid(format!(
+            "refusing to edit {key}: directive follows a Match/Host block and its \
+             scope is ambiguous (unindented Match body)"
+        )));
+    }
+
+    let Some(&first) = indices.first() else {
+        append_global_directive(ast, key, value);
+        return Ok(());
+    };
+
+    if indices.len() > 1 {
+        tracing::warn!(
+            "{key} appears {} times in sshd_config; consolidating into the first occurrence",
+            indices.len()
+        );
+    }
+
+    if let ConfigNode::Directive(d) = &mut ast.nodes[first]
+        && d.value != value
+    {
+        value.clone_into(&mut d.value);
+        d.comment = None;
+    }
+    // Delete dead occurrences 2..N in reverse so earlier indices stay valid.
+    for &i in indices.iter().skip(1).rev() {
+        ast.nodes.remove(i);
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1210,5 +1578,376 @@ mod tests {
             .build()
             .expect("multi-thread runtime");
         drive_edit_on_runtime(&rt);
+    }
+
+    // --- typed directive setters (validated allowlist API) -----------------
+
+    fn assert_lossless_pin(
+        f: impl FnOnce(&mut ConfigAst) -> Result<()>,
+        input: &str,
+        expected: &str,
+    ) {
+        let mut a = ast(input);
+        f(&mut a).expect("set must succeed");
+        assert_eq!(a.to_string_lossless(), expected);
+    }
+
+    #[test]
+    fn set_password_authentication_updates_existing_line() {
+        assert_lossless_pin(
+            |a| set_password_authentication(a, YesNo::No),
+            "Port 22\nPasswordAuthentication yes\n",
+            "Port 22\nPasswordAuthentication no\n",
+        );
+    }
+
+    #[test]
+    fn set_password_authentication_inserts_when_absent() {
+        assert_lossless_pin(
+            |a| set_password_authentication(a, YesNo::No),
+            "# hardening\nPort 22\n\nMatch User sftp\n    PasswordAuthentication yes\n",
+            "# hardening\nPort 22\n\nPasswordAuthentication no\nMatch User sftp\n    \
+             PasswordAuthentication yes\n",
+        );
+    }
+
+    #[test]
+    fn set_permit_root_login_writes_prohibit_password() {
+        assert_lossless_pin(
+            |a| set_permit_root_login(a, PermitRootLogin::ProhibitPassword),
+            "PermitRootLogin yes\n",
+            "PermitRootLogin prohibit-password\n",
+        );
+    }
+
+    #[test]
+    fn set_permit_root_login_inserts_when_absent() {
+        assert_lossless_pin(
+            |a| set_permit_root_login(a, PermitRootLogin::No),
+            "Port 22\n",
+            "Port 22\nPermitRootLogin no\n",
+        );
+    }
+
+    #[test]
+    fn set_pubkey_authentication_updates_and_inserts() {
+        assert_lossless_pin(
+            |a| set_pubkey_authentication(a, YesNo::No),
+            "PubkeyAuthentication yes\nPermitRootLogin no\n",
+            "PubkeyAuthentication no\nPermitRootLogin no\n",
+        );
+        assert_lossless_pin(
+            |a| set_pubkey_authentication(a, YesNo::Yes),
+            "",
+            "PubkeyAuthentication yes\n",
+        );
+    }
+
+    #[test]
+    fn set_x11_forwarding_updates_and_inserts() {
+        assert_lossless_pin(
+            |a| set_x11_forwarding(a, YesNo::No),
+            "X11Forwarding yes\nMatch User sftp\n    X11Forwarding yes\n",
+            "X11Forwarding no\nMatch User sftp\n    X11Forwarding yes\n",
+        );
+        assert_lossless_pin(
+            |a| set_x11_forwarding(a, YesNo::Yes),
+            "Port 22\n",
+            "Port 22\nX11Forwarding yes\n",
+        );
+    }
+
+    #[test]
+    fn set_allow_tcp_forwarding_updates_and_inserts() {
+        assert_lossless_pin(
+            |a| set_allow_tcp_forwarding(a, YesNo::No),
+            "AllowTcpForwarding yes\n",
+            "AllowTcpForwarding no\n",
+        );
+        assert_lossless_pin(
+            |a| set_allow_tcp_forwarding(a, YesNo::Yes),
+            "Match User sftp\n    AllowTcpForwarding yes\n",
+            "AllowTcpForwarding yes\nMatch User sftp\n    AllowTcpForwarding yes\n",
+        );
+    }
+
+    #[test]
+    fn set_max_auth_tries_updates_and_inserts() {
+        assert_lossless_pin(
+            |a| set_max_auth_tries(a, 3),
+            "MaxAuthTries 6\n",
+            "MaxAuthTries 3\n",
+        );
+        assert_lossless_pin(
+            |a| set_max_auth_tries(a, 4),
+            "Port 22\n",
+            "Port 22\nMaxAuthTries 4\n",
+        );
+    }
+
+    #[test]
+    fn set_max_auth_tries_rejects_out_of_range_before_touching_ast() {
+        for tries in [0, MAX_AUTH_TRIES_LIMIT + 1, u32::MAX] {
+            let mut a = ast("MaxAuthTries 6\n");
+            let before = a.to_string_lossless();
+            let err = set_max_auth_tries(&mut a, tries).unwrap_err();
+            assert!(
+                matches!(err, toride_ssh_core::Error::SshdConfigInvalid(ref m)
+                    if m.contains("MaxAuthTries")),
+                "expected range refusal for {tries}, got {err:?}"
+            );
+            assert_eq!(a.to_string_lossless(), before, "AST untouched on rejection");
+        }
+    }
+
+    #[test]
+    fn set_port_refuses_without_listener_verification() {
+        let mut a = ast("Port 22\n");
+        let before = a.to_string_lossless();
+        let err = set_port(&mut a, 2222, false).unwrap_err();
+        assert!(
+            matches!(err, toride_ssh_core::Error::SshdConfigInvalid(ref m)
+                if m.contains("listener")),
+            "expected listener-verification refusal, got {err:?}"
+        );
+        assert_eq!(a.to_string_lossless(), before);
+    }
+
+    #[test]
+    fn set_port_refuses_zero_even_when_verified() {
+        let mut a = ast("Port 22\n");
+        let before = a.to_string_lossless();
+        let err = set_port(&mut a, 0, true).unwrap_err();
+        assert!(
+            matches!(err, toride_ssh_core::Error::SshdConfigInvalid(ref m)
+                if m.contains("Port 0")),
+            "expected port-0 refusal, got {err:?}"
+        );
+        assert_eq!(a.to_string_lossless(), before);
+    }
+
+    #[test]
+    fn set_port_updates_existing_when_verified() {
+        assert_lossless_pin(|a| set_port(a, 2222, true), "Port 22\n", "Port 2222\n");
+    }
+
+    #[test]
+    fn set_port_inserts_when_absent_and_verified() {
+        assert_lossless_pin(
+            |a| set_port(a, 2222, true),
+            "AllowUsers alice\n",
+            "AllowUsers alice\nPort 2222\n",
+        );
+    }
+
+    #[test]
+    fn set_port_refuses_multiple_global_lines() {
+        // Port is additive: sshd listens on ALL global Port lines. Collapsing
+        // them to one would silently change the listener set, so refuse.
+        let mut a = ast("Port 22\nPort 2222\n");
+        let before = a.to_string_lossless();
+        let err = set_port(&mut a, 2222, true).unwrap_err();
+        assert!(
+            matches!(err, toride_ssh_core::Error::SshdConfigInvalid(ref m)
+                if m.contains("additive")),
+            "expected additive-Port refusal, got {err:?}"
+        );
+        assert_eq!(a.to_string_lossless(), before);
+    }
+
+    #[test]
+    fn remove_port_requires_listener_verification() {
+        let mut a = ast("Port 2222\n");
+        let before = a.to_string_lossless();
+        let err = remove_port(&mut a, false).unwrap_err();
+        assert!(matches!(err, toride_ssh_core::Error::SshdConfigInvalid(_)));
+        assert_eq!(a.to_string_lossless(), before);
+    }
+
+    #[test]
+    fn remove_port_removes_all_global_lines_when_verified() {
+        assert_lossless_pin(
+            |a| remove_port(a, true),
+            "Port 22\nAllowUsers alice\nPort 2222\n",
+            "AllowUsers alice\n",
+        );
+    }
+
+    #[test]
+    fn match_scoped_directives_are_never_touched_by_global_setters() {
+        let input = "Match User sftp\n    PasswordAuthentication yes\n    X11Forwarding no\n    \
+                     MaxAuthTries 2\n";
+        let mut a = ast(input);
+        set_password_authentication(&mut a, YesNo::No).unwrap();
+        set_x11_forwarding(&mut a, YesNo::Yes).unwrap();
+        set_max_auth_tries(&mut a, 6).unwrap();
+        set_port(&mut a, 2200, true).unwrap();
+        let out = a.to_string_lossless();
+        assert!(
+            out.contains(
+                "Match User sftp\n    PasswordAuthentication yes\n    X11Forwarding no\n    \
+                 MaxAuthTries 2\n"
+            ),
+            "Match body must stay byte-identical, got: {out}"
+        );
+        for line in [
+            "PasswordAuthentication no",
+            "X11Forwarding yes",
+            "MaxAuthTries 6",
+            "Port 2200",
+        ] {
+            assert!(
+                out.contains(line),
+                "global {line} must be inserted, got: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn setters_refuse_leaked_directive_after_match_block() {
+        let mut a = ast("Match User sftp\nPasswordAuthentication yes\n");
+        let before = a.to_string_lossless();
+        let err = set_password_authentication(&mut a, YesNo::No).unwrap_err();
+        assert!(
+            matches!(err, toride_ssh_core::Error::SshdConfigInvalid(ref m)
+                if m.contains("ambiguous")),
+            "expected scope-ambiguity refusal, got {err:?}"
+        );
+        assert_eq!(a.to_string_lossless(), before);
+
+        let mut a = ast("Match User sftp\nPort 2200\n");
+        let before = a.to_string_lossless();
+        let err = set_port(&mut a, 2222, true).unwrap_err();
+        assert!(matches!(err, toride_ssh_core::Error::SshdConfigInvalid(_)));
+        assert_eq!(a.to_string_lossless(), before);
+
+        let mut a = ast("Match User sftp\nPort 2200\n");
+        let before = a.to_string_lossless();
+        let err = remove_port(&mut a, true).unwrap_err();
+        assert!(matches!(err, toride_ssh_core::Error::SshdConfigInvalid(_)));
+        assert_eq!(a.to_string_lossless(), before);
+    }
+
+    #[test]
+    fn set_edits_only_the_targeted_line_byte_wise() {
+        let input = "# hardening\nPort 22\n\n# keep this\nPermitRootLogin yes\n\nMatch User \
+                     sftp\n    PasswordAuthentication yes\n# tail\n";
+        assert_lossless_pin(
+            |a| set_permit_root_login(a, PermitRootLogin::No),
+            input,
+            "# hardening\nPort 22\n\n# keep this\nPermitRootLogin no\n\nMatch User sftp\n    \
+             PasswordAuthentication yes\n# tail\n",
+        );
+    }
+
+    #[test]
+    fn set_consolidates_multiple_first_wins_lines() {
+        let mut a = ast(
+            "PasswordAuthentication yes\nPermitRootLogin prohibit-password\n\
+             PasswordAuthentication no\n",
+        );
+        set_password_authentication(&mut a, YesNo::No).unwrap();
+        let out = a.to_string_lossless();
+        assert_eq!(
+            out.matches("PasswordAuthentication").count(),
+            1,
+            "first-wins directive consolidates to one line"
+        );
+        assert!(out.contains("PasswordAuthentication no"));
+        assert!(
+            out.contains("PermitRootLogin prohibit-password"),
+            "unrelated directive untouched, got: {out}"
+        );
+    }
+
+    #[test]
+    fn set_drops_stale_inline_comment_when_value_changes() {
+        assert_lossless_pin(
+            |a| set_max_auth_tries(a, 3),
+            "MaxAuthTries 6 # old\n",
+            "MaxAuthTries 3\n",
+        );
+    }
+
+    #[test]
+    fn set_idempotent_noop_keeps_inline_comment_and_bytes() {
+        let input = "PasswordAuthentication no #hardened\n";
+        assert_lossless_pin(|a| set_password_authentication(a, YesNo::No), input, input);
+    }
+
+    #[test]
+    fn edit_refusal_short_circuits_before_privileged_save() {
+        // A setter refusal inside the edit closure must surface as the setter's
+        // own SshdConfigInvalid: a sudo/sshd failure would arrive as
+        // SudoFailed/SshdNotFound/Io instead, so this error type proves edit()
+        // returned BEFORE the privileged save path ran and the original file
+        // was not touched by this call. (The save path's own
+        // validate-before-install guarantee is core::privilege's tested
+        // contract, unreachable from this crate without sshd.)
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let lock = dir.path().join("sshd-setter-refusal.lock");
+        // SAFETY: test-local env override, same pattern as
+        // drive_edit_on_runtime above; removed right after the await.
+        unsafe {
+            std::env::set_var(SSHD_EDIT_LOCK_ENV, &lock);
+        }
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async { edit(false, |ast| set_port(ast, 2222, false)).await });
+        unsafe {
+            std::env::remove_var(SSHD_EDIT_LOCK_ENV);
+        }
+        let err = result.expect_err("unverified set_port must refuse");
+        assert!(
+            matches!(err, toride_ssh_core::Error::SshdConfigInvalid(ref m)
+                if m.contains("listener")),
+            "expected the setter's refusal, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn get_global_directive_reads_first_global_and_skips_leaked() {
+        let a = ast("Port 2222\nMatch User sftp\nPort 2200\n");
+        assert_eq!(get_global_directive(&a, "Port"), Some("2222"));
+
+        let a = ast("Match User sftp\nPasswordAuthentication yes\n");
+        assert_eq!(get_global_directive(&a, "PasswordAuthentication"), None);
+
+        let a = ast("Port 22\n");
+        assert_eq!(get_global_directive(&a, "X11Forwarding"), None);
+    }
+
+    #[test]
+    fn yes_no_parses_allowlist_case_insensitively() {
+        assert_eq!(YesNo::from_sshd_value("yes"), Some(YesNo::Yes));
+        assert_eq!(YesNo::from_sshd_value("NO"), Some(YesNo::No));
+        assert_eq!(YesNo::from_sshd_value("maybe"), None);
+        assert_eq!(YesNo::from_sshd_value(""), None);
+    }
+
+    #[test]
+    fn permit_root_login_parses_allowlist_case_insensitively() {
+        assert_eq!(
+            PermitRootLogin::from_sshd_value("yes"),
+            Some(PermitRootLogin::Yes)
+        );
+        assert_eq!(
+            PermitRootLogin::from_sshd_value("No"),
+            Some(PermitRootLogin::No)
+        );
+        assert_eq!(
+            PermitRootLogin::from_sshd_value("Prohibit-Password"),
+            Some(PermitRootLogin::ProhibitPassword)
+        );
+        assert_eq!(
+            PermitRootLogin::from_sshd_value("forced-commands-only"),
+            None
+        );
+        assert_eq!(
+            PermitRootLogin::ProhibitPassword.as_sshd_value(),
+            "prohibit-password"
+        );
     }
 }
