@@ -128,17 +128,18 @@ impl CommandRunner for SshCommandRunner {
     fn list_dir(&self, path: &str) -> Vec<String> {
         self.service
             .run(&self.host, &["ls", "-1", "--", path])
-            .ok()
-            .map(|output| {
-                output
-                    .stdout
-                    .lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty())
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default()
+            .map_or_else(
+                |_| Vec::new(),
+                |output| {
+                    output
+                        .stdout
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .map(String::from)
+                        .collect()
+                },
+            )
     }
 }
 

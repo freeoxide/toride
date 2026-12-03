@@ -611,6 +611,7 @@ impl Detector for MultiSourceDetector {
     }
 }
 
+#[cfg(unix)]
 fn is_executable_file(path: &Utf8PathBuf) -> bool {
     let Ok(metadata) = std::fs::metadata(path.as_std_path()) else {
         return false;
@@ -618,15 +619,15 @@ fn is_executable_file(path: &Utf8PathBuf) -> bool {
     if !metadata.is_file() {
         return false;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+/// Off Unix a file carries no permission bits: the name match on the
+/// executable extensions is what decides, so every regular file passes.
+#[cfg(not(unix))]
+fn is_executable_file(path: &Utf8PathBuf) -> bool {
+    std::fs::metadata(path.as_std_path()).is_ok_and(|metadata| metadata.is_file())
 }
 
 fn arches_from_file_output(stdout: &str) -> Vec<Arch> {

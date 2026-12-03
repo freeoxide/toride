@@ -179,16 +179,9 @@ pub fn convert_keys(keys: Vec<toride_ssh::SshKey>) -> Vec<SshKeyEntry> {
                 .to_string_lossy()
                 .into_owned(),
             key_type: format_key_type(&k.key_type),
-            fingerprint: k
-                .fingerprint
-                .as_ref()
-                .map(|fp| format!("{fp}"))
-                .unwrap_or_default(),
+            fingerprint: k.fingerprint.as_ref().map_or_default(|fp| format!("{fp}")),
             encrypted: k.encrypted,
-            permissions: k
-                .permissions
-                .map(|p| format!("0{:o}", p.mode))
-                .unwrap_or_default(),
+            permissions: k.permissions.map_or_default(|p| format!("0{:o}", p.mode)),
             has_public: k.has_public_pair,
             has_cert: k.has_certificate,
             used_by_hosts: k.used_by_hosts.clone(),
@@ -311,11 +304,7 @@ pub fn convert_agent_keys(
                     .into_owned()
             }),
             key_type: format_key_type(&k.key_type),
-            fingerprint: k
-                .fingerprint
-                .as_ref()
-                .map(|fp| format!("{fp}"))
-                .unwrap_or_default(),
+            fingerprint: k.fingerprint.as_ref().map_or_default(|fp| format!("{fp}")),
             is_locked: false,
             has_constraints: false,
         })

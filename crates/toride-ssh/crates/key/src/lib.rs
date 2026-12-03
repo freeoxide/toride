@@ -469,8 +469,7 @@ impl MultiAskpassHandler {
         let last_escaped = Zeroizing::new(
             responses
                 .last()
-                .map(|r| r.replace('\'', "'\\''"))
-                .unwrap_or_default(),
+                .map_or_else(String::new, |r| r.replace('\'', "'\\''")),
         );
 
         let dir = std::env::temp_dir();
