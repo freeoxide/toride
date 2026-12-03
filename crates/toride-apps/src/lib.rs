@@ -168,7 +168,11 @@
 //!   Default-feature and tokio-free like npm. Its listing is bun's text
 //!   tree (`bun pm -g ls`), which exits 1 on a bun with nothing
 //!   installed globally and reads as empty; versions come from
-//!   `bun info --global`.
+//!   `bun info --global`. The package has to be spelled like an npm
+//!   package name (`name` or `@scope/name`): the planner refuses anything
+//!   else, since bun reads `--trust` there as a flag and `x.tgz` as a
+//!   tarball from the working directory, and so does the backend for a
+//!   plan or a record that carries one.
 //! - [`InstallMethod::Direct`] → `DirectInstall` / `DirectUninstall`
 //!   operations under the non-default `direct`
 //!   feature: toride-installer's sha256-enforcing pipeline (`Strict` by

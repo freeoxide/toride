@@ -22,6 +22,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `DetectionSource::Bun` mapping, and `BunBackend::detect` wiring: the
   builder auto-attaches a detected bun backend. `bun pm -g ls` exiting
   1 on a bun with nothing installed globally reads as an empty listing.
+  The package has to be spelled like an npm package name (`name` or
+  `@scope/name`): the planner refuses anything else
+  (`Error::InvalidPackage`) and never spells a version that is not one
+  word, and the backend refuses both again for a hand-built plan or a
+  manifest record, so nothing can put `--trust` or `--registry=` on
+  bun's command line or make it extract a tarball from the working
+  directory.
 
 ### Changed
 

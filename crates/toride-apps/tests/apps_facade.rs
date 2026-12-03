@@ -5113,6 +5113,126 @@ async fn a_foreign_bun_install_reports_foreign_and_never_records() {
     fake.assert_no_unmatched_calls();
 }
 
+#[tokio::test]
+async fn a_bun_package_that_is_not_a_name_is_refused_before_anything_is_installed() {
+    let path = temp_manifest_path("bun-not-a-name");
+    let fake = FakeRunner::new()
+        .strict()
+        .respond(bun_list_spec(), bun_global_root_emptied())
+        .respond(bun_list_spec(), bun_global_root_emptied());
+    let adapter = FixtureAdapter::new(
+        SourceKind::Distro,
+        vec![app(
+            "trust-flag",
+            "Trust flag",
+            InstallMethod::Bun {
+                package: "--trust".to_owned(),
+                version: None,
+            },
+        )],
+    );
+    let mut apps = bun_facade(&fake, &path, vec![adapter]);
+    let id = id("trust-flag");
+    let pinned = AppInstallOptions::new().version(Some(Version::new("1.0.0")));
+
+    for error in [
+        apps.ensure_installed(&id, AppInstallOptions::new())
+            .await
+            .expect_err("a flag is not a package"),
+        apps.ensure_installed(&id, pinned)
+            .await
+            .expect_err("a requested version does not make it one"),
+    ] {
+        assert!(
+            matches!(
+                error,
+                AppsError::Backend(toride_apps::Error::InvalidPackage { .. })
+            ),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("`--trust`"), "{error}");
+    }
+    assert!(apps.records().is_empty(), "nothing was recorded");
+    fake.assert_called_with(&bun_list_spec());
+    assert_eq!(
+        fake.calls().len(),
+        2,
+        "only the two foreign listings ran: {:?}",
+        fake.calls()
+    );
+    fake.assert_no_unmatched_calls();
+}
+
+#[tokio::test]
+async fn a_record_whose_bun_package_is_not_a_name_is_refused_before_anything_runs() {
+    let path = temp_manifest_path("bun-record-not-a-name");
+    let mut manifest = InstallManifest::at(&path);
+    manifest.record(
+        &id("registry-flag"),
+        InstallRecord::new(
+            toride_apps::InstallPlan {
+                app: id("registry-flag"),
+                backend: BackendId::Bun,
+                operation: toride_apps::Operation::BunInstall {
+                    package: "--registry=http://127.0.0.1:9/".to_owned(),
+                    version: None,
+                    global: true,
+                },
+                dry_run: false,
+                requires_elevation: false,
+            },
+            NativeIds::Bun {
+                package: "--registry=http://127.0.0.1:9/".to_owned(),
+            },
+            None,
+        )
+        .with_installed_at(1_700_000_000),
+    );
+    manifest.save().expect("seed manifest saves");
+    let fake = FakeRunner::new()
+        .strict()
+        .respond(bun_list_spec(), bun_global_root_emptied());
+    let adapter = FixtureAdapter::new(SourceKind::Distro, Vec::new());
+    let mut apps = bun_facade(&fake, &path, vec![adapter]);
+    let id = id("registry-flag");
+
+    let error = apps
+        .update(&id, &AppUpdateOptions::new())
+        .await
+        .expect_err("update replays the recorded package");
+    assert!(
+        matches!(
+            error,
+            AppsError::Backend(toride_apps::Error::Command(toride_runner::Error::Other(_)))
+        ),
+        "{error:?}"
+    );
+    let error = apps
+        .uninstall(&id, AppUninstallOptions::new())
+        .await
+        .expect_err("uninstall replays the recorded package");
+    assert!(
+        matches!(
+            error,
+            AppsError::Backend(toride_apps::Error::Command(toride_runner::Error::Other(_)))
+        ),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("--registry=http://127.0.0.1:9/"),
+        "{error}"
+    );
+    assert_eq!(apps.records().len(), 1, "the record stays as it was found");
+    fake.assert_called_with(&bun_list_spec());
+    assert_eq!(
+        fake.calls().len(),
+        1,
+        "only update's presence listing ran: {:?}",
+        fake.calls()
+    );
+    fake.assert_no_unmatched_calls();
+}
+
 async fn assert_detect_backends_attaches(
     fixture: App,
     listing_spec: CommandSpec,

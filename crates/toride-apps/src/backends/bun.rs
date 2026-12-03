@@ -7,6 +7,10 @@
 //! project-local dependencies belong to a project's package manager runs,
 //! not to an app layer.
 //!
+//! A package that is not spelled like an npm package name is refused
+//! here too: a hand-built plan or a manifest record can carry one past
+//! the planner, and bun would read it as a flag.
+//!
 //! `bun pm -g ls` prints a text tree, not JSON: a header line, then one
 //! `├── name@version` or `└── name@version` row per global package. On a bun
 //! with nothing installed globally it exits 1 instead, which reads as an
@@ -26,7 +30,7 @@ use crate::backend::{
     ensure_update_allowed,
 };
 use crate::error::{Error, Result};
-use crate::plan::{Operation, Target};
+use crate::plan::{Operation, Target, is_npm_package_name, is_one_word};
 use crate::runner::{CommandRunner, command};
 
 const BUN: &str = "bun";
@@ -90,9 +94,16 @@ impl Backend for BunBackend {
 
     async fn install(&self, request: InstallRequest<'_>) -> Result<InstallOutcome> {
         ensure_install_allowed(&request)?;
-        let Operation::BunInstall { .. } = &request.plan.operation else {
+        let Operation::BunInstall {
+            package, version, ..
+        } = &request.plan.operation
+        else {
             return Err(misrouted_operation(&request.plan.operation));
         };
+        ensure_package_name(package)?;
+        if let Some(version) = version {
+            ensure_one_word_version(version)?;
+        }
         self.runner
             .run_checked(request.plan.operation.command_spec())
             .await?;
@@ -104,9 +115,10 @@ impl Backend for BunBackend {
 
     async fn uninstall(&self, request: UninstallRequest<'_>) -> Result<UninstallOutcome> {
         ensure_uninstall_allowed(&request)?;
-        let Operation::BunUninstall { .. } = &request.plan.operation else {
+        let Operation::BunUninstall { package, .. } = &request.plan.operation else {
             return Err(misrouted_operation(&request.plan.operation));
         };
+        ensure_package_name(package)?;
         self.runner
             .run_checked(request.plan.operation.command_spec())
             .await?;
@@ -117,9 +129,10 @@ impl Backend for BunBackend {
 
     async fn update(&self, request: UpdateRequest<'_>) -> Result<()> {
         ensure_update_allowed(&request)?;
-        let Operation::BunUpdate { .. } = &request.plan.operation else {
+        let Operation::BunUpdate { package, .. } = &request.plan.operation else {
             return Err(misrouted_operation(&request.plan.operation));
         };
+        ensure_package_name(package)?;
         self.runner
             .run_checked(request.plan.operation.command_spec())
             .await?;
@@ -136,12 +149,14 @@ impl Backend for BunBackend {
     }
 
     async fn available_versions(&self, id: &str) -> Result<Vec<Version>> {
+        ensure_package_name(id)?;
         let spec = command(BUN, ["info", "--global", id, "versions", "--json"]);
         let output = self.runner.run_checked(spec).await?;
         parse_bun_versions(&output.stdout)
     }
 
     async fn available_version(&self, id: &str) -> Result<Option<Version>> {
+        ensure_package_name(id)?;
         let spec = command(BUN, ["info", "--global", id, "version"]);
         let output = self.runner.run_checked(spec).await?;
         parse_bun_latest(&output.stdout)
@@ -149,9 +164,16 @@ impl Backend for BunBackend {
 
     fn install_sync(&self, request: InstallRequest<'_>) -> Result<InstallOutcome> {
         ensure_install_allowed(&request)?;
-        let Operation::BunInstall { .. } = &request.plan.operation else {
+        let Operation::BunInstall {
+            package, version, ..
+        } = &request.plan.operation
+        else {
             return Err(misrouted_operation(&request.plan.operation));
         };
+        ensure_package_name(package)?;
+        if let Some(version) = version {
+            ensure_one_word_version(version)?;
+        }
         self.runner
             .run_checked_sync(request.plan.operation.command_spec())?;
         Ok(InstallOutcome {
@@ -162,9 +184,10 @@ impl Backend for BunBackend {
 
     fn uninstall_sync(&self, request: UninstallRequest<'_>) -> Result<UninstallOutcome> {
         ensure_uninstall_allowed(&request)?;
-        let Operation::BunUninstall { .. } = &request.plan.operation else {
+        let Operation::BunUninstall { package, .. } = &request.plan.operation else {
             return Err(misrouted_operation(&request.plan.operation));
         };
+        ensure_package_name(package)?;
         self.runner
             .run_checked_sync(request.plan.operation.command_spec())?;
         Ok(UninstallOutcome {
@@ -174,9 +197,10 @@ impl Backend for BunBackend {
 
     fn update_sync(&self, request: UpdateRequest<'_>) -> Result<()> {
         ensure_update_allowed(&request)?;
-        let Operation::BunUpdate { .. } = &request.plan.operation else {
+        let Operation::BunUpdate { package, .. } = &request.plan.operation else {
             return Err(misrouted_operation(&request.plan.operation));
         };
+        ensure_package_name(package)?;
         self.runner
             .run_checked_sync(request.plan.operation.command_spec())?;
         Ok(())
@@ -191,12 +215,14 @@ impl Backend for BunBackend {
     }
 
     fn available_versions_sync(&self, id: &str) -> Result<Vec<Version>> {
+        ensure_package_name(id)?;
         let spec = command(BUN, ["info", "--global", id, "versions", "--json"]);
         let output = self.runner.run_checked_sync(spec)?;
         parse_bun_versions(&output.stdout)
     }
 
     fn available_version_sync(&self, id: &str) -> Result<Option<Version>> {
+        ensure_package_name(id)?;
         let spec = command(BUN, ["info", "--global", id, "version"]);
         let output = self.runner.run_checked_sync(spec)?;
         parse_bun_latest(&output.stdout)
@@ -289,6 +315,32 @@ fn misrouted_operation(operation: &Operation) -> Error {
     Error::Command(toride_runner::Error::Other(format!(
         "bun backend cannot execute non-bun operation: {operation:?}"
     )))
+}
+
+/// Refuse a package that is not spelled like an npm package name before it
+/// reaches argv. The planner refuses these first, but a hand-built plan or
+/// a manifest record can still bring one: `bun update -g --registry=…`
+/// re-resolves the whole global tree against that registry, and
+/// `bun add -g --trust` prints its usage and exits 0.
+fn ensure_package_name(package: &str) -> Result<()> {
+    if is_npm_package_name(package) {
+        return Ok(());
+    }
+    Err(Error::Command(toride_runner::Error::Other(format!(
+        "bun backend refuses package `{package}`: not spelled like `name` or `@scope/name`, so on a command line it could be read as a flag, a path, an archive or several words"
+    ))))
+}
+
+/// Refuse a version that is not one word: bun writes `pkg@1.5.0 --trust`
+/// into the global `package.json` as a range it cannot resolve.
+fn ensure_one_word_version(version: &Version) -> Result<()> {
+    if is_one_word(version.as_str()) {
+        return Ok(());
+    }
+    Err(Error::Command(toride_runner::Error::Other(format!(
+        "bun backend refuses version `{}`: it carries whitespace",
+        version.as_str()
+    ))))
 }
 
 fn output_parse_error(bun_command: &str, cause: impl std::fmt::Display) -> Error {
@@ -684,6 +736,150 @@ mod tests {
                 matches!(error, Error::ElevationRequired { .. }),
                 "{error:?}"
             );
+        }
+        assert!(fake.calls().is_empty(), "no refusal may dispatch");
+    }
+
+    #[tokio::test]
+    async fn every_verb_refuses_a_package_that_is_not_a_name_before_dispatching() {
+        let fake = FakeRunner::new().strict();
+        let backend = backend(&fake);
+        let target = target();
+        let install = install_plan(Operation::BunInstall {
+            package: "--trust".to_owned(),
+            version: None,
+            global: true,
+        });
+        let uninstall = uninstall_plan(Operation::BunUninstall {
+            package: "--registry=http://127.0.0.1:9/".to_owned(),
+            global: true,
+        });
+        let update = update_plan(Operation::BunUpdate {
+            package: "cowsay --trust".to_owned(),
+            global: true,
+        });
+        let refused = [
+            backend
+                .install(InstallRequest::new(&install, &target))
+                .await
+                .unwrap_err(),
+            backend
+                .uninstall(UninstallRequest::new(&uninstall, &target))
+                .await
+                .unwrap_err(),
+            backend
+                .update(UpdateRequest::new(&update, &target))
+                .await
+                .unwrap_err(),
+        ];
+        for (error, package) in refused.iter().zip([
+            "--trust",
+            "--registry=http://127.0.0.1:9/",
+            "cowsay --trust",
+        ]) {
+            assert!(
+                matches!(error, Error::Command(toride_runner::Error::Other(_))),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains(package), "{error}");
+        }
+        let tarball = install_plan(Operation::BunInstall {
+            package: "cowsay.tgz".to_owned(),
+            version: None,
+            global: true,
+        });
+        let error = backend
+            .install(InstallRequest::new(&tarball, &target))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::Command(toride_runner::Error::Other(_))),
+            "bun would extract cowsay.tgz from the working directory: {error:?}"
+        );
+        assert!(fake.calls().is_empty(), "no refusal may dispatch");
+    }
+
+    #[test]
+    fn sync_twins_refuse_a_package_that_is_not_a_name_before_dispatching() {
+        let fake = FakeRunner::new().strict();
+        let backend = backend(&fake);
+        let target = target();
+        let install = install_plan(Operation::BunInstall {
+            package: "--trust".to_owned(),
+            version: None,
+            global: true,
+        });
+        let uninstall = uninstall_plan(Operation::BunUninstall {
+            package: "--trust".to_owned(),
+            global: true,
+        });
+        let update = update_plan(Operation::BunUpdate {
+            package: "--trust".to_owned(),
+            global: true,
+        });
+        for error in [
+            backend
+                .install_sync(InstallRequest::new(&install, &target))
+                .unwrap_err(),
+            backend
+                .uninstall_sync(UninstallRequest::new(&uninstall, &target))
+                .unwrap_err(),
+            backend
+                .update_sync(UpdateRequest::new(&update, &target))
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, Error::Command(toride_runner::Error::Other(_))),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("--trust"), "{error}");
+        }
+        assert!(fake.calls().is_empty(), "no refusal may dispatch");
+    }
+
+    #[tokio::test]
+    async fn install_refuses_a_version_that_is_not_one_word_before_dispatching() {
+        let fake = FakeRunner::new().strict();
+        let backend = backend(&fake);
+        let plan = install_plan(Operation::BunInstall {
+            package: "cowsay".to_owned(),
+            version: Some(Version::new("1.5.0 --trust")),
+            global: true,
+        });
+        for error in [
+            backend
+                .install(InstallRequest::new(&plan, &target()))
+                .await
+                .unwrap_err(),
+            backend
+                .install_sync(InstallRequest::new(&plan, &target()))
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, Error::Command(toride_runner::Error::Other(_))),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("1.5.0 --trust"), "{error}");
+        }
+        assert!(fake.calls().is_empty(), "no refusal may dispatch");
+    }
+
+    #[tokio::test]
+    async fn version_probes_refuse_a_package_that_is_not_a_name_before_dispatching() {
+        let fake = FakeRunner::new().strict();
+        let backend = backend(&fake);
+        for id in ["--registry=http://127.0.0.1:9/", "--json"] {
+            for error in [
+                backend.available_versions(id).await.unwrap_err(),
+                backend.available_version(id).await.unwrap_err(),
+                backend.available_versions_sync(id).unwrap_err(),
+                backend.available_version_sync(id).unwrap_err(),
+            ] {
+                assert!(
+                    matches!(error, Error::Command(toride_runner::Error::Other(_))),
+                    "{id}: {error:?}"
+                );
+            }
         }
         assert!(fake.calls().is_empty(), "no refusal may dispatch");
     }

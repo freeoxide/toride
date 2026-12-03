@@ -48,7 +48,9 @@
 //!    routing refusals always outrank version refusals; distro and direct
 //!    methods take no version operand (the direct URL already addresses
 //!    the artifact) and refuse one the same way
-//!    ([`Error::VersionNotSelectable`]).
+//!    ([`Error::VersionNotSelectable`]). A bun package name that is not
+//!    spelled like `name` or `@scope/name` is refused the same way
+//!    ([`Error::InvalidPackage`]), before its version is looked at.
 
 use serde::{Deserialize, Serialize};
 use toride_registry::{
@@ -1087,7 +1089,9 @@ struct Resolved {
 /// - [`Error::VersionNotSelectable`] when `options` carries a version the
 ///   routed method cannot express;
 /// - [`Error::InvalidVersion`] when `options` carries a version that
-///   cannot be spelled into any native address at all.
+///   cannot be spelled into any native address at all;
+/// - [`Error::InvalidPackage`] when a bun method's package is not spelled
+///   like an npm package name.
 pub fn plan_install(app: &App, target: &Target, options: &InstallOptions) -> Result<InstallPlan> {
     if app.availability == Availability::Disabled {
         return Err(Error::AppDisabled {
@@ -1123,8 +1127,8 @@ pub fn plan_install(app: &App, target: &Target, options: &InstallOptions) -> Res
 ///
 /// # Errors
 ///
-/// [`Error::UnsupportedMethod`] only: the routing failures of
-/// [`plan_install`]; never [`Error::AppDisabled`] nor
+/// [`Error::UnsupportedMethod`] and [`Error::InvalidPackage`]: the routing
+/// failures of [`plan_install`]; never [`Error::AppDisabled`] nor
 /// [`Error::PlatformMismatch`], which are install-only gates.
 pub fn plan_uninstall(
     app: &App,
@@ -1510,18 +1514,21 @@ fn resolve_npm(
 
 /// bun arm: global CLI-tool scope (`-g`: the bun backend's managed
 /// scope), the version spelled as the `@`-joined spec bun shares with npm.
+/// The package has to be spelled like an npm package name first: anything
+/// else could be read on the command line as a flag.
 fn resolve_bun(
     app: &App,
     action: Action<'_>,
     package: &str,
     pin: Option<&str>,
 ) -> Result<Resolved> {
+    ensure_package_name(app, package)?;
     let operation = match action {
         Action::Install { version } => {
             let version = pinned_version(app, version, pin)?;
             if let Some(version) = version.as_ref() {
                 ensure_spellable_version(app, version)?;
-                ensure_bare_operand(app, "package", package, version, "@")?;
+                ensure_one_word_version(app, version)?;
             }
             Operation::BunInstall {
                 package: package.to_owned(),
@@ -1702,6 +1709,70 @@ fn ensure_bare_operand(
         });
     }
     Ok(())
+}
+
+/// Whether `name` is spelled like an npm package name: `name` or
+/// `@scope/name`, each part starting with a letter or digit and going on
+/// with letters, digits, `-`, `_` or `.`. Anything else could be read on a
+/// command line as a flag (`--trust`), a path (`../x`) or several words,
+/// and bun reads `x.tgz` as a tarball from the working directory, not a
+/// registry name, so the archive suffixes are refused too: none of this
+/// reaches argv.
+pub(crate) fn is_npm_package_name(name: &str) -> bool {
+    fn is_name_part(part: &str) -> bool {
+        let mut chars = part.chars();
+        chars
+            .next()
+            .is_some_and(|first| first.is_ascii_alphanumeric())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    }
+    fn ends_with_archive_suffix(name: &str) -> bool {
+        let bytes = name.as_bytes();
+        [".tgz", ".tar.gz", ".tar"].iter().any(|suffix| {
+            bytes
+                .len()
+                .checked_sub(suffix.len())
+                .and_then(|start| bytes.get(start..))
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix.as_bytes()))
+        })
+    }
+    !ends_with_archive_suffix(name)
+        && match name.split_once('/') {
+            Some((scope, inner)) => {
+                scope.strip_prefix('@').is_some_and(is_name_part) && is_name_part(inner)
+            }
+            None => is_name_part(name),
+        }
+}
+
+/// Whether `text` can be spelled as one argv element: no whitespace in it.
+pub(crate) fn is_one_word(text: &str) -> bool {
+    !text.chars().any(char::is_whitespace)
+}
+
+/// Refuse a package name that is not spelled like an npm package name.
+fn ensure_package_name(app: &App, package: &str) -> Result<()> {
+    if is_npm_package_name(package) {
+        return Ok(());
+    }
+    Err(Error::InvalidPackage {
+        app: app.id.as_str().to_owned(),
+        package: package.to_owned(),
+        reason: "not spelled like `name` or `@scope/name`: on a command line it could be read as a flag, a path, an archive or several words".to_owned(),
+    })
+}
+
+/// Refuse a version that carries whitespace: it goes into argv as one
+/// element, and no manager resolves a version with a space in it.
+fn ensure_one_word_version(app: &App, version: &Version) -> Result<()> {
+    if is_one_word(version.as_str()) {
+        return Ok(());
+    }
+    Err(Error::InvalidVersion {
+        app: app.id.as_str().to_owned(),
+        version: version.as_str().to_owned(),
+        reason: "the version carries whitespace: it cannot be spelled as one word".to_owned(),
+    })
 }
 
 /// Direct arm (the `direct` feature): the URL is the fully-resolved
@@ -2408,7 +2479,10 @@ mod tests {
             &InstallOptions::new().version(Some(Version::new("5.4.5"))),
         )
         .unwrap_err();
-        assert!(matches!(error, Error::InvalidVersion { .. }), "{error:?}");
+        assert!(
+            matches!(error, Error::InvalidPackage { .. }),
+            "a spec in the name's place is refused as a package name, before the version: {error:?}"
+        );
         let error = plan_install(
             &app_with(bun_method("typescript", Some("5.4.5"))),
             &macos(),
@@ -2442,6 +2516,97 @@ mod tests {
             "the uninstall addresses the name, never the versioned spec"
         );
         assert_eq!(plan.backend, BackendId::Bun);
+    }
+
+    #[test]
+    fn a_bun_package_that_is_not_a_name_never_reaches_argv() {
+        for package in [
+            "--trust",
+            "--registry=http://127.0.0.1:9/",
+            "cowsay --trust",
+            "a;b",
+            "../cowsay",
+            "cowsay@1.5.0",
+            "cowsay.tgz",
+            "@evil/tool.tar.gz",
+            "",
+        ] {
+            let app = app_with(bun_method(package, None));
+            let error = plan_install(&app, &macos(), &InstallOptions::default()).unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidPackage { .. }),
+                "{package:?}: {error:?}"
+            );
+            if !package.is_empty() {
+                assert!(
+                    error.to_string().contains(&format!("`{package}`")),
+                    "the refusal names the package: {error}"
+                );
+            }
+            let error = plan_uninstall(&app, &macos(), &UninstallOptions::default()).unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidPackage { .. }),
+                "{package:?}: {error:?}"
+            );
+        }
+        for package in [
+            "cowsay",
+            "@anthropic-ai/claude-code",
+            "@types/node",
+            "@my.org/tool.v2",
+            "JSONStream",
+        ] {
+            let plan = plan_install(
+                &app_with(bun_method(package, None)),
+                &macos(),
+                &InstallOptions::default(),
+            )
+            .unwrap_or_else(|error| panic!("{package:?} is a package name: {error}"));
+            assert_eq!(
+                plan.operation.argv(),
+                ["bun", "add", "-g", package],
+                "{package:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bun_version_that_is_not_one_word_is_refused() {
+        for version in ["1.5.0 --trust", "1.5.0\t--registry=x", "1.5.0\n"] {
+            let error = plan_install(
+                &app_with(bun_method("cowsay", Some(version))),
+                &macos(),
+                &InstallOptions::default(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidVersion { .. }),
+                "{version:?}: {error:?}"
+            );
+            let error = plan_install(
+                &app_with(bun_method("cowsay", None)),
+                &macos(),
+                &InstallOptions::new().version(Some(Version::new(version))),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidVersion { .. }),
+                "{version:?}: {error:?}"
+            );
+        }
+        for version in ["1.5.0", "^1.5.0", "latest"] {
+            let plan = plan_install(
+                &app_with(bun_method("cowsay", Some(version))),
+                &macos(),
+                &InstallOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                plan.operation.argv(),
+                ["bun", "add", "-g", &format!("cowsay@{version}")],
+                "{version:?}"
+            );
+        }
     }
 
     #[test]
