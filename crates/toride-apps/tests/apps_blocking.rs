@@ -1532,7 +1532,7 @@ fn bun_records_update_and_uninstall_replay_the_recorded_package() {
         .respond(bun_listing(), bun_tree("typescript", "5.4.5"))
         .respond(bun_offered_version(), CommandOutput::from_stdout("5.5.0\n"))
         .respond(
-            command("bun", ["update", "-g", "typescript"]),
+            command("bun", ["update", "-g", "--latest", "typescript"]),
             CommandOutput::from_stdout("installed typescript@5.5.0"),
         )
         .respond(bun_listing(), bun_tree("typescript", "5.5.0"))
@@ -1551,7 +1551,7 @@ fn bun_records_update_and_uninstall_replay_the_recorded_package() {
             to: Some(Version::new("5.5.0")),
         }
     );
-    fake.assert_called_with(&command("bun", ["update", "-g", "typescript"]));
+    fake.assert_called_with(&command("bun", ["update", "-g", "--latest", "typescript"]));
     let on_disk = std::fs::read_to_string(path.as_std_path()).unwrap();
     assert!(on_disk.contains("5.5.0"), "{on_disk}");
 

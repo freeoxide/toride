@@ -161,18 +161,25 @@
 //! - [`InstallMethod::Bun`] routes through the planner the same way:
 //!   [`Operation::BunInstall`] / [`Operation::BunUninstall`] /
 //!   [`Operation::BunUpdate`] run `bun add -g` / `bun remove -g` /
-//!   `bun update -g`, executed by [`BunBackend`]. It auto-attaches
-//!   through [`detect_backends`](AppsBuilder::detect_backends) when
-//!   `bun` is discoverable, or per-instance through the builder's `bun`
-//!   slot, and records carry the package name ([`NativeIds::Bun`]).
+//!   `bun update -g --latest` (without `--latest`, bun leaves an exactly
+//!   pinned package where it is), executed by [`BunBackend`]. It
+//!   auto-attaches through
+//!   [`detect_backends`](AppsBuilder::detect_backends) when `bun` is
+//!   discoverable, or per-instance through the builder's `bun` slot, and
+//!   records carry the package name ([`NativeIds::Bun`]).
 //!   Default-feature and tokio-free like npm. Its listing is bun's text
 //!   tree (`bun pm -g ls`), which exits 1 on a bun with nothing
 //!   installed globally and reads as empty; versions come from
 //!   `bun info --global`. The package has to be spelled like an npm
-//!   package name (`name` or `@scope/name`): the planner refuses anything
-//!   else, since bun reads `--trust` there as a flag and `x.tgz` as a
-//!   tarball from the working directory, and so does the backend for a
-//!   plan or a record that carries one.
+//!   package name (`name` or `@scope/name`) and the version like an exact
+//!   version (`1.5.0`, `1.2.3-beta.1`): the planner refuses anything
+//!   else, since bun reads `--trust` there as a flag, `x.tgz` as a
+//!   tarball from the working directory and `file:…` as a directory to
+//!   install, and so does the backend for a plan or a record that carries
+//!   one. The backend manages the global scope only and refuses an
+//!   operation that asks for less: `bun add` without `-g` writes a
+//!   `package.json`, a lockfile and `node_modules` into the working
+//!   directory.
 //! - [`InstallMethod::Direct`] → `DirectInstall` / `DirectUninstall`
 //!   operations under the non-default `direct`
 //!   feature: toride-installer's sha256-enforcing pipeline (`Strict` by

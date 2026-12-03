@@ -1636,6 +1636,72 @@ mod tests {
     }
 
     #[test]
+    fn detect_many_sweeps_the_bun_tree_once_for_all_names() {
+        let list_spec = command("bun", ["pm", "-g", "ls"]);
+        let fake = FakeRunner::new().strict().respond(
+            list_spec.clone(),
+            CommandOutput::from_stdout(
+                "/home/u/.bun/install/global node_modules (2)\n\
+                 ├── @types/node@22.1.0\n\
+                 └── typescript@5.4.5\n",
+            ),
+        );
+        let detector = MultiSourceDetector::builder()
+            .runner(seam(&fake))
+            .path_dirs(Vec::new())
+            .bun(BunBackend::new(seam(&fake)))
+            .build();
+
+        let hits = detector.detect_many(&["typescript", "@types/node", "left-pad"]);
+
+        let mut names: Vec<&str> = hits.iter().map(|hit| hit.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["@types/node", "typescript"], "{hits:?}");
+        assert!(
+            hits.iter()
+                .all(|hit| hit.source == DetectionSource::Bun && hit.version.is_some()),
+            "{hits:?}"
+        );
+        assert_eq!(
+            fake.calls().len(),
+            1,
+            "one listing for the whole sweep, none per name: {:?}",
+            fake.calls()
+        );
+    }
+
+    #[test]
+    fn detector_builder_auto_attaches_a_discoverable_bun_backend() {
+        if !toride_runner::discovery::binary_exists("bun") {
+            return;
+        }
+        let list_spec = command("bun", ["pm", "-g", "ls"]);
+        // Lenient: whichever other managers this host carries answer their
+        // listings with empty success, and only bun's tree has a row.
+        let fake = FakeRunner::new().respond(
+            list_spec.clone(),
+            CommandOutput::from_stdout(
+                "/home/u/.bun/install/global node_modules (1)\n└── typescript@5.4.5\n",
+            ),
+        );
+        let detector = MultiSourceDetector::builder()
+            .runner(seam(&fake))
+            .path_dirs(Vec::new())
+            .detect_backends()
+            .expect("detection skips absent binaries, never errors")
+            .build();
+
+        let hits = detector.detect("typescript");
+        let bun_hits: Vec<_> = hits
+            .iter()
+            .filter(|hit| hit.source == DetectionSource::Bun)
+            .collect();
+        assert_eq!(bun_hits.len(), 1, "{hits:?}");
+        assert_eq!(bun_hits[0].version.as_deref(), Some("5.4.5"));
+        fake.assert_called_with(&list_spec);
+    }
+
+    #[test]
     fn brew_flatpak_and_distro_probes_map_their_native_sources() {
         let brew_spec = command("brew", ["info", "--json=v2", "--installed"]);
         let flatpak_spec = command(

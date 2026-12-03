@@ -460,7 +460,8 @@ pub enum Operation {
         /// scope.
         global: bool,
     },
-    /// `bun update [-g] <package>`: bun's own per-package upgrade verb.
+    /// `bun update [-g] --latest <package>`: without `--latest` bun leaves
+    /// an exactly pinned package where it is.
     BunUpdate {
         /// npm package name.
         package: String,
@@ -663,7 +664,13 @@ impl Operation {
                 global_argv("bun", "remove", package, None, *global)
             }
             Self::BunUpdate { package, global } => {
-                global_argv("bun", "update", package, None, *global)
+                let mut parts = vec!["bun", "update"];
+                if *global {
+                    parts.push("-g");
+                }
+                parts.push("--latest");
+                parts.push(package.as_str());
+                argv(&parts)
             }
             Self::CargoInstall { crate_, version } => {
                 cargo_install_argv(crate_, version.as_ref(), false)
@@ -1528,7 +1535,7 @@ fn resolve_bun(
             let version = pinned_version(app, version, pin)?;
             if let Some(version) = version.as_ref() {
                 ensure_spellable_version(app, version)?;
-                ensure_one_word_version(app, version)?;
+                ensure_exact_version(app, version)?;
             }
             Operation::BunInstall {
                 package: package.to_owned(),
@@ -1745,9 +1752,16 @@ pub(crate) fn is_npm_package_name(name: &str) -> bool {
         }
 }
 
-/// Whether `text` can be spelled as one argv element: no whitespace in it.
-pub(crate) fn is_one_word(text: &str) -> bool {
-    !text.chars().any(char::is_whitespace)
+/// Whether `text` is spelled like an exact version: a digit first, then
+/// digits, letters, dots, hyphens and a `+` for build metadata (`1.5.0`,
+/// `1.2.3-beta.1+build.5`). bun and pnpm take dependency specifiers where
+/// a version looks like it belongs: `file:…` installed an arbitrary
+/// directory, and `https:…`, `github:…` and `npm:…` all reach argv as one
+/// word, so "one word" is not enough of a check.
+pub(crate) fn is_exact_version(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars.next().is_some_and(|first| first.is_ascii_digit())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
 }
 
 /// Refuse a package name that is not spelled like an npm package name.
@@ -1762,16 +1776,17 @@ fn ensure_package_name(app: &App, package: &str) -> Result<()> {
     })
 }
 
-/// Refuse a version that carries whitespace: it goes into argv as one
-/// element, and no manager resolves a version with a space in it.
-fn ensure_one_word_version(app: &App, version: &Version) -> Result<()> {
-    if is_one_word(version.as_str()) {
+/// Refuse a version that is not an exact spelling: it goes into argv as
+/// one element, and bun and pnpm read a range, a tag or a `file:` URL as
+/// the thing to install.
+fn ensure_exact_version(app: &App, version: &Version) -> Result<()> {
+    if is_exact_version(version.as_str()) {
         return Ok(());
     }
     Err(Error::InvalidVersion {
         app: app.id.as_str().to_owned(),
         version: version.as_str().to_owned(),
-        reason: "the version carries whitespace: it cannot be spelled as one word".to_owned(),
+        reason: "not spelled like an exact version (`1.5.0`, `1.2.3-beta.1`): a flag, a range, a tag or a `file:`/`https:`/`github:` specifier could stand in its place".to_owned(),
     })
 }
 
@@ -2571,8 +2586,19 @@ mod tests {
     }
 
     #[test]
-    fn a_bun_version_that_is_not_one_word_is_refused() {
-        for version in ["1.5.0 --trust", "1.5.0\t--registry=x", "1.5.0\n"] {
+    fn a_bun_version_that_is_not_an_exact_spelling_is_refused() {
+        for version in [
+            "1.5.0 --trust",
+            "1.5.0\t--registry=x",
+            "1.5.0\n",
+            "",
+            "^1.5.0",
+            "latest",
+            "file:/tmp/evil-pkg",
+            "https://registry.example/cowsay-1.5.0.tgz",
+            "github:evil/cowsay",
+            "npm:other@1.0.0",
+        ] {
             let error = plan_install(
                 &app_with(bun_method("cowsay", Some(version))),
                 &macos(),
@@ -2594,7 +2620,7 @@ mod tests {
                 "{version:?}: {error:?}"
             );
         }
-        for version in ["1.5.0", "^1.5.0", "latest"] {
+        for version in ["1.5.0", "1.2.3-beta.1", "1.2.3+build.5", "0.0.0"] {
             let plan = plan_install(
                 &app_with(bun_method("cowsay", Some(version))),
                 &macos(),
@@ -2883,7 +2909,15 @@ mod tests {
                 global: true,
             }
             .argv(),
-            ["bun", "update", "-g", "typescript"]
+            ["bun", "update", "-g", "--latest", "typescript"]
+        );
+        assert_eq!(
+            Operation::BunUpdate {
+                package: "typescript".to_owned(),
+                global: false,
+            }
+            .argv(),
+            ["bun", "update", "--latest", "typescript"]
         );
     }
 

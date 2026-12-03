@@ -3637,7 +3637,10 @@ mod tests {
             "the uninstall replays the recorded global scope and drops the pin"
         );
         let update = update_plan_from_record(&TorideId::slugify("cowsay"), &record).unwrap();
-        assert_eq!(update.operation.argv(), ["bun", "update", "-g", "cowsay"]);
+        assert_eq!(
+            update.operation.argv(),
+            ["bun", "update", "-g", "--latest", "cowsay"]
+        );
         assert!(
             !update.requires_elevation,
             "a global bun package never needs root"

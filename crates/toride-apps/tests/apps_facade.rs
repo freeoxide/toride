@@ -4858,7 +4858,7 @@ fn bun_remove_global_spec(package: &str) -> CommandSpec {
 }
 
 fn bun_update_global_spec(package: &str) -> CommandSpec {
-    command("bun", ["update", "-g", package])
+    command("bun", ["update", "-g", "--latest", package])
 }
 
 fn bun_info_version_spec(package: &str) -> CommandSpec {

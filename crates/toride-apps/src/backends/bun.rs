@@ -30,7 +30,7 @@ use crate::backend::{
     ensure_update_allowed,
 };
 use crate::error::{Error, Result};
-use crate::plan::{Operation, Target, is_npm_package_name, is_one_word};
+use crate::plan::{Operation, Target, is_exact_version, is_npm_package_name};
 use crate::runner::{CommandRunner, command};
 
 const BUN: &str = "bun";
@@ -95,14 +95,17 @@ impl Backend for BunBackend {
     async fn install(&self, request: InstallRequest<'_>) -> Result<InstallOutcome> {
         ensure_install_allowed(&request)?;
         let Operation::BunInstall {
-            package, version, ..
+            package,
+            version,
+            global,
         } = &request.plan.operation
         else {
             return Err(misrouted_operation(&request.plan.operation));
         };
+        ensure_global(&request.plan.operation, *global)?;
         ensure_package_name(package)?;
         if let Some(version) = version {
-            ensure_one_word_version(version)?;
+            ensure_exact_version(version)?;
         }
         self.runner
             .run_checked(request.plan.operation.command_spec())
@@ -115,9 +118,10 @@ impl Backend for BunBackend {
 
     async fn uninstall(&self, request: UninstallRequest<'_>) -> Result<UninstallOutcome> {
         ensure_uninstall_allowed(&request)?;
-        let Operation::BunUninstall { package, .. } = &request.plan.operation else {
+        let Operation::BunUninstall { package, global } = &request.plan.operation else {
             return Err(misrouted_operation(&request.plan.operation));
         };
+        ensure_global(&request.plan.operation, *global)?;
         ensure_package_name(package)?;
         self.runner
             .run_checked(request.plan.operation.command_spec())
@@ -129,9 +133,10 @@ impl Backend for BunBackend {
 
     async fn update(&self, request: UpdateRequest<'_>) -> Result<()> {
         ensure_update_allowed(&request)?;
-        let Operation::BunUpdate { package, .. } = &request.plan.operation else {
+        let Operation::BunUpdate { package, global } = &request.plan.operation else {
             return Err(misrouted_operation(&request.plan.operation));
         };
+        ensure_global(&request.plan.operation, *global)?;
         ensure_package_name(package)?;
         self.runner
             .run_checked(request.plan.operation.command_spec())
@@ -165,14 +170,17 @@ impl Backend for BunBackend {
     fn install_sync(&self, request: InstallRequest<'_>) -> Result<InstallOutcome> {
         ensure_install_allowed(&request)?;
         let Operation::BunInstall {
-            package, version, ..
+            package,
+            version,
+            global,
         } = &request.plan.operation
         else {
             return Err(misrouted_operation(&request.plan.operation));
         };
+        ensure_global(&request.plan.operation, *global)?;
         ensure_package_name(package)?;
         if let Some(version) = version {
-            ensure_one_word_version(version)?;
+            ensure_exact_version(version)?;
         }
         self.runner
             .run_checked_sync(request.plan.operation.command_spec())?;
@@ -184,9 +192,10 @@ impl Backend for BunBackend {
 
     fn uninstall_sync(&self, request: UninstallRequest<'_>) -> Result<UninstallOutcome> {
         ensure_uninstall_allowed(&request)?;
-        let Operation::BunUninstall { package, .. } = &request.plan.operation else {
+        let Operation::BunUninstall { package, global } = &request.plan.operation else {
             return Err(misrouted_operation(&request.plan.operation));
         };
+        ensure_global(&request.plan.operation, *global)?;
         ensure_package_name(package)?;
         self.runner
             .run_checked_sync(request.plan.operation.command_spec())?;
@@ -197,9 +206,10 @@ impl Backend for BunBackend {
 
     fn update_sync(&self, request: UpdateRequest<'_>) -> Result<()> {
         ensure_update_allowed(&request)?;
-        let Operation::BunUpdate { package, .. } = &request.plan.operation else {
+        let Operation::BunUpdate { package, global } = &request.plan.operation else {
             return Err(misrouted_operation(&request.plan.operation));
         };
+        ensure_global(&request.plan.operation, *global)?;
         ensure_package_name(package)?;
         self.runner
             .run_checked_sync(request.plan.operation.command_spec())?;
@@ -331,14 +341,27 @@ fn ensure_package_name(package: &str) -> Result<()> {
     ))))
 }
 
-/// Refuse a version that is not one word: bun writes `pkg@1.5.0 --trust`
-/// into the global `package.json` as a range it cannot resolve.
-fn ensure_one_word_version(version: &Version) -> Result<()> {
-    if is_one_word(version.as_str()) {
+/// Refuse an operation outside the global scope: `bun add` without `-g`
+/// writes a `package.json`, a lockfile and `node_modules` into whatever
+/// directory the process runs in. The planner only spells global ones.
+fn ensure_global(operation: &Operation, global: bool) -> Result<()> {
+    if global {
         return Ok(());
     }
     Err(Error::Command(toride_runner::Error::Other(format!(
-        "bun backend refuses version `{}`: it carries whitespace",
+        "bun backend manages the global scope only and refuses {operation:?}"
+    ))))
+}
+
+/// Refuse a version that is not an exact spelling: bun writes
+/// `pkg@1.5.0 --trust` into the global `package.json` as a range it cannot
+/// resolve, and `pkg@file:/path` installs that directory.
+fn ensure_exact_version(version: &Version) -> Result<()> {
+    if is_exact_version(version.as_str()) {
+        return Ok(());
+    }
+    Err(Error::Command(toride_runner::Error::Other(format!(
+        "bun backend refuses version `{}`: not an exact spelling such as `1.5.0`, so on a command line it could be read as a flag, a range, a tag or a `file:`/`https:` source",
         version.as_str()
     ))))
 }
@@ -632,7 +655,7 @@ mod tests {
     #[tokio::test]
     async fn uninstall_and_update_run_the_planned_argv() {
         let uninstall_spec = command("bun", ["remove", "-g", "typescript"]);
-        let update_spec = command("bun", ["update", "-g", "typescript"]);
+        let update_spec = command("bun", ["update", "-g", "--latest", "typescript"]);
         let fake = FakeRunner::new()
             .strict()
             .respond(
@@ -838,30 +861,196 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn install_refuses_a_version_that_is_not_one_word_before_dispatching() {
+    async fn install_refuses_a_version_that_is_not_an_exact_spelling_before_dispatching() {
+        for version in [
+            "1.5.0 --trust",
+            "",
+            "^1.5.0",
+            "latest",
+            "file:/tmp/evil-pkg",
+            "https://registry.example/cowsay-1.5.0.tgz",
+            "npm:other@1.0.0",
+        ] {
+            let fake = FakeRunner::new().strict();
+            let backend = backend(&fake);
+            let plan = install_plan(Operation::BunInstall {
+                package: "cowsay".to_owned(),
+                version: Some(Version::new(version)),
+                global: true,
+            });
+            for error in [
+                backend
+                    .install(InstallRequest::new(&plan, &target()))
+                    .await
+                    .unwrap_err(),
+                backend
+                    .install_sync(InstallRequest::new(&plan, &target()))
+                    .unwrap_err(),
+            ] {
+                assert!(
+                    matches!(error, Error::Command(toride_runner::Error::Other(_))),
+                    "{version:?}: {error:?}"
+                );
+                assert!(error.to_string().contains(version), "{error}");
+            }
+            assert!(fake.calls().is_empty(), "no refusal may dispatch");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_verb_refuses_an_operation_outside_the_global_scope() {
         let fake = FakeRunner::new().strict();
         let backend = backend(&fake);
-        let plan = install_plan(Operation::BunInstall {
+        let target = target();
+        let install = install_plan(Operation::BunInstall {
             package: "cowsay".to_owned(),
-            version: Some(Version::new("1.5.0 --trust")),
-            global: true,
+            version: None,
+            global: false,
+        });
+        let uninstall = uninstall_plan(Operation::BunUninstall {
+            package: "cowsay".to_owned(),
+            global: false,
+        });
+        let update = update_plan(Operation::BunUpdate {
+            package: "cowsay".to_owned(),
+            global: false,
         });
         for error in [
             backend
-                .install(InstallRequest::new(&plan, &target()))
+                .install(InstallRequest::new(&install, &target))
                 .await
                 .unwrap_err(),
             backend
-                .install_sync(InstallRequest::new(&plan, &target()))
+                .uninstall(UninstallRequest::new(&uninstall, &target))
+                .await
+                .unwrap_err(),
+            backend
+                .update(UpdateRequest::new(&update, &target))
+                .await
+                .unwrap_err(),
+            backend
+                .install_sync(InstallRequest::new(&install, &target))
+                .unwrap_err(),
+            backend
+                .uninstall_sync(UninstallRequest::new(&uninstall, &target))
+                .unwrap_err(),
+            backend
+                .update_sync(UpdateRequest::new(&update, &target))
                 .unwrap_err(),
         ] {
             assert!(
                 matches!(error, Error::Command(toride_runner::Error::Other(_))),
                 "{error:?}"
             );
-            assert!(error.to_string().contains("1.5.0 --trust"), "{error}");
+            assert!(error.to_string().contains("global scope only"), "{error}");
         }
-        assert!(fake.calls().is_empty(), "no refusal may dispatch");
+        assert!(
+            fake.calls().is_empty(),
+            "`bun add` without -g writes into the working directory, so nothing may dispatch"
+        );
+    }
+
+    fn assert_command_ran_and_failed(fake: &FakeRunner, error: &Error) {
+        assert!(
+            matches!(error, Error::Command(_)),
+            "a non-zero exit is a command error: {error:?}"
+        );
+        assert!(error.to_string().contains("404"), "{error}");
+        assert_eq!(fake.calls().len(), 1, "the command ran");
+    }
+
+    #[tokio::test]
+    async fn a_failed_command_is_an_error_on_every_verb() {
+        let target = target();
+        let failed = || {
+            CommandOutput::from_stderr(
+                "error: GET https://registry.npmjs.org/typescript - 404\n",
+                1,
+            )
+        };
+
+        let fake = FakeRunner::new()
+            .strict()
+            .respond(command("bun", ["add", "-g", "typescript"]), failed());
+        let bun = backend(&fake);
+        assert_command_ran_and_failed(
+            &fake,
+            &bun.install(InstallRequest::new(
+                &install_plan(install_operation()),
+                &target,
+            ))
+            .await
+            .unwrap_err(),
+        );
+
+        let fake = FakeRunner::new()
+            .strict()
+            .respond(command("bun", ["add", "-g", "typescript"]), failed());
+        let bun = backend(&fake);
+        assert_command_ran_and_failed(
+            &fake,
+            &bun.install_sync(InstallRequest::new(
+                &install_plan(install_operation()),
+                &target,
+            ))
+            .unwrap_err(),
+        );
+
+        let fake = FakeRunner::new()
+            .strict()
+            .respond(command("bun", ["remove", "-g", "typescript"]), failed());
+        let bun = backend(&fake);
+        assert_command_ran_and_failed(
+            &fake,
+            &bun.uninstall(UninstallRequest::new(
+                &uninstall_plan(uninstall_operation()),
+                &target,
+            ))
+            .await
+            .unwrap_err(),
+        );
+
+        let fake = FakeRunner::new()
+            .strict()
+            .respond(command("bun", ["remove", "-g", "typescript"]), failed());
+        let bun = backend(&fake);
+        assert_command_ran_and_failed(
+            &fake,
+            &bun.uninstall_sync(UninstallRequest::new(
+                &uninstall_plan(uninstall_operation()),
+                &target,
+            ))
+            .unwrap_err(),
+        );
+
+        let fake = FakeRunner::new().strict().respond(
+            command("bun", ["update", "-g", "--latest", "typescript"]),
+            failed(),
+        );
+        let bun = backend(&fake);
+        assert_command_ran_and_failed(
+            &fake,
+            &bun.update(UpdateRequest::new(
+                &update_plan(update_operation()),
+                &target,
+            ))
+            .await
+            .unwrap_err(),
+        );
+
+        let fake = FakeRunner::new().strict().respond(
+            command("bun", ["update", "-g", "--latest", "typescript"]),
+            failed(),
+        );
+        let bun = backend(&fake);
+        assert_command_ran_and_failed(
+            &fake,
+            &bun.update_sync(UpdateRequest::new(
+                &update_plan(update_operation()),
+                &target,
+            ))
+            .unwrap_err(),
+        );
     }
 
     #[tokio::test]
@@ -907,6 +1096,28 @@ mod tests {
             ))
             .unwrap_err();
         assert!(matches!(error, Error::DryRun { .. }), "{error:?}");
+
+        for error in [
+            backend
+                .uninstall_sync(UninstallRequest::new(
+                    &uninstall_plan(uninstall_operation()).dry_run(true),
+                    &target(),
+                ))
+                .unwrap_err(),
+            backend
+                .update_sync(UpdateRequest::new(
+                    &update_plan(update_operation()).dry_run(true),
+                    &target(),
+                ))
+                .unwrap_err(),
+        ] {
+            assert!(matches!(error, Error::DryRun { .. }), "{error:?}");
+        }
+        assert_eq!(
+            fake.calls().len(),
+            1,
+            "only the install ran; the dry-run refusals dispatched nothing"
+        );
     }
 
     #[test]

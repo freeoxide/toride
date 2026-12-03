@@ -493,16 +493,8 @@ async fn bun_facade_installs_probes_updates_and_uninstalls_a_real_global_package
         "status re-read the real bun tree"
     );
 
-    let updated = apps
-        .update(&id, &AppUpdateOptions::new())
-        .await
-        .expect("bun update -g succeeds");
-    let to = assert_updated(&updated, Some("1.5.0"));
-    assert_eq!(
-        to.as_deref(),
-        Some("1.5.0"),
-        "bun add -g pkg@x.y.z writes an exact pin, and bun update -g stays inside it: {to:?}"
-    );
+    // `--latest` is what moves the pin: `bun update -g cowsay` leaves `cowsay@1.5.0` where it is.
+    assert_update_to_current(&mut apps, &id, BackendId::Bun, "1.5.0").await;
 
     assert_removed(
         &apps
