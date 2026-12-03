@@ -136,8 +136,9 @@ fn managed_comment_namespaces_are_rejected_anywhere_in_the_comment() {
     }
 }
 
-/// The step-index segment is terminated with a delimiter, so a
-/// contains-based delete of step 1's comment cannot also match step 10's.
+/// The step-index and range-index segments are terminated with a
+/// delimiter, so a contains-based delete of one comment cannot also match
+/// a wider index's comment.
 #[test]
 fn rule_comments_do_not_collide_across_step_indices() {
     for step in 1..=12 {
@@ -147,11 +148,19 @@ fn rule_comments_do_not_collide_across_step_indices() {
             !wide.contains(&narrow),
             "{narrow:?} must not match inside {wide:?}"
         );
-        let suffixed = rule_comment("web", step, Some("edge"), Some("cf4:0"));
-        let wide_suffixed = rule_comment("web", step * 10, Some("edge"), Some("cf4:0"));
+        let suffixed = rule_comment("web", step, Some("edge"), Some("cf4:0:"));
+        let wide_suffixed = rule_comment("web", step * 10, Some("edge"), Some("cf4:0:"));
         assert!(
             !wide_suffixed.contains(&suffixed),
             "{suffixed:?} must not match inside {wide_suffixed:?}"
+        );
+    }
+    for idx in 1..=12 {
+        let narrow = rule_comment("web", 1, None, Some(&format!("cf4:{idx}:")));
+        let wide = rule_comment("web", 1, None, Some(&format!("cf4:{}:", idx * 10)));
+        assert!(
+            !wide.contains(&narrow),
+            "{narrow:?} must not match inside {wide:?}"
         );
     }
 }
@@ -221,8 +230,56 @@ fn cloudflare_rules_expand_per_range_with_stable_comments() {
             .iter()
             .all(|(c, _)| c.starts_with("toride:tpl:web:0:cf4:"))
     );
+    assert_eq!(rules[0].0, "toride:tpl:web:0:cf4:0:");
+    assert_eq!(
+        rules[rules.len() - 1].0,
+        format!("toride:tpl:web:0:cf4:{}:", rules.len() - 1)
+    );
     let unique: std::collections::HashSet<_> = rules.iter().map(|(c, _)| c).collect();
     assert_eq!(unique.len(), rules.len());
+}
+
+/// `$cloudflare` expansion terminates the per-range suffix index, so a
+/// contains-based delete of one range's comment cannot also match a wider
+/// index's comment. Fails on the pre-termination `cf4:<idx>` suffixes
+/// (`cf4:1` sits inside `cf4:10`).
+#[test]
+fn cloudflare_rule_comments_do_not_collide_across_range_indices() {
+    let template = parse_str(
+        "template = \"1\"\nid = \"web\"\nname = \"n\"\n[[firewall]]\naction = \"allow\"\nfrom = \"$cloudflare\"\nto_port = 443\n",
+    )
+    .unwrap();
+    let v4: Vec<IpNet> = (0..12)
+        .map(|i| format!("10.{i}.0.0/16").parse().unwrap())
+        .collect();
+    let v6: Vec<IpNet> = (0..3)
+        .map(|i| format!("2400:cb00:{i}::/48").parse().unwrap())
+        .collect();
+    let ranges = ufw_kit::cloudflare::CloudflareRanges {
+        v4,
+        v6,
+        source: ufw_kit::cloudflare::RangeSource::Live,
+    };
+    let rules = template.firewall_rules(&ranges).unwrap();
+    assert_eq!(rules.len(), 15);
+
+    let comments: Vec<String> = rules.iter().map(|(c, _)| c.clone()).collect();
+    assert_eq!(comments[0], "toride:tpl:web:0:cf4:0:");
+    assert_eq!(comments[11], "toride:tpl:web:0:cf4:11:");
+    assert_eq!(comments[12], "toride:tpl:web:0:cf6:12:");
+    assert_eq!(comments[14], "toride:tpl:web:0:cf6:14:");
+    for a in &comments {
+        assert!(
+            a.starts_with(&template_wipe_prefix("web")),
+            "{a:?} must sit inside the wipe prefix"
+        );
+        for b in &comments {
+            assert!(
+                a == b || !b.contains(a.as_str()),
+                "{a:?} must not match inside {b:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -256,8 +313,8 @@ fn cloudflare_ssh_preset_resolves_with_admin_ranges() {
 
 #[test]
 fn comment_and_wipe_helpers_are_consistent() {
-    let comment = rule_comment("web", 0, Some("web edge"), Some("cf4:3"));
-    assert_eq!(comment, "toride:tpl:web:0:cf4:3 web edge");
+    let comment = rule_comment("web", 0, Some("web edge"), Some("cf4:3:"));
+    assert_eq!(comment, "toride:tpl:web:0:cf4:3: web edge");
     assert!(comment.starts_with(&template_wipe_prefix("web")));
 }
 

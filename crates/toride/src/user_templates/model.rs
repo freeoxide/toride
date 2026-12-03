@@ -9,6 +9,7 @@ use ipnet::IpNet;
 use serde::Deserialize;
 use toride_apps::{DistroFamily, InstallMethod};
 use ufw_kit::cloudflare::{CF_PROXY_COMMENT_PREFIX, CF_SSH_COMMENT_PREFIX, CloudflareRanges};
+use ufw_kit::presets::PRESET_CF_COMMENT_PREFIX;
 use ufw_kit::{Action, Address, Direction, Protocol, ProtocolFilter, RuleSpec};
 
 /// Schema version this module parses; templates declare `template = "1"`.
@@ -685,7 +686,9 @@ fn known_preset(name: &str) -> bool {
 /// expanded `$cloudflare` rules and the author's free text after the
 /// namespace. The step index always ends with a delimiter so a
 /// contains-based delete of one step's comment can never also match a
-/// wider step's comment (`:1:` is not inside `:10:`).
+/// wider step's comment (`:1:` is not inside `:10:`); the `$cloudflare`
+/// suffix likewise terminates its range index (`cf4:1:` is not inside
+/// `cf4:10:`), so a `suffix` must always be delimiter-terminated.
 #[must_use]
 pub fn rule_comment(
     template_id: &str,
@@ -786,9 +789,9 @@ fn cloudflare_suffix(
         .unwrap_or(0);
     let is_v6 = matches!(source, Address::Net(IpNet::V6(_)));
     Some(if is_v6 {
-        format!("cf6:{idx}")
+        format!("cf6:{idx}:")
     } else {
-        format!("cf4:{idx}")
+        format!("cf4:{idx}:")
     })
 }
 
@@ -851,7 +854,7 @@ pub fn uses_cloudflare(template: &UserTemplate) -> bool {
 }
 
 /// Prefixes the `cloudflare-*` presets manage, wiped before a re-apply so
-/// stale ranges cannot orphan rules.
+/// stale rules (old ranges or old comment formats) cannot orphan.
 #[must_use]
 pub fn cf_preset_wipe_prefixes(presets: &[String]) -> Vec<&'static str> {
     let mut out = Vec::new();
@@ -860,6 +863,9 @@ pub fn cf_preset_wipe_prefixes(presets: &[String]) -> Vec<&'static str> {
     }
     if presets.iter().any(|p| p == "cloudflare-proxy") {
         out.push(CF_PROXY_COMMENT_PREFIX);
+    }
+    if presets.iter().any(|p| p == "cloudflare-allowlist") {
+        out.push(PRESET_CF_COMMENT_PREFIX);
     }
     out
 }
