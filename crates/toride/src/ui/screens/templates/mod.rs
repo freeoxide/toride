@@ -95,13 +95,23 @@ pub enum TemplatesPane {
     UserTemplates,
 }
 
-/// The user-template action awaiting confirmation.
+/// Which user-template action the confirm modal will run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UtAction {
-    /// Apply the selected template end to end.
+enum UtKind {
+    /// Apply the captured template end to end.
     Apply,
-    /// Roll the selected template's last apply back.
+    /// Roll the captured template's last apply back.
     Rollback,
+}
+
+/// The user-template action awaiting confirmation, bound to the template id
+/// captured when the modal opened: a collector refresh replacing the list
+/// between open and confirm must not redirect the action to a different
+/// template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UtAction {
+    kind: UtKind,
+    template_id: String,
 }
 
 /// Hardening-recipes catalogue content rendered inside the dashboard content
@@ -276,10 +286,10 @@ impl TemplatesContent {
         if self.ut_detail {
             match code {
                 KeyCode::Char('a') => {
-                    self.open_confirm(UtAction::Apply);
+                    self.open_confirm(UtKind::Apply);
                 }
                 KeyCode::Char('r') => {
-                    self.open_confirm(UtAction::Rollback);
+                    self.open_confirm(UtKind::Rollback);
                 }
                 KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('h') => self.ut_detail = false,
                 _ => {}
@@ -298,49 +308,60 @@ impl TemplatesContent {
                     self.ut_detail = true;
                 }
             }
-            KeyCode::Char('a') => self.open_confirm(UtAction::Apply),
-            KeyCode::Char('r') => self.open_confirm(UtAction::Rollback),
+            KeyCode::Char('a') => self.open_confirm(UtKind::Apply),
+            KeyCode::Char('r') => self.open_confirm(UtKind::Rollback),
             KeyCode::Esc => return Some(Action::Back),
             _ => {}
         }
         None
     }
 
-    fn open_confirm(&mut self, action: UtAction) {
+    fn open_confirm(&mut self, kind: UtKind) {
         let Some(entry) = self.user_templates.get(self.ut_sel) else {
             return;
         };
         let Ok(template) = &entry.result else {
             return;
         };
-        let message = match action {
-            UtAction::Apply => format!(
+        let message = match kind {
+            UtKind::Apply => format!(
                 "apply template '{}'? installs packages, changes firewall, writes files",
                 template.id
             ),
-            UtAction::Rollback => {
+            UtKind::Rollback => {
                 format!(
                     "roll back template '{}'? deletes its rules, undoes services",
                     template.id
                 )
             }
         };
-        self.confirm = Some((ConfirmModal::new(message), action));
+        self.confirm = Some((
+            ConfirmModal::new(message),
+            UtAction {
+                kind,
+                template_id: template.id.clone(),
+            },
+        ));
     }
 
     fn run_ut_action(&mut self, action: UtAction) {
-        let Some(entry) = self.user_templates.get(self.ut_sel) else {
+        let UtAction { kind, template_id } = action;
+        let Some(entry) = self
+            .user_templates
+            .iter()
+            .find(|e| e.result.as_ref().is_ok_and(|t| t.id == template_id))
+        else {
             return;
         };
         let Ok(template) = &entry.result else {
             return;
         };
-        let op = match action {
-            UtAction::Apply => crate::write_ops::WriteOp::TemplateApply {
+        let op = match kind {
+            UtKind::Apply => crate::write_ops::WriteOp::TemplateApply {
                 template: template.clone(),
             },
-            UtAction::Rollback => crate::write_ops::WriteOp::TemplateRollback {
-                template_id: template.id.clone(),
+            UtKind::Rollback => crate::write_ops::WriteOp::TemplateRollback {
+                template_id: template_id.clone(),
             },
         };
         self.pending_ops.push(op);
@@ -1123,6 +1144,61 @@ mod tests {
         c.set_unavailable_reason(Some("stale".into()));
         // Cleared because available is true.
         assert!(c.unavailable_reason.is_none());
+    }
+
+    // ── Confirm-modal targeting (F5 contract) ───────────────────────────────
+    //
+    // Apply/rollback confirms capture the TEMPLATE ID at modal-open: a
+    // collector refresh replacing the list must not redirect the confirmed
+    // action to whatever now sits at the selection index.
+
+    fn ut_entry(id: &str) -> UserTemplateEntry {
+        let text = format!(
+            "template = \"1\"\nid = \"{id}\"\nname = \"n\"\n[[manual]]\ninstructions = \"x\"\n"
+        );
+        UserTemplateEntry {
+            path: format!("{id}.toml"),
+            result: crate::user_templates::parse_template(std::path::Path::new("t.toml"), &text),
+            preview: None,
+            needs_live_ranges: false,
+        }
+    }
+
+    #[test]
+    fn template_apply_confirm_targets_id_captured_at_open() {
+        let mut c = TemplatesContent::new();
+        c.set_available(true);
+        c.pane = TemplatesPane::UserTemplates;
+        c.set_user_templates(vec![ut_entry("alpha"), ut_entry("beta")]);
+        c.handle_key(KeyCode::Char('a'));
+        assert!(c.confirm.is_some());
+
+        // The collector refresh reverses the list under the open modal.
+        c.set_user_templates(vec![ut_entry("beta"), ut_entry("alpha")]);
+
+        c.handle_key(KeyCode::Enter);
+        match c.drain_write_ops().first() {
+            Some(crate::write_ops::WriteOp::TemplateApply { template }) => {
+                assert_eq!(template.id, "alpha");
+            }
+            other => panic!("expected the captured apply op, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn template_confirm_drops_when_template_vanished() {
+        let mut c = TemplatesContent::new();
+        c.set_available(true);
+        c.pane = TemplatesPane::UserTemplates;
+        c.set_user_templates(vec![ut_entry("alpha"), ut_entry("beta")]);
+        c.handle_key(KeyCode::Char('r'));
+        assert!(c.confirm.is_some());
+
+        c.set_user_templates(vec![ut_entry("beta")]);
+
+        c.handle_key(KeyCode::Enter);
+        assert!(c.confirm.is_none());
+        assert!(c.drain_write_ops().is_empty(), "no target, no op");
     }
 
     // ── Full-screen insta snapshots ─────────────────────────────────────────

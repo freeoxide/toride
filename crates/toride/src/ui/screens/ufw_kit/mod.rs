@@ -74,12 +74,14 @@ pub enum FirewallPane {
     Presets,
 }
 
-/// The firewall action awaiting confirmation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The firewall action awaiting confirmation. The delete target is the
+/// captured comment (not a list position): a collector refresh between
+/// opening the modal and confirming must not redirect the delete.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum FwAction {
-    /// Delete the managed rule at this position in [`FirewallContent::managed_rules`].
-    DeleteManaged(usize),
-    /// Apply the preset at this position in the presets list.
+    /// Delete every rule whose comment contains this captured comment.
+    DeleteManaged(String),
+    /// Apply the preset at this position in the static presets list.
     ApplyPreset(usize),
 }
 
@@ -384,11 +386,16 @@ impl FirewallContent {
                 self.mgmt_sel = self.mgmt_sel.saturating_sub(1);
             }
             KeyCode::Char('d') => {
-                if rows > 0 {
+                let comment = self
+                    .managed_rules()
+                    .into_iter()
+                    .nth(self.mgmt_sel)
+                    .and_then(|(_, rule)| rule.comment.clone());
+                if let Some(comment) = comment {
                     let modal = crate::ui::widgets::ConfirmModal::new(
                         "delete this managed rule? (removes every rule sharing its comment)",
                     );
-                    self.confirm = Some((modal, FwAction::DeleteManaged(self.mgmt_sel)));
+                    self.confirm = Some((modal, FwAction::DeleteManaged(comment)));
                 }
             }
             KeyCode::Esc => return Some(Action::Back),
@@ -456,26 +463,46 @@ impl FirewallContent {
         }
     }
 
+    /// Validate and submit the Cloudflare SSH lockdown form. Invalid input
+    /// keeps the form open with the error inline on the CIDR field; only a
+    /// valid submission closes it and queues the op.
     fn submit_cloudflare_form(&mut self) {
-        let Some(form) = self.cf_form.take() else {
+        let Some(form) = self.cf_form.as_mut() else {
             return;
         };
-        let tunnel = form.select_value(0).is_some_and(|value| value == "yes");
-        self.cf_form_kind = None;
+        // Field 0 is the CIDR text field; the tunnel claim is select field 1.
+        let tunnel = form.select_value(1).is_some_and(|value| value == "yes");
 
         let mut admin = Vec::new();
-        let mut invalid = false;
+        let mut invalid = Vec::new();
         if let Some(raw) = form.text_value(0) {
             for token in raw.split([',', ' ']).filter(|t| !t.trim().is_empty()) {
                 match token.parse::<ipnet::IpNet>() {
                     Ok(net) => admin.push(net),
-                    Err(_) => invalid = true,
+                    Err(_) => invalid.push(token.to_string()),
                 }
             }
         }
-        if invalid || (admin.is_empty() && !tunnel) {
+        if !invalid.is_empty() {
+            form.set_field_error(
+                0,
+                &format!(
+                    "not a CIDR: {} (use e.g. 203.0.113.7/32)",
+                    invalid.join(", ")
+                ),
+            );
             return;
         }
+        if admin.is_empty() && !tunnel {
+            form.set_field_error(
+                0,
+                "an SSH lockdown without admin CIDRs locks you out; add CIDRs \
+                 or claim the tunnel",
+            );
+            return;
+        }
+        self.cf_form.take();
+        self.cf_form_kind = None;
         self.pending_ops
             .push(crate::write_ops::WriteOp::CloudflareSsh {
                 admin,
@@ -486,15 +513,7 @@ impl FirewallContent {
 
     fn run_fw_action(&mut self, action: FwAction) {
         match action {
-            FwAction::DeleteManaged(pos) => {
-                let comment = self
-                    .managed_rules()
-                    .into_iter()
-                    .nth(pos)
-                    .and_then(|(_, rule)| rule.comment.clone());
-                let Some(comment) = comment else {
-                    return;
-                };
+            FwAction::DeleteManaged(comment) => {
                 self.pending_ops
                     .push(crate::write_ops::WriteOp::FirewallDeleteRules {
                         comments: vec![comment],
@@ -757,7 +776,15 @@ impl FirewallContent {
             modal.render(frame, p, "Confirm");
         }
         if let Some(form) = self.cf_form.as_mut() {
-            form.render_in_modal(frame, p, "Cloudflare SSH lockdown", 64, 10);
+            // Sized from the form (worst case: an error row per field) so a
+            // validation error never clips the fields or buttons.
+            form.render_in_modal(
+                frame,
+                p,
+                "Cloudflare SSH lockdown",
+                64,
+                form.max_height().saturating_add(2),
+            );
         }
     }
 
@@ -1323,6 +1350,100 @@ mod tests {
         let out = render_to_string(&mut c, 100, 30);
         assert!(out.contains("no rules configured"), "empty rules: {out}");
         assert!(out.contains("no findings"), "empty findings: {out}");
+    }
+
+    // ── Cloudflare form validation (F4 contract) ────────────────────────────
+    //
+    // Invalid submissions must stay visible: the form stays open with the
+    // error inline on the CIDR field, and no op is queued.
+
+    fn cf_form_fixture(admin: &str, tunnel_yes: bool) -> crate::ui::widgets::FormModal {
+        crate::ui::widgets::FormModal::new(56)
+            .text_field(
+                crate::ui::widgets::TextInput::new("admin CIDRs (comma-separated)", 34)
+                    .value(admin),
+            )
+            .select_field(
+                crate::ui::widgets::Dropdown::new(
+                    "SSH arrives via Cloudflare?",
+                    vec!["no", "yes"],
+                    12,
+                )
+                .selected(usize::from(tunnel_yes)),
+            )
+    }
+
+    #[test]
+    fn cloudflare_form_rejects_invalid_cidr_without_closing() {
+        let mut c = FirewallContent::new();
+        c.set_available(true);
+        c.pane = FirewallPane::Presets;
+        c.cf_form = Some(cf_form_fixture("203.0.113.0/24, oops", false));
+        c.cf_form_kind = Some(CloudflareKind::SshLockdown);
+        c.submit_cloudflare_form();
+        assert!(c.cf_form.is_some(), "invalid input keeps the form open");
+        assert!(c.pending_ops.is_empty(), "no op may queue on invalid input");
+        // The error must actually render inside the pane.
+        let out = render_to_string(&mut c, 100, 30);
+        assert!(out.contains("not a CIDR"), "inline error visible: {out}");
+    }
+
+    #[test]
+    fn cloudflare_form_requires_admin_cidrs_or_tunnel_claim() {
+        let mut c = FirewallContent::new();
+        c.cf_form = Some(cf_form_fixture("", false));
+        c.cf_form_kind = Some(CloudflareKind::SshLockdown);
+        c.submit_cloudflare_form();
+        assert!(c.cf_form.is_some(), "empty form stays open with the error");
+        assert!(c.pending_ops.is_empty());
+    }
+
+    #[test]
+    fn cloudflare_form_accepts_tunnel_claim_without_cidrs() {
+        let mut c = FirewallContent::new();
+        c.cf_form = Some(cf_form_fixture("", true));
+        c.cf_form_kind = Some(CloudflareKind::SshLockdown);
+        c.submit_cloudflare_form();
+        assert!(c.cf_form.is_none());
+        assert_eq!(c.pending_ops.len(), 1);
+    }
+
+    #[test]
+    fn cloudflare_form_accepts_valid_admin_cidrs() {
+        let mut c = FirewallContent::new();
+        c.cf_form = Some(cf_form_fixture("203.0.113.0/24, 198.51.100.0/24", false));
+        c.cf_form_kind = Some(CloudflareKind::SshLockdown);
+        c.submit_cloudflare_form();
+        assert!(c.cf_form.is_none());
+        assert_eq!(c.pending_ops.len(), 1);
+    }
+
+    // ── Confirm-modal targeting (F5 contract) ───────────────────────────────
+    //
+    // The delete confirm captures the COMMENT at modal-open: a collector
+    // refresh swapping the rules list in the window must not redirect the
+    // confirmed delete to whatever now sits at that index.
+
+    #[test]
+    fn managed_delete_confirm_targets_comment_captured_at_open() {
+        let mut c = FirewallContent::new();
+        c.set_available(true);
+        c.pane = FirewallPane::Managed;
+        c.set_rules(sample_rules());
+        c.handle_key(KeyCode::Char('d'));
+        assert!(c.confirm.is_some());
+
+        let mut swapped = sample_rules();
+        swapped[0].comment = Some("toride:tpl:other:0".into());
+        c.set_rules(swapped);
+
+        c.handle_key(KeyCode::Enter);
+        match c.drain_write_ops().first() {
+            Some(crate::write_ops::WriteOp::FirewallDeleteRules { comments, .. }) => {
+                assert_eq!(comments, &["toride:tpl:web-base:0".to_string()]);
+            }
+            other => panic!("expected the captured delete op, got {other:?}"),
+        }
     }
 
     // ── Full-screen insta snapshots ─────────────────────────────────────────

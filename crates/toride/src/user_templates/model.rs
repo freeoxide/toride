@@ -596,13 +596,14 @@ fn parse_rule(rule: &RawRule, id: &str, idx: usize) -> Result<TemplateRule, Temp
     let from = parse_address(&rule.from)
         .map_err(|detail| invalid(id, format!("firewall step {idx}: invalid from: {detail}")))?;
     if let Some(comment) = &rule.comment
-        && (comment.starts_with("toride:") || comment.starts_with("preset:"))
+        && (comment.contains("toride:") || comment.contains("preset:"))
     {
         return Err(invalid(
             id,
             format!(
-                "firewall step {idx}: comment must not start with the managed \
-                 namespaces toride: or preset:"
+                "firewall step {idx}: comment must not contain the managed \
+                 namespaces toride: or preset: anywhere (deletes match by \
+                 substring, so embedded namespaces would get the rule wiped)"
             ),
         ));
     }
@@ -682,7 +683,9 @@ fn known_preset(name: &str) -> bool {
 
 /// Managed comment for `step` of `template_id`, with the range suffix for
 /// expanded `$cloudflare` rules and the author's free text after the
-/// namespace.
+/// namespace. The step index always ends with a delimiter so a
+/// contains-based delete of one step's comment can never also match a
+/// wider step's comment (`:1:` is not inside `:10:`).
 #[must_use]
 pub fn rule_comment(
     template_id: &str,
@@ -690,9 +693,8 @@ pub fn rule_comment(
     user: Option<&str>,
     suffix: Option<&str>,
 ) -> String {
-    let mut comment = format!("{TPL_COMMENT_PREFIX}{template_id}:{step}");
+    let mut comment = format!("{TPL_COMMENT_PREFIX}{template_id}:{step}:");
     if let Some(suffix) = suffix {
-        comment.push(':');
         comment.push_str(suffix);
     }
     if let Some(user) = user {

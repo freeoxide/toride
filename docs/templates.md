@@ -58,7 +58,7 @@ direction = "in"            # in | out | routed      (default in)
 from = "$cloudflare"        # any | $cloudflare | a CIDR | a single IP
 to_port = 443
 interface = "eth0"          # optional
-comment = "edge https"      # optional; must not start with toride: or preset:
+comment = "edge https"      # optional; must not contain toride: or preset: anywhere
 
 [[files]]
 path = "~/dotfiles/fresh.conf"   # ~ expands; parent dirs are NOT created
@@ -90,8 +90,10 @@ silently dropped.
 The `cloudflare-*` presets resolve Cloudflare's **live** published ranges
 (`https://www.cloudflare.com/ips-v4` + `ips-v6`) at apply time, cached for 7
 days under `cache_dir/toride/cloudflare/`. When the fetch fails they fall
-back to an embedded 2024 IPv4 snapshot and say so in the preview and the
-result toast.
+back to an embedded 2024 IPv4 snapshot. The dry-run preview flags that
+fallback; the Firewall section's Cloudflare flows also name it in their
+result toast, while a template-apply result toast does not restate range
+provenance.
 
 `cloudflare-ssh` refuses to apply unless it has an escape hatch: at least one
 `admin_cidrs` entry, or `ssh_via_cloudflare = true` for origins whose SSH

@@ -114,6 +114,48 @@ fn managed_comment_namespaces_are_rejected() {
     assert!(err.to_string().contains("managed namespaces"));
 }
 
+/// Deletes match comments by substring, so a user comment that merely
+/// CONTAINS a managed namespace would smuggle its rule into another flow's
+/// wipe set (e.g. `toride:cf-ssh:` embedded mid-text). The guard must
+/// reject embedded occurrences, not just leading ones.
+#[test]
+fn managed_comment_namespaces_are_rejected_anywhere_in_the_comment() {
+    for comment in [
+        "mirror toride:cf-ssh: rules",
+        "see preset:ssh for the real one",
+        "not toride:tpl:other:0 related",
+    ] {
+        let text = format!(
+            "template = \"1\"\nid = \"a\"\nname = \"n\"\n[[firewall]]\naction = \"allow\"\nfrom = \"any\"\nto_port = 80\ncomment = \"{comment}\"\n"
+        );
+        let err = parse_str(&text).unwrap_err();
+        assert!(
+            err.to_string().contains("managed namespaces"),
+            "comment {comment:?} must be rejected"
+        );
+    }
+}
+
+/// The step-index segment is terminated with a delimiter, so a
+/// contains-based delete of step 1's comment cannot also match step 10's.
+#[test]
+fn rule_comments_do_not_collide_across_step_indices() {
+    for step in 1..=12 {
+        let narrow = rule_comment("web", step, None, None);
+        let wide = rule_comment("web", step * 10, None, None);
+        assert!(
+            !wide.contains(&narrow),
+            "{narrow:?} must not match inside {wide:?}"
+        );
+        let suffixed = rule_comment("web", step, Some("edge"), Some("cf4:0"));
+        let wide_suffixed = rule_comment("web", step * 10, Some("edge"), Some("cf4:0"));
+        assert!(
+            !wide_suffixed.contains(&suffixed),
+            "{suffixed:?} must not match inside {wide_suffixed:?}"
+        );
+    }
+}
+
 #[test]
 fn unknown_preset_is_rejected() {
     let err = parse_str("template = \"1\"\nid = \"a\"\nname = \"n\"\npresets = [\"nope\"]\n")
@@ -415,6 +457,31 @@ fn rollback_removes_state_and_reports_deleted_rules() {
         again,
         Err(TemplateError::NoApplyState(ref id)) if id == "fw-rollback"
     ));
+}
+
+/// A `[[files]]` failure after the firewall step must not lose the apply:
+/// the state persisted right after the firewall has to make the partial
+/// apply rollbackable instead of erroring `NoApplyState`.
+#[test]
+fn failed_file_step_after_firewall_still_records_apply_state() {
+    let world = fake_world();
+    let template = parse_str(
+        "template = \"1\"\nid = \"partial\"\nname = \"n\"\n[[firewall]]\naction = \"allow\"\nfrom = \"any\"\nto_port = 80\n[[files]]\npath = \"/tmp/toride-template-test/absent-parent-dir/never.conf\"\ncontent = \"x\"\n",
+    )
+    .unwrap();
+    let ranges = ufw_kit::cloudflare::embedded_fallback();
+
+    let result = apply_template(&template, &ranges, &world.deps, &world.paths);
+    assert!(result.is_err(), "missing parent dir must fail the apply");
+
+    let body = std::fs::read_to_string(world.paths.state_dir.join("partial.json")).unwrap();
+    let state: super::exec::TemplateApplyState = serde_json::from_str(&body).unwrap();
+    assert_eq!(state.rule_comments.len(), 1);
+    assert!(state.backup_dir.is_some());
+
+    let rolled = rollback_template("partial", &world.deps, &world.paths).unwrap();
+    assert_eq!(rolled.rules_deleted.len(), 1);
+    assert!(!world.paths.state_dir.join("partial.json").exists());
 }
 
 #[test]

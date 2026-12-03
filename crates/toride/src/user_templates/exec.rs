@@ -202,7 +202,11 @@ pub struct RollbackOutcome {
 
 /// Apply a validated template end to end: backup, wipe the template's
 /// managed firewall comments, install packages, ensure rules, write files,
-/// drive services, then persist the apply state.
+/// drive services, then persist the apply state. The state is persisted at
+/// every rollback-relevant boundary (after installs, after the firewall
+/// step, and after each service step), so a failure partway through leaves
+/// an accurate on-disk record of what already mutated instead of losing
+/// the apply to [`TemplateError::NoApplyState`] on rollback.
 ///
 /// Package failures do not abort the apply (each failure lands in
 /// [`ApplyOutcome::packages_failed`]); a firewall or service failure does.
@@ -241,6 +245,7 @@ pub fn apply_template(
                 PackageResult::Failed(line) => outcome.packages_failed.push(line),
             }
         }
+        persist_state(&state, paths)?;
     }
 
     let rules = template
@@ -256,6 +261,7 @@ pub fn apply_template(
             &mut outcome,
             &mut state,
         )?;
+        persist_state(&state, paths)?;
     }
 
     for file in &template.files {
@@ -280,6 +286,7 @@ pub fn apply_template(
                     .push(format!("deployed {} (reload, enable, start)", svc.name));
             }
             apply_service_state(&manager, svc, &mut state, &mut outcome)?;
+            persist_state(&state, paths)?;
         }
     }
 
@@ -349,7 +356,7 @@ pub fn apply_setup_row(
                     .push(format!("{name} (reload, enable, start)"));
             }
             InstallAction::Firewall { spec } => {
-                let comment = format!("toride:setup:{row_id}:{idx}");
+                let comment = format!("toride:setup:{row_id}:{idx}:");
                 let spec = build_setup_firewall_spec(spec, &comment).map_err(|e| {
                     TemplateError::Invalid {
                         id: row_id.to_string(),
