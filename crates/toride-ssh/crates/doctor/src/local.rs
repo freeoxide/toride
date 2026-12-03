@@ -2308,9 +2308,8 @@ impl Check for AgentIdentityCheck<'_> {
             .ok()
             .flatten();
 
-            let agent_fingerprints: Vec<String> = agent_output
-                .as_deref()
-                .map(|o| {
+            let agent_fingerprints: Vec<String> =
+                agent_output.as_deref().map_or_else(Default::default, |o| {
                     o.lines()
                         .filter_map(|line| {
                             line.split_whitespace()
@@ -2318,8 +2317,7 @@ impl Check for AgentIdentityCheck<'_> {
                                 .map(std::borrow::ToOwned::to_owned)
                         })
                         .collect()
-                })
-                .unwrap_or_default();
+                });
 
             if agent_fingerprints.is_empty() {
                 return Ok(vec![Diagnostic {

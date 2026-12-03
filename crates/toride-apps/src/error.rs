@@ -125,6 +125,20 @@ pub enum Error {
         reason: String,
     },
 
+    /// The method's package name is not spelled like an npm package name
+    /// (`name` or `@scope/name`), so on a command line it could be read as
+    /// a flag, a path or several words. Raised at the **plan** stage, before
+    /// any version is looked at.
+    #[error("cannot address `{app}` through package `{package}`: {reason}")]
+    InvalidPackage {
+        /// Canonical toride id of the app.
+        app: String,
+        /// The package name as given.
+        package: String,
+        /// Why the name cannot be spelled into argv.
+        reason: String,
+    },
+
     /// The backend cannot hold an item back from upgrades (or release that
     /// hold): only homebrew has a pin concept among the wave-1 managers.
     #[error("`{backend}` cannot {operation} `{id}`: {reason}")]
@@ -217,6 +231,19 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("`brave`"), "{text}");
         assert!(text.contains("the version is empty"), "{text}");
+    }
+
+    #[test]
+    fn display_names_app_package_and_reason_for_invalid_package() {
+        let error = Error::InvalidPackage {
+            app: "cowsay".to_owned(),
+            package: "--trust".to_owned(),
+            reason: "not spelled like `name` or `@scope/name`".to_owned(),
+        };
+        let text = error.to_string();
+        assert!(text.contains("`cowsay`"), "{text}");
+        assert!(text.contains("`--trust`"), "{text}");
+        assert!(text.contains("not spelled like"), "{text}");
     }
 
     #[test]

@@ -83,22 +83,20 @@ impl<'a> DnsManager<'a> {
         let nameservers = raw
             .get("Nameservers")
             .and_then(|v| v.as_array())
-            .map(|arr| {
+            .map_or_else(Default::default, |arr| {
                 arr.iter()
                     .filter_map(|v| v.as_str().map(String::from))
                     .collect()
-            })
-            .unwrap_or_default();
+            });
 
         let search_domains = raw
             .get("SearchDomains")
             .and_then(|v| v.as_array())
-            .map(|arr| {
+            .map_or_else(Default::default, |arr| {
                 arr.iter()
                     .filter_map(|v| v.as_str().map(String::from))
                     .collect()
-            })
-            .unwrap_or_default();
+            });
 
         let split_dns = parse_split_dns(raw);
 

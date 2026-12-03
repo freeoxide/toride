@@ -6,8 +6,18 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.2.0] - 2026-10-12
 
-No crate changes; the version advances with the workspace's lockstep
-release cadence.
+### Added
+
+- `InstallMethod::Bun` for bun's global CLI-tool scope
+  (`bun add -g <package>[@<version>]`): `Registry::plan`, `plan_update`,
+  and `plan_uninstall` render its `add` / `update` / `remove` `-g` argv,
+  mirroring toride-apps' `Operation::argv` spellings, and bun covers
+  every OS like the other language managers.
+- `InstallMethod::Pnpm` for pnpm's global CLI-tool scope
+  (`pnpm add -g <package>[@<version>]`): `Registry::plan`, `plan_update`,
+  and `plan_uninstall` render its `add -g` / `update -g --latest` /
+  `remove -g` argv, mirroring toride-apps' `Operation::argv` spellings,
+  and pnpm covers every OS like the other language managers.
 
 ## [0.1.0] - 2026-10-02
 

@@ -461,7 +461,7 @@ impl FirewallContent {
                 "limit" => p.warn,
                 _ => p.text_dim,
             };
-            let num = rule.number.map(|n| format!("[{n}] ")).unwrap_or_default();
+            let num = rule.number.map_or_default(|n| format!("[{n}] "));
             let num = truncate_str(&num, 6);
             let action = format!("{:<6}", rule.action);
             let dir = format!("{:<3}", rule.direction);

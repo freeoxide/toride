@@ -355,8 +355,7 @@ impl Doctor {
             Ok(groups) => groups
                 .iter()
                 .find(|g| g.name == "sudo")
-                .map(|g| g.members.clone())
-                .unwrap_or_default(),
+                .map_or_else(Default::default, |g| g.members.clone()),
             Err(e) => {
                 tracing::warn!(
                     "doctor check_pam read_group {}: {e}",

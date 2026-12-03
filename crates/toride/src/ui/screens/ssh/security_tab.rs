@@ -287,8 +287,7 @@ impl SecurityTab {
                         }
                     })
                     .and_then(|i| self.data.as_ref().and_then(|d| d.system_users.get(i)))
-                    .map(|u| u.username.clone())
-                    .unwrap_or_default();
+                    .map_or_default(|u| u.username.clone());
                 let verb = match action {
                     UserAction::DenyLogin => "deny SSH login for",
                     UserAction::ResetAccess => "reset SSH access for",
@@ -528,11 +527,7 @@ impl SshTab for SecurityTab {
                 .and_then(|d| d.system_users.get(idx))
                 .cloned()
         {
-            let access = self
-                .data
-                .as_ref()
-                .map(|d| d.access_info.clone())
-                .unwrap_or_default();
+            let access = self.data.as_ref().map_or_default(|d| d.access_info.clone());
             let is_root = self.data.as_ref().is_some_and(|d| d.is_root);
             self.render_detail_modal(frame, p, &user, &access, is_root);
         }
