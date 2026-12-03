@@ -15,6 +15,7 @@ default = ["duct-runner"]
 duct-runner = ["dep:duct", "dep:os_pipe"]
 tokio-runner = ["dep:tokio", "dep:async-trait"]
 fake = []
+sudo = []
 serde = ["dep:serde", "dep:serde_json"]
 stream = ["tokio-runner"]
 
