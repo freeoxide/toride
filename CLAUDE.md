@@ -23,12 +23,14 @@ Event → handle_key()/handle_mouse() (app/input.rs) → Option<Action>
 | `src/action.rs` | `Action` enum: all semantic user intents |
 | `src/navigation/mod.rs` | `Navigator`: screen stack + forward/back routing |
 | `src/ui/screens/mod.rs` | `AppScreen` trait: shared screen interface |
+| `src/write_ops.rs` | `WriteOp` enum + executor: Setup/Templates/Firewall mutations off the UI thread (live Cloudflare range fetch, `spawn_blocking` apply) |
+| `src/user_templates/` | User TOML templates: model/loader/preview (`model.rs`/`loader.rs`/`plan.rs`) and the executor (`exec.rs`); templates dir `config_dir/toride/templates/` |
 | `src/test_env.rs` | `#[cfg(test)]` crate-wide env-mutation lock |
 
-**Event loop** (`App::run`): tokio `select!` with biased priority over 28 sources:
+**Event loop** (`App::run`): tokio `select!` with biased priority over 30 sources:
 1. Terminal events (key/mouse/resize)
 2. 21 collector poll arms (`status_collector.rs` + 20 per-section `*_data.rs` collectors)
-3. 2 mpsc channels: SSH op errors (`ssh_error_rx`), SSH op completion (`ssh_op_done_rx`)
+3. 4 mpsc channels: SSH op errors/completion (`ssh_error_rx`/`ssh_op_done_rx`) and write-op errors/completion (`write_error_rx`/`write_done_rx`, tags route outcomes back to Setup rows)
 4. 4 intervals: 2s refresh, 33ms animation tick, 250ms shimmer tick, 250ms toast expiry
 
 The 2s refresh arm calls `App::start_section_collectors`: the status collector always runs; every section collector runs while the Dashboard section is active (its managed-services cards and sidebar badges read them all) and for `DASHBOARD_GRACE_TICKS` (2) ticks after leaving it; otherwise only the active section's collector runs (`app/mod.rs`).

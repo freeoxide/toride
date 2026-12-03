@@ -95,9 +95,10 @@ All eight items deferred at run end are closed:
 
 - OQ1: persisted dismissal of suggestions (v1 keeps them in session
   memory only).
-- OQ4: execution wiring: feed `approved()` rows through the `Apps` facade
-  (or direct planner and backend calls) and record installs in the
-  manifest.
+- OQ4: ~~execution wiring~~ **CLOSED 2026-12-03**: `crates/toride/src/write_ops.rs`
+  feeds approved rows (and user-template applies) through the `Apps` facade /
+  ufw-kit / toride-service and records installs in the manifest; the Setup,
+  Templates, and Firewall sections all execute.
 - OQ5: Windows bundles (mise wave-2 registry support, winget).
 - OQ2 and OQ3 remain as written in §10.
 

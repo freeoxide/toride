@@ -26,6 +26,16 @@ toride-apps = "0.2"
 
 The release process (ordering, version lockstep, changelog conventions) is documented in [docs/publishing.md](docs/publishing.md).
 
+## TUI application
+
+The `toride` crate also builds a terminal dashboard (`cargo run -p toride`) over all of the above. Its write capabilities:
+
+- **Setup** — curated tool bundles with license/consent gating; approving a row installs it for real through the toride-apps facade and records it in the manifest.
+- **Templates** — user-authored TOML templates under `~/.config/toride/templates/*.toml` declaring packages, firewall rules, config files, systemd services, and manual steps; preview, apply (backup + idempotent + managed comments), and roll back. Format reference: [docs/templates.md](docs/templates.md), examples in [docs/examples/](docs/examples/).
+- **Firewall** — apply presets (including a **Cloudflare SSH lockdown** that scopes port 22 to Cloudflare's *live* published ranges with a mandatory admin escape CIDR or tunnel claim), delete managed rules, all with pre-apply backups and `toride:`/`preset:` comment namespaces.
+
+Privilege contract: toride never prompts for or acquires elevation itself. ufw/systemctl writes run under `sudo -n` (keep the credential cached with `sudo -v`, or run as root); distro package installs additionally require a root process.
+
 ## Quick Start
 
 ```rust
