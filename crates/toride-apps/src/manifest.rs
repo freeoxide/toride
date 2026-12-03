@@ -204,6 +204,12 @@ pub enum NativeIds {
         /// version lives in the record's own version slot).
         package: String,
     },
+    /// A globally-installed bun package, by package name.
+    Bun {
+        /// bun package name as installed (never the `@`-joined spec: the
+        /// version lives in the record's own version slot).
+        package: String,
+    },
     /// A cargo-installed crate, by crate name.
     Cargo {
         /// Crate name as installed.
@@ -241,6 +247,7 @@ impl NativeIds {
             #[cfg(feature = "direct")]
             Self::Direct { .. } => BackendId::Direct,
             Self::Npm { .. } => BackendId::Npm,
+            Self::Bun { .. } => BackendId::Bun,
             Self::Cargo { .. } => BackendId::Cargo,
             Self::Pipx { .. } => BackendId::Pipx,
             Self::Uv { .. } => BackendId::Uv,
@@ -1347,6 +1354,13 @@ mod tests {
             BackendId::Npm
         );
         assert_eq!(
+            NativeIds::Bun {
+                package: "cowsay".to_owned()
+            }
+            .backend(),
+            BackendId::Bun
+        );
+        assert_eq!(
             NativeIds::Cargo {
                 crate_: "ripgrep".to_owned()
             }
@@ -1408,6 +1422,23 @@ mod tests {
                 ),
             ),
             (
+                app_id("cowsay"),
+                InstallRecord::new(
+                    plan_for(
+                        "cowsay",
+                        Operation::BunInstall {
+                            package: "cowsay".to_owned(),
+                            version: None,
+                            global: true,
+                        },
+                    ),
+                    NativeIds::Bun {
+                        package: "cowsay".to_owned(),
+                    },
+                    Some("1.6.0".to_owned()),
+                ),
+            ),
+            (
                 app_id("black"),
                 InstallRecord::adopted(
                     NativeIds::Pipx {
@@ -1439,7 +1470,7 @@ mod tests {
         manifest.save().unwrap();
 
         let reloaded = InstallManifest::load(&path).unwrap();
-        assert_eq!(reloaded.len(), 4);
+        assert_eq!(reloaded.len(), 5);
         for (id, record) in &language_records {
             assert_eq!(reloaded.get(id), Some(record));
         }
@@ -1457,6 +1488,17 @@ mod tests {
             back,
             NativeIds::Npm {
                 package: "typescript".to_owned()
+            }
+        );
+        let json = serde_json::to_value(&NativeIds::Bun {
+            package: "cowsay".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(json["Bun"]["package"], serde_json::json!("cowsay"));
+        assert_eq!(
+            serde_json::from_value::<NativeIds>(json).unwrap(),
+            NativeIds::Bun {
+                package: "cowsay".to_owned()
             }
         );
         let json = serde_json::to_value(&NativeIds::Cargo {

@@ -158,6 +158,17 @@
 //!   and flatpak records. npm, cargo, pipx, and uv stay default-feature
 //!   and tokio-free; mise rides the `mise` feature because its client
 //!   needs an async runtime.
+//! - [`InstallMethod::Bun`] routes through the planner the same way:
+//!   [`Operation::BunInstall`] / [`Operation::BunUninstall`] /
+//!   [`Operation::BunUpdate`] run `bun add -g` / `bun remove -g` /
+//!   `bun update -g`, executed by [`BunBackend`]. It auto-attaches
+//!   through [`detect_backends`](AppsBuilder::detect_backends) when
+//!   `bun` is discoverable, or per-instance through the builder's `bun`
+//!   slot, and records carry the package name ([`NativeIds::Bun`]).
+//!   Default-feature and tokio-free like npm. Its listing is bun's text
+//!   tree (`bun pm -g ls`), which exits 1 on a bun with nothing
+//!   installed globally and reads as empty; versions come from
+//!   `bun info --global`.
 //! - [`InstallMethod::Direct`] → `DirectInstall` / `DirectUninstall`
 //!   operations under the non-default `direct`
 //!   feature: toride-installer's sha256-enforcing pipeline (`Strict` by
@@ -213,7 +224,7 @@ pub use store::{JsonRecordStore, RecordStore, StoreLoad};
 
 #[cfg(feature = "mise")]
 pub use backends::MiseBackend;
-pub use backends::{CargoBackend, NpmBackend, PipxBackend, UvBackend};
+pub use backends::{BunBackend, CargoBackend, NpmBackend, PipxBackend, UvBackend};
 
 // Re-exported host-side contract types callers need beside the planner.
 pub use toride_registry::{Arch, DistroFamily, InstallMethod, Os, TorideId};

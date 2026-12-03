@@ -312,6 +312,9 @@ fn manager_op(method: &InstallMethod, lifecycle: Lifecycle) -> Option<PlannedOp>
         InstallMethod::Npm { package, version } => {
             Some(npm_op(package, version.as_deref(), lifecycle))
         }
+        InstallMethod::Bun { package, version } => {
+            Some(bun_op(package, version.as_deref(), lifecycle))
+        }
         InstallMethod::Cargo { crate_, version } => {
             Some(cargo_op(crate_, version.as_deref(), lifecycle))
         }
@@ -380,8 +383,8 @@ fn npm_op(package: &str, version: Option<&str>, lifecycle: Lifecycle) -> Planned
             "-g".to_owned(),
             joined_spec(package, version, "@"),
         ],
-        Lifecycle::Update => npm_scoped("update", package),
-        Lifecycle::Uninstall => npm_scoped("uninstall", package),
+        Lifecycle::Update => global_scoped("update", package),
+        Lifecycle::Uninstall => global_scoped("uninstall", package),
     };
     PlannedOp::Command {
         program: "npm".to_owned(),
@@ -389,8 +392,25 @@ fn npm_op(package: &str, version: Option<&str>, lifecycle: Lifecycle) -> Planned
     }
 }
 
-fn npm_scoped(verb: &str, package: &str) -> Vec<String> {
+/// `<verb> -g <package>`: the global spelling npm and bun share.
+fn global_scoped(verb: &str, package: &str) -> Vec<String> {
     vec![verb.to_owned(), "-g".to_owned(), package.to_owned()]
+}
+
+fn bun_op(package: &str, version: Option<&str>, lifecycle: Lifecycle) -> PlannedOp {
+    let args = match lifecycle {
+        Lifecycle::Install => vec![
+            "add".to_owned(),
+            "-g".to_owned(),
+            joined_spec(package, version, "@"),
+        ],
+        Lifecycle::Update => global_scoped("update", package),
+        Lifecycle::Uninstall => global_scoped("remove", package),
+    };
+    PlannedOp::Command {
+        program: "bun".to_owned(),
+        args,
+    }
 }
 
 fn cargo_op(crate_: &str, version: Option<&str>, lifecycle: Lifecycle) -> PlannedOp {
@@ -492,6 +512,7 @@ fn method_covers_os(method: &InstallMethod, os: Os) -> bool {
         InstallMethod::Flatpak { .. } | InstallMethod::Distro { .. } => os == Os::Linux,
         InstallMethod::Direct { .. }
         | InstallMethod::Npm { .. }
+        | InstallMethod::Bun { .. }
         | InstallMethod::Cargo { .. }
         | InstallMethod::Pipx { .. }
         | InstallMethod::Uv { .. }
@@ -1237,6 +1258,24 @@ mod tests {
             }
         );
 
+        let mut bun = stub_app("typescript", SourceKind::Distro);
+        bun.install = InstallMethod::Bun {
+            package: "typescript".to_owned(),
+            version: Some("5.4.5".to_owned()),
+        };
+        assert_eq!(
+            Registry::plan(&bun, &host(Os::Windows, None)),
+            PlannedOp::Command {
+                program: "bun".to_owned(),
+                args: vec![
+                    "add".to_owned(),
+                    "-g".to_owned(),
+                    "typescript@5.4.5".to_owned(),
+                ],
+            },
+            "bun covers every OS, Windows included: no platform gate applies"
+        );
+
         let mut cargo = stub_app("ripgrep", SourceKind::Distro);
         cargo.install = InstallMethod::Cargo {
             crate_: "ripgrep".to_owned(),
@@ -1589,6 +1628,24 @@ mod tests {
             "the update verb takes the bare package: the pin is an install-only spelling"
         );
 
+        let mut bun = stub_app("typescript", SourceKind::Distro);
+        bun.install = InstallMethod::Bun {
+            package: "typescript".to_owned(),
+            version: Some("5.4.5".to_owned()),
+        };
+        assert_eq!(
+            Registry::plan_update(&bun, &host(Os::Linux, None)),
+            PlannedOp::Command {
+                program: "bun".to_owned(),
+                args: vec![
+                    "update".to_owned(),
+                    "-g".to_owned(),
+                    "typescript".to_owned()
+                ],
+            },
+            "bun's update is its own verb over the bare package"
+        );
+
         let mut cargo = stub_app("ripgrep", SourceKind::Distro);
         cargo.install = InstallMethod::Cargo {
             crate_: "ripgrep".to_owned(),
@@ -1737,6 +1794,24 @@ mod tests {
                     "typescript".to_owned()
                 ],
             }
+        );
+
+        let mut bun = stub_app("typescript", SourceKind::Distro);
+        bun.install = InstallMethod::Bun {
+            package: "typescript".to_owned(),
+            version: Some("5.4.5".to_owned()),
+        };
+        assert_eq!(
+            Registry::plan_uninstall(&bun, &host(Os::MacOs, None)),
+            PlannedOp::Command {
+                program: "bun".to_owned(),
+                args: vec![
+                    "remove".to_owned(),
+                    "-g".to_owned(),
+                    "typescript".to_owned()
+                ],
+            },
+            "bun removes through `remove`, never npm's `uninstall`"
         );
 
         let mut cargo = stub_app("ripgrep", SourceKind::Distro);

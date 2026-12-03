@@ -12,8 +12,8 @@ use crate::backend::{Backend, InstalledApp, ListQuery};
 #[cfg(feature = "mise")]
 use crate::backends::MiseBackend;
 use crate::backends::{
-    CargoBackend, DistroBackend, FlatpakBackend, HomebrewBackend, NpmBackend, PipxBackend,
-    SnapBackend, UvBackend,
+    BunBackend, CargoBackend, DistroBackend, FlatpakBackend, HomebrewBackend, NpmBackend,
+    PipxBackend, SnapBackend, UvBackend,
 };
 use crate::error::{Error, Result};
 use crate::plan::Target;
@@ -37,6 +37,8 @@ pub enum DetectionSource {
     Distro(DistroFamily),
     /// The npm backend's global listing carries the package.
     Npm,
+    /// The bun backend's global listing carries the package.
+    Bun,
     /// The cargo backend's `cargo install --list` carries the crate.
     Cargo,
     /// The pipx backend's listing carries the package.
@@ -60,6 +62,7 @@ impl std::fmt::Display for DetectionSource {
                 f.write_str(&slug)
             }
             Self::Npm => f.write_str("npm"),
+            Self::Bun => f.write_str("bun"),
             Self::Cargo => f.write_str("cargo"),
             Self::Pipx => f.write_str("pipx"),
             Self::Uv => f.write_str("uv"),
@@ -241,6 +244,7 @@ pub struct MultiSourceDetector {
     snap: Option<SnapBackend>,
     distro: Option<DistroBackend>,
     npm: Option<NpmBackend>,
+    bun: Option<BunBackend>,
     cargo: Option<CargoBackend>,
     pipx: Option<PipxBackend>,
     uv: Option<UvBackend>,
@@ -505,6 +509,9 @@ impl MultiSourceDetector {
         if let Some(backend) = &self.npm {
             collect(backend, DetectionSource::Npm, &mut listings);
         }
+        if let Some(backend) = &self.bun {
+            collect(backend, DetectionSource::Bun, &mut listings);
+        }
         if let Some(backend) = &self.cargo {
             collect(backend, DetectionSource::Cargo, &mut listings);
         }
@@ -573,6 +580,9 @@ impl Detector for MultiSourceDetector {
         }
         if let Some(backend) = &self.npm {
             hits.extend(backend_hits(backend, &DetectionSource::Npm, target));
+        }
+        if let Some(backend) = &self.bun {
+            hits.extend(backend_hits(backend, &DetectionSource::Bun, target));
         }
         if let Some(backend) = &self.cargo {
             hits.extend(backend_hits(backend, &DetectionSource::Cargo, target));
@@ -741,6 +751,7 @@ pub struct MultiSourceDetectorBuilder {
     snap: Option<SnapBackend>,
     distro: Option<DistroBackend>,
     npm: Option<NpmBackend>,
+    bun: Option<BunBackend>,
     cargo: Option<CargoBackend>,
     pipx: Option<PipxBackend>,
     uv: Option<UvBackend>,
@@ -833,6 +844,13 @@ impl MultiSourceDetectorBuilder {
         self
     }
 
+    /// Attach the bun backend: consume-and-return.
+    #[must_use]
+    pub fn bun(mut self, backend: BunBackend) -> Self {
+        self.bun = Some(backend);
+        self
+    }
+
     /// Attach the cargo backend: consume-and-return.
     #[must_use]
     pub fn cargo(mut self, backend: CargoBackend) -> Self {
@@ -892,6 +910,7 @@ impl MultiSourceDetectorBuilder {
             Err(error) => return Err(error),
         }
         attach(&mut builder.npm, NpmBackend::detect(runner.clone()))?;
+        attach(&mut builder.bun, BunBackend::detect(runner.clone()))?;
         attach(&mut builder.cargo, CargoBackend::detect(runner.clone()))?;
         attach(&mut builder.pipx, PipxBackend::detect(runner.clone()))?;
         attach(&mut builder.uv, UvBackend::detect(runner.clone()))?;
@@ -917,6 +936,7 @@ impl MultiSourceDetectorBuilder {
             snap: self.snap,
             distro: self.distro,
             npm: self.npm,
+            bun: self.bun,
             cargo: self.cargo,
             pipx: self.pipx,
             uv: self.uv,
@@ -981,6 +1001,7 @@ mod tests {
         assert_eq!(DetectionSource::Path.to_string(), "path");
         assert_eq!(DetectionSource::MiseShim.to_string(), "mise_shim");
         assert_eq!(DetectionSource::Npm.to_string(), "npm");
+        assert_eq!(DetectionSource::Bun.to_string(), "bun");
         assert_eq!(DetectionSource::Snap.to_string(), "snap");
         assert_eq!(
             DetectionSource::Distro(DistroFamily::Debian).to_string(),
@@ -1575,6 +1596,43 @@ mod tests {
             .npm(NpmBackend::new(seam(&fake)))
             .build();
         assert_eq!(detector.detect("typescript"), Vec::new());
+    }
+
+    #[test]
+    fn bun_backend_probes_contribute_managed_hits_and_misses_contribute_none() {
+        let list_spec = command("bun", ["pm", "-g", "ls"]);
+        let tree = "/home/u/.bun/install/global node_modules (2)\n\
+                    ├── @types/node@22.1.0\n\
+                    └── typescript@5.4.5\n";
+        let fake = FakeRunner::new()
+            .strict()
+            .respond(list_spec.clone(), CommandOutput::from_stdout(tree))
+            .respond(list_spec.clone(), CommandOutput::from_stdout(tree))
+            .respond(
+                list_spec.clone(),
+                // A bun with nothing installed globally fails the listing;
+                // that is an empty tree, not a failed probe.
+                CommandOutput::from_stderr("error: Lockfile not found\n", 1),
+            );
+        let detector = MultiSourceDetector::builder()
+            .runner(seam(&fake))
+            .path_dirs(Vec::new())
+            .bun(BunBackend::new(seam(&fake)))
+            .build();
+        let hits = detector.detect("typescript");
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].source, DetectionSource::Bun);
+        assert_eq!(hits[0].version.as_deref(), Some("5.4.5"));
+        assert_eq!(hits[0].confidence, DetectionConfidence::High);
+        assert_eq!(hits[0].path, None);
+        let scoped = detector.detect("@types/node");
+        assert_eq!(scoped.len(), 1, "{scoped:?}");
+        assert_eq!(scoped[0].version.as_deref(), Some("22.1.0"));
+        assert!(
+            detector.detect("left-pad").is_empty(),
+            "a listing without the row answers no hits"
+        );
+        fake.assert_called_with(&list_spec);
     }
 
     #[test]

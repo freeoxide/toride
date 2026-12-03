@@ -15,6 +15,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   snap backend and the facade registers it behind a probe gate.
 - Snap surface documented, with the read-only snap live probes gated
   behind `TORIDE_APPS_INTEGRATION=1`.
+- Bun backend: `BunInstall`/`BunUninstall`/`BunUpdate` plan operations,
+  a `BunBackend` executing them (`bun add -g` / `bun remove -g` /
+  `bun update -g`; listings read from the `bun pm -g ls` tree, versions
+  from `bun info --global`), `BackendId::Bun`/`NativeIds::Bun`/
+  `DetectionSource::Bun` mapping, and `BunBackend::detect` wiring: the
+  builder auto-attaches a detected bun backend. `bun pm -g ls` exiting
+  1 on a bun with nothing installed globally reads as an empty listing.
 
 ### Changed
 

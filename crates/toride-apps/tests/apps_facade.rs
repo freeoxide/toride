@@ -4845,6 +4845,274 @@ async fn uninstall_many_duplicates_observe_the_earlier_removal() {
     fake.assert_no_unmatched_calls();
 }
 
+fn bun_list_spec() -> CommandSpec {
+    command("bun", ["pm", "-g", "ls"])
+}
+
+fn bun_add_global_spec(spec: &str) -> CommandSpec {
+    command("bun", ["add", "-g", spec])
+}
+
+fn bun_remove_global_spec(package: &str) -> CommandSpec {
+    command("bun", ["remove", "-g", package])
+}
+
+fn bun_update_global_spec(package: &str) -> CommandSpec {
+    command("bun", ["update", "-g", package])
+}
+
+fn bun_info_version_spec(package: &str) -> CommandSpec {
+    command("bun", ["info", "--global", package, "version"])
+}
+
+/// A `bun pm -g ls` tree with `package` as its only global row.
+fn bun_global_tree(package: &str, version: &str) -> String {
+    format!("/home/u/.bun/install/global node_modules (1)\n└── {package}@{version}\n")
+}
+
+/// What `bun pm -g ls` exits 1 on before the first `bun add -g` ever ran.
+fn bun_without_a_global_package_json() -> CommandOutput {
+    CommandOutput::new(
+        String::new(),
+        "error: No package.json was found for directory \
+         \"/home/u/.bun/install/global\"\nnote: Run \"bun init\" to initialize a project\n"
+            .to_owned(),
+        Some(1),
+    )
+}
+
+/// What `bun pm -g ls` exits 1 on once the last global package was removed.
+fn bun_global_root_emptied() -> CommandOutput {
+    CommandOutput::from_stderr("error: Lockfile not found\n", 1)
+}
+
+fn typescript_bun_app() -> App {
+    app(
+        "typescript",
+        "TypeScript",
+        InstallMethod::Bun {
+            package: "typescript".to_owned(),
+            version: None,
+        },
+    )
+}
+
+fn bun_facade(
+    fake: &FakeRunner,
+    manifest_path: &Utf8PathBuf,
+    adapters: Vec<Arc<dyn Adapter>>,
+) -> Apps {
+    let seam = CommandRunner::new(Arc::new(fake.clone()));
+    Apps::builder()
+        .runner(seam.clone())
+        .target(macos())
+        .manifest_path(manifest_path)
+        .bun(toride_apps::BunBackend::new(seam))
+        .adapters(adapters)
+        .build()
+        .expect("facade builds with the bun backend attached")
+}
+
+#[tokio::test]
+async fn ensure_installed_bun_at_a_version_pins_installs_and_answers_present() {
+    let path = temp_manifest_path("bun-installed-version-pin");
+    let installed = || CommandOutput::from_stdout(bun_global_tree("typescript", "5.4.5"));
+    let fake = FakeRunner::new()
+        .strict()
+        // A bun that never installed globally fails the foreign listing.
+        .respond(bun_list_spec(), bun_without_a_global_package_json())
+        .respond(
+            bun_info_version_spec("typescript"),
+            CommandOutput::from_stdout("5.5.0\n"),
+        )
+        .respond(
+            bun_add_global_spec("typescript@5.4.5"),
+            CommandOutput::from_stdout("installed typescript@5.4.5"),
+        )
+        .respond(bun_list_spec(), installed())
+        .respond(bun_list_spec(), installed())
+        .respond(bun_list_spec(), installed())
+        .respond(bun_list_spec(), installed());
+    let adapter = FixtureAdapter::new(SourceKind::Distro, vec![typescript_bun_app()]);
+    let mut apps = bun_facade(&fake, &path, vec![adapter.clone()]);
+    let id = id("typescript");
+    let ids = NativeIds::Bun {
+        package: "typescript".to_owned(),
+    };
+    let installed_status = || AppStatus::Installed {
+        backend: BackendId::Bun,
+        version: Some("5.4.5".to_owned()),
+    };
+    let pinned = || AppInstallOptions::new().version(Some(Version::new("5.4.5")));
+
+    let outcome = apps
+        .ensure_installed(&id, pinned())
+        .await
+        .expect("bun add -g at a pinned version succeeds through the facade");
+    let EnsureAppOutcome::Installed {
+        backend,
+        ids: recorded_ids,
+        version,
+        verified,
+        warning,
+    } = outcome
+    else {
+        panic!("expected Installed, got {outcome:?}");
+    };
+    assert_eq!(backend, BackendId::Bun);
+    assert_eq!(
+        recorded_ids, ids,
+        "the record carries the package name, never the joined spec"
+    );
+    assert_eq!(
+        version.as_deref(),
+        Some("5.4.5"),
+        "the verify probe read bun's tree"
+    );
+    assert!(verified);
+    assert_eq!(warning, None);
+    fake.assert_called_with(&bun_add_global_spec("typescript@5.4.5"));
+    let reloaded = InstallManifest::load(&path).expect("manifest reloads");
+    assert_eq!(reloaded.get(&id).expect("record present").ids, ids);
+
+    assert_eq!(
+        apps.ensure_installed(&id, pinned()).await.unwrap(),
+        EnsureAppOutcome::AlreadyPresent(installed_status()),
+        "a record at the requested pin answers AlreadyPresent at that version"
+    );
+    assert_eq!(
+        apps.ensure_installed(&id, AppInstallOptions::new())
+            .await
+            .unwrap(),
+        EnsureAppOutcome::AlreadyPresent(installed_status()),
+        "a version-less request answers AlreadyPresent at the recorded version"
+    );
+    assert_eq!(
+        apps.status(&id).await.unwrap(),
+        installed_status(),
+        "status re-read the global tree"
+    );
+    assert_eq!(adapter.lookups().len(), 1, "only the miss resolved");
+    fake.assert_no_unmatched_calls();
+}
+
+#[tokio::test]
+async fn bun_records_update_and_uninstall_replay_the_recorded_package() {
+    let path = temp_manifest_path("bun-lifecycle");
+    let mut manifest = InstallManifest::at(&path);
+    manifest.record(
+        &id("typescript"),
+        InstallRecord::new(
+            toride_apps::InstallPlan {
+                app: id("typescript"),
+                backend: BackendId::Bun,
+                operation: toride_apps::Operation::BunInstall {
+                    package: "typescript".to_owned(),
+                    version: Some(Version::new("5.4.5")),
+                    global: true,
+                },
+                dry_run: false,
+                requires_elevation: false,
+            },
+            NativeIds::Bun {
+                package: "typescript".to_owned(),
+            },
+            Some("5.4.5".to_owned()),
+        )
+        .with_installed_at(1_700_000_000),
+    );
+    manifest.save().expect("seed manifest saves");
+    let fake = FakeRunner::new()
+        .strict()
+        .respond(
+            bun_list_spec(),
+            CommandOutput::from_stdout(bun_global_tree("typescript", "5.4.5")),
+        )
+        .respond(
+            bun_info_version_spec("typescript"),
+            CommandOutput::from_stdout("5.5.0\n"),
+        )
+        .respond(
+            bun_update_global_spec("typescript"),
+            CommandOutput::from_stdout("installed typescript@5.5.0"),
+        )
+        .respond(
+            bun_list_spec(),
+            CommandOutput::from_stdout(bun_global_tree("typescript", "5.5.0")),
+        )
+        .respond(
+            bun_remove_global_spec("typescript"),
+            CommandOutput::from_stdout("1 package removed"),
+        )
+        .respond(bun_list_spec(), bun_global_root_emptied())
+        .respond(bun_list_spec(), bun_global_root_emptied());
+    let adapter = FixtureAdapter::new(SourceKind::Distro, Vec::new());
+    let mut apps = bun_facade(&fake, &path, vec![adapter]);
+    let id = id("typescript");
+
+    assert_eq!(
+        apps.update(&id, &AppUpdateOptions::new()).await.unwrap(),
+        UpdateOutcome::Updated {
+            from: Some(Version::new("5.4.5")),
+            to: Some(Version::new("5.5.0")),
+        }
+    );
+    fake.assert_called_with(&bun_update_global_spec("typescript"));
+    let on_disk = std::fs::read_to_string(path.as_std_path()).unwrap();
+    assert!(on_disk.contains("5.5.0"), "{on_disk}");
+
+    let outcome = apps
+        .uninstall(&id, AppUninstallOptions::new())
+        .await
+        .unwrap();
+    let UninstallAppOutcome::Removed {
+        backend, warning, ..
+    } = outcome
+    else {
+        panic!("expected Removed, got {outcome:?}");
+    };
+    assert_eq!(backend, BackendId::Bun);
+    assert!(
+        warning.is_none(),
+        "bun's missing-lockfile failure after the last removal is an empty tree: {warning:?}"
+    );
+    fake.assert_called_with(&bun_remove_global_spec("typescript"));
+    assert!(apps.records().is_empty(), "the record was removed");
+    assert_eq!(
+        apps.status(&id).await.unwrap(),
+        AppStatus::NotInstalled,
+        "the empty global root reads as not installed"
+    );
+    fake.assert_no_unmatched_calls();
+}
+
+#[tokio::test]
+async fn a_foreign_bun_install_reports_foreign_and_never_records() {
+    let path = temp_manifest_path("bun-foreign");
+    let fake = FakeRunner::new().strict().respond(
+        bun_list_spec(),
+        CommandOutput::from_stdout(bun_global_tree("typescript", "5.4.5")),
+    );
+    let adapter = FixtureAdapter::new(SourceKind::Distro, vec![typescript_bun_app()]);
+    let mut apps = bun_facade(&fake, &path, vec![adapter]);
+
+    let outcome = apps
+        .ensure_installed(&id("typescript"), AppInstallOptions::new())
+        .await
+        .unwrap();
+    match outcome {
+        EnsureAppOutcome::AlreadyPresent(AppStatus::Foreign { backend, detail }) => {
+            assert_eq!(backend, BackendId::Bun);
+            assert!(detail.contains("bun package `typescript`"), "{detail}");
+            assert!(detail.contains("5.4.5"), "{detail}");
+            assert!(detail.contains("not by toride"), "{detail}");
+        }
+        other => panic!("expected Foreign, got {other:?}"),
+    }
+    assert!(apps.records().is_empty(), "nothing was recorded");
+    fake.assert_no_unmatched_calls();
+}
+
 async fn assert_detect_backends_attaches(
     fixture: App,
     listing_spec: CommandSpec,
@@ -4964,6 +5232,27 @@ async fn detect_backends_auto_attaches_a_discoverable_uv_backend() {
         command("uv", ["tool", "install", "ruff"]),
         BackendId::Uv,
         "0.4.4",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn detect_backends_auto_attaches_a_discoverable_bun_backend() {
+    assert_detect_backends_attaches(
+        app(
+            "cowsay",
+            "cowsay",
+            InstallMethod::Bun {
+                package: "cowsay".to_owned(),
+                version: None,
+            },
+        ),
+        command("bun", ["pm", "-g", "ls"]),
+        CommandOutput::from_stderr("error: Lockfile not found\n", 1),
+        CommandOutput::from_stdout(bun_global_tree("cowsay", "1.6.0")),
+        command("bun", ["add", "-g", "cowsay"]),
+        BackendId::Bun,
+        "1.6.0",
     )
     .await;
 }

@@ -20,11 +20,12 @@
 //!
 //! Throwaway state only, never the user's real tool config, and every
 //! scratch dir self-deletes on exit: npm `-g` into a scratch
-//! `npm_config_prefix`, `cargo install` into a scratch
-//! `CARGO_INSTALL_ROOT` (the shared crates.io registry cache stays
-//! read-mostly, like any build), mise against isolated `MISE_DATA_DIR` /
-//! `MISE_CONFIG_FILE`, uv/pipx into scratch `UV_TOOL_DIR`/`PIPX_HOME`,
-//! the direct leg's release artifact into a scratch install dir. On
+//! `npm_config_prefix`, bun `-g` into a scratch `BUN_INSTALL`, `cargo
+//! install` into a scratch `CARGO_INSTALL_ROOT` (the shared crates.io
+//! registry cache stays read-mostly, like any build), mise against
+//! isolated `MISE_DATA_DIR` / `MISE_CONFIG_FILE`, uv/pipx into scratch
+//! `UV_TOOL_DIR`/`PIPX_HOME`, the direct leg's release artifact into a
+//! scratch install dir. On
 //! macOS the brew legs pour obscure tokens into the host's own Homebrew
 //! under `HOMEBREW_NO_AUTO_UPDATE=1` and remove them again, self-skipping
 //! when the token is already installed (cask legs additionally require
@@ -60,7 +61,7 @@ use toride_apps::backends::DirectBackend;
 use toride_apps::backends::distro::detect_host_family;
 use toride_apps::backends::homebrew::{BrewKind, HomebrewBackend};
 use toride_apps::backends::{
-    CargoBackend, DistroBackend, FlatpakBackend, NpmBackend, PipxBackend, UvBackend,
+    BunBackend, CargoBackend, DistroBackend, FlatpakBackend, NpmBackend, PipxBackend, UvBackend,
 };
 use toride_apps::manifest::{InstallRecord, NativeIds};
 use toride_apps::runner::CommandRunner;
@@ -407,6 +408,108 @@ async fn npm_facade_installs_probes_updates_and_uninstalls_a_real_global_package
             .await
             .expect("npm uninstall -g succeeds"),
         BackendId::Npm,
+    );
+    let after = apps.status(&id).await.expect("post-uninstall status");
+    assert_eq!(after, AppStatus::NotInstalled);
+}
+
+#[tokio::test]
+async fn bun_facade_installs_probes_updates_and_uninstalls_a_real_global_package() {
+    if !integration_enabled() {
+        eprintln!("TORIDE_APPS_INTEGRATION not set; skipping live smoke test");
+        return;
+    }
+    if !manager_on_path("bun") {
+        skip("bun");
+        return;
+    }
+    let scratch = ScratchDir::new("bun");
+    let runner = CommandRunner::builder()
+        .env("BUN_INSTALL", scratch.path().as_str())
+        .build();
+    let id = TorideId::slugify("cowsay");
+    let app = language_app(
+        &id,
+        "cowsay",
+        InstallMethod::Bun {
+            package: "cowsay".to_owned(),
+            version: None,
+        },
+    );
+    let mut apps = facade_base(
+        runner.clone(),
+        scratch.path().join("apps-manifest.json"),
+        app,
+    )
+    .bun(BunBackend::detect(runner).expect("bun is on PATH"))
+    .build()
+    .expect("facade builds over the scratch manifest");
+
+    let pinned = AppInstallOptions::new().version(Some(Version::new("1.5.0")));
+    let version = assert_installed(
+        &apps
+            .ensure_installed(&id, pinned)
+            .await
+            .expect("bun add -g at a pinned version succeeds"),
+        BackendId::Bun,
+        &NativeIds::Bun {
+            package: "cowsay".to_owned(),
+        },
+    );
+    assert_eq!(
+        version.as_deref(),
+        Some("1.5.0"),
+        "the probe read the version out of bun's own global tree"
+    );
+    assert_eq!(
+        only_record(&apps).version.as_deref(),
+        Some("1.5.0"),
+        "the record carries the probed version"
+    );
+    assert!(
+        matches!(
+            only_record(&apps)
+                .plan
+                .as_ref()
+                .expect("recorded plan")
+                .operation,
+            toride_apps::Operation::BunInstall {
+                version: Some(_),
+                global: true,
+                ..
+            }
+        ),
+        "the executed plan pinned the version (the registry offers a newer current)"
+    );
+
+    assert_reensure_at(&mut apps, &id, BackendId::Bun, Some("1.5.0")).await;
+    let status = apps.status(&id).await.expect("status probes the record");
+    assert_eq!(
+        status,
+        AppStatus::Installed {
+            backend: BackendId::Bun,
+            version: Some("1.5.0".to_owned()),
+        },
+        "status re-read the real bun tree"
+    );
+
+    let updated = apps
+        .update(&id, &AppUpdateOptions::new())
+        .await
+        .expect("bun update -g succeeds");
+    let to = assert_updated(&updated, Some("1.5.0"));
+    assert_eq!(
+        to.as_deref(),
+        Some("1.5.0"),
+        "bun add -g pkg@x.y.z writes an exact pin, and bun update -g stays inside it: {to:?}"
+    );
+
+    assert_removed(
+        &apps
+            .uninstall(&id, AppUninstallOptions::new())
+            .await
+            .expect("bun remove -g succeeds"),
+        BackendId::Bun,
     );
     let after = apps.status(&id).await.expect("post-uninstall status");
     assert_eq!(after, AppStatus::NotInstalled);

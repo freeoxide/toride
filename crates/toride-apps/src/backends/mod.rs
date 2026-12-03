@@ -7,6 +7,7 @@
 //! the module path. A new backend wires in by adding its module here and
 //! extending the re-export list.
 
+pub mod bun;
 pub mod cargo;
 #[cfg(feature = "direct")]
 pub mod direct;
@@ -20,6 +21,7 @@ pub mod pipx;
 pub mod snap;
 pub mod uv;
 
+pub use bun::BunBackend;
 pub use cargo::CargoBackend;
 #[cfg(feature = "direct")]
 pub use direct::DirectBackend;

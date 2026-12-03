@@ -72,8 +72,8 @@ use crate::backends::MiseBackend;
 use crate::backends::flatpak::FlatpakListScope;
 use crate::backends::homebrew::BrewKind;
 use crate::backends::{
-    CargoBackend, DistroBackend, FlatpakBackend, HomebrewBackend, NpmBackend, PipxBackend,
-    SnapBackend, UvBackend,
+    BunBackend, CargoBackend, DistroBackend, FlatpakBackend, HomebrewBackend, NpmBackend,
+    PipxBackend, SnapBackend, UvBackend,
 };
 use crate::error::Result;
 use crate::manifest::{InstallRecord, NativeIds};
@@ -134,6 +134,8 @@ pub struct BackendSet<'a> {
     direct: Option<&'a DirectBackend>,
     /// npm backend, when attached.
     npm: Option<&'a NpmBackend>,
+    /// bun backend, when attached.
+    bun: Option<&'a BunBackend>,
     /// cargo backend, when attached.
     cargo: Option<&'a CargoBackend>,
     /// pipx backend, when attached.
@@ -156,6 +158,7 @@ impl std::fmt::Debug for BackendSet<'_> {
             .field("snap", &self.snap.is_some())
             .field("distro", &self.distro.is_some())
             .field("npm", &self.npm.is_some())
+            .field("bun", &self.bun.is_some())
             .field("cargo", &self.cargo.is_some())
             .field("pipx", &self.pipx.is_some())
             .field("uv", &self.uv.is_some());
@@ -218,6 +221,13 @@ impl<'a> BackendSet<'a> {
         self
     }
 
+    /// Attach the bun backend: consume-and-return.
+    #[must_use]
+    pub const fn bun(mut self, backend: &'a BunBackend) -> Self {
+        self.bun = Some(backend);
+        self
+    }
+
     /// Attach the cargo backend: consume-and-return.
     #[must_use]
     pub const fn cargo(mut self, backend: &'a CargoBackend) -> Self {
@@ -254,6 +264,7 @@ impl<'a> BackendSet<'a> {
 fn language_backend<'a>(set: &BackendSet<'a>, ids: &NativeIds) -> Option<&'a dyn Backend> {
     let backend: Option<&'a dyn Backend> = match ids {
         NativeIds::Npm { .. } => set.npm.map(|backend| backend as &dyn Backend),
+        NativeIds::Bun { .. } => set.bun.map(|backend| backend as &dyn Backend),
         NativeIds::Cargo { .. } => set.cargo.map(|backend| backend as &dyn Backend),
         NativeIds::Pipx { .. } => set.pipx.map(|backend| backend as &dyn Backend),
         NativeIds::Uv { .. } => set.uv.map(|backend| backend as &dyn Backend),
@@ -272,9 +283,10 @@ fn language_backend<'a>(set: &BackendSet<'a>, ids: &NativeIds) -> Option<&'a dyn
 /// The native id a presence probe keys on.
 fn language_native_id(ids: &NativeIds) -> &str {
     match ids {
-        NativeIds::Npm { package } | NativeIds::Pipx { package } | NativeIds::Uv { package } => {
-            package
-        }
+        NativeIds::Npm { package }
+        | NativeIds::Bun { package }
+        | NativeIds::Pipx { package }
+        | NativeIds::Uv { package } => package,
         NativeIds::Snap { name } => name,
         NativeIds::Cargo { crate_ } => crate_,
         #[cfg(feature = "mise")]
@@ -400,6 +412,7 @@ async fn toride_recorded_status(
             })
         }
         ids @ (NativeIds::Npm { .. }
+        | NativeIds::Bun { .. }
         | NativeIds::Cargo { .. }
         | NativeIds::Pipx { .. }
         | NativeIds::Uv { .. }
@@ -499,6 +512,7 @@ async fn foreign_status(native: &NativeIds, backends: &BackendSet<'_>) -> Result
             ))
         }
         ids @ (NativeIds::Npm { .. }
+        | NativeIds::Bun { .. }
         | NativeIds::Cargo { .. }
         | NativeIds::Pipx { .. }
         | NativeIds::Uv { .. }
@@ -528,6 +542,7 @@ async fn foreign_status(native: &NativeIds, backends: &BackendSet<'_>) -> Result
 fn language_subject(ids: &NativeIds) -> String {
     match ids {
         NativeIds::Npm { package } => format!("npm package `{package}`"),
+        NativeIds::Bun { package } => format!("bun package `{package}`"),
         NativeIds::Cargo { crate_ } => format!("cargo crate `{crate_}`"),
         NativeIds::Pipx { package } => format!("pipx package `{package}`"),
         NativeIds::Uv { package } => format!("uv tool `{package}`"),
@@ -564,7 +579,7 @@ fn foreign_from(backend: BackendId, subject: &str, status: BackendStatus) -> App
 /// [`Backend::list_installed`] listing once, later checks filter it in
 /// memory per id. Only the backends whose per-id foreign check is itself a
 /// full listing ride the share (flatpak over all installations, the
-/// npm/cargo/pipx/uv/mise global listings); backends with cheaper per-id
+/// npm/bun/cargo/pipx/uv/mise global listings); backends with cheaper per-id
 /// probes keep them (homebrew's kind-scoped `brew list --versions`, snap's
 /// `snap list <name>`, distro's single-package query, direct's file
 /// check). A failed listing is never cached: the next foreign check
@@ -650,6 +665,7 @@ pub(crate) async fn foreign_status_shared(
             ))
         }
         ids @ (NativeIds::Npm { .. }
+        | NativeIds::Bun { .. }
         | NativeIds::Cargo { .. }
         | NativeIds::Pipx { .. }
         | NativeIds::Uv { .. }) => {
@@ -698,6 +714,7 @@ pub(crate) fn foreign_status_shared_sync(
             ))
         }
         ids @ (NativeIds::Npm { .. }
+        | NativeIds::Bun { .. }
         | NativeIds::Cargo { .. }
         | NativeIds::Pipx { .. }
         | NativeIds::Uv { .. }) => {
@@ -811,6 +828,7 @@ fn toride_recorded_status_sync(
             })
         }
         ids @ (NativeIds::Npm { .. }
+        | NativeIds::Bun { .. }
         | NativeIds::Cargo { .. }
         | NativeIds::Pipx { .. }
         | NativeIds::Uv { .. }
@@ -897,6 +915,7 @@ fn foreign_status_sync(native: &NativeIds, backends: &BackendSet<'_>) -> Result<
             ))
         }
         ids @ (NativeIds::Npm { .. }
+        | NativeIds::Bun { .. }
         | NativeIds::Cargo { .. }
         | NativeIds::Pipx { .. }
         | NativeIds::Uv { .. }
@@ -1952,6 +1971,112 @@ mod tests {
                 app_status_sync(None, Some(&native), &backends).unwrap(),
                 AppStatus::Foreign {
                     backend: BackendId::Npm,
+                    ..
+                }
+            ),
+            "the sync Foreign probe mirrors the async one"
+        );
+        fake.assert_no_unmatched_calls();
+    }
+
+    fn bun_backend(fake: &FakeRunner) -> BunBackend {
+        BunBackend::new(CommandRunner::new(Arc::new(fake.clone())))
+    }
+
+    fn bun_list_spec() -> toride_runner::CommandSpec {
+        command("bun", ["pm", "-g", "ls"])
+    }
+
+    fn bun_record(slug: &str, package: &str) -> InstallRecord {
+        InstallRecord::new(
+            crate::plan::InstallPlan {
+                app: app_id(slug),
+                backend: BackendId::Bun,
+                operation: Operation::BunInstall {
+                    package: package.to_owned(),
+                    version: None,
+                    global: true,
+                },
+                dry_run: false,
+                requires_elevation: false,
+            },
+            NativeIds::Bun {
+                package: package.to_owned(),
+            },
+            None,
+        )
+        .with_installed_at(1_700_000_000)
+    }
+
+    #[tokio::test]
+    async fn manifest_hit_bun_record_and_a_foreign_probe_read_the_global_tree() {
+        let tree = "/home/u/.bun/install/global node_modules (2)\n\
+                    ├── @anthropic-ai/claude-code@2.1.247\n\
+                    └── typescript@5.4.5\n";
+        let fake = FakeRunner::new()
+            .strict()
+            .respond(bun_list_spec(), CommandOutput::from_stdout(tree))
+            .respond(bun_list_spec(), CommandOutput::from_stdout(tree));
+        let bun = bun_backend(&fake);
+        let backends = BackendSet::new().bun(&bun);
+        assert_eq!(
+            app_status(
+                Some(&bun_record("typescript", "typescript")),
+                None,
+                &backends
+            )
+            .await
+            .unwrap(),
+            AppStatus::Installed {
+                backend: BackendId::Bun,
+                version: Some("5.4.5".to_owned()),
+            }
+        );
+        let native = NativeIds::Bun {
+            package: "@anthropic-ai/claude-code".to_owned(),
+        };
+        match app_status(None, Some(&native), &backends).await.unwrap() {
+            AppStatus::Foreign { backend, detail } => {
+                assert_eq!(backend, BackendId::Bun);
+                assert!(
+                    detail.contains("bun package `@anthropic-ai/claude-code`"),
+                    "{detail}"
+                );
+            }
+            other => panic!("expected Foreign, got {other:?}"),
+        }
+        fake.assert_no_unmatched_calls();
+    }
+
+    #[test]
+    fn sync_bun_probes_mirror_the_async_ones() {
+        let tree = "/home/u/.bun/install/global node_modules (1)\n└── typescript@5.4.5\n";
+        let fake = FakeRunner::new()
+            .strict()
+            .respond(bun_list_spec(), CommandOutput::from_stdout(tree))
+            .respond(bun_list_spec(), CommandOutput::from_stdout(tree));
+        let bun = bun_backend(&fake);
+        let backends = BackendSet::new().bun(&bun);
+        assert_eq!(
+            app_status_sync(
+                Some(&bun_record("typescript", "typescript")),
+                None,
+                &backends
+            )
+            .unwrap(),
+            AppStatus::Installed {
+                backend: BackendId::Bun,
+                version: Some("5.4.5".to_owned()),
+            }
+        );
+        let native = NativeIds::Bun {
+            package: "typescript".to_owned(),
+        };
+        assert!(
+            matches!(
+                app_status_sync(None, Some(&native), &backends).unwrap(),
+                AppStatus::Foreign {
+                    backend: BackendId::Bun,
                     ..
                 }
             ),

@@ -53,6 +53,8 @@ pub enum BackendId {
     Distro(DistroFamily),
     /// Global npm packages (`npm install -g`).
     Npm,
+    /// Global bun packages (`bun add -g`).
+    Bun,
     /// Cargo-installed crates (`cargo install`).
     Cargo,
     /// pipx-installed Python apps (`pipx install`).
@@ -82,6 +84,7 @@ impl std::fmt::Display for BackendId {
                 f.write_str(&slug)
             }
             Self::Npm => f.write_str("npm"),
+            Self::Bun => f.write_str("bun"),
             Self::Cargo => f.write_str("cargo"),
             Self::Pipx => f.write_str("pipx"),
             Self::Uv => f.write_str("uv"),
@@ -1319,6 +1322,7 @@ mod tests {
             "distro-debian"
         );
         assert_eq!(BackendId::Npm.to_string(), "npm");
+        assert_eq!(BackendId::Bun.to_string(), "bun");
         assert_eq!(BackendId::Cargo.to_string(), "cargo");
         assert_eq!(BackendId::Pipx.to_string(), "pipx");
         assert_eq!(BackendId::Uv.to_string(), "uv");

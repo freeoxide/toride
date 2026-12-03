@@ -64,8 +64,16 @@ fn argv(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|p| (*p).to_owned()).collect()
 }
 
-fn npm_argv(verb: &str, package: &str, version: Option<&Version>, global: bool) -> Vec<String> {
-    let mut parts = vec!["npm".to_owned(), verb.to_owned()];
+/// The `-g`-scoped argv of a package manager over the npm registry (npm,
+/// bun): `<program> <verb> [-g] <package>[@<version>]`.
+fn global_argv(
+    program: &str,
+    verb: &str,
+    package: &str,
+    version: Option<&Version>,
+    global: bool,
+) -> Vec<String> {
+    let mut parts = vec![program.to_owned(), verb.to_owned()];
     if global {
         parts.push("-g".to_owned());
     }
@@ -430,6 +438,33 @@ pub enum Operation {
         /// `true` updates the global install (`-g`).
         global: bool,
     },
+    /// `bun add [-g] <package>[@<version>]`: the same `@`-joined spec npm
+    /// addresses, through bun's own install verb.
+    BunInstall {
+        /// npm package name.
+        package: String,
+        /// Exact version, spelled `package@<version>`; `None` takes the
+        /// registry's current.
+        version: Option<Version>,
+        /// `true` installs globally (`-g`), the CLI-tool scope this crate's
+        /// bun backend manages.
+        global: bool,
+    },
+    /// `bun remove [-g] <package>`.
+    BunUninstall {
+        /// npm package name.
+        package: String,
+        /// `true` removes the global install (`-g`), must match the install
+        /// scope.
+        global: bool,
+    },
+    /// `bun update [-g] <package>`: bun's own per-package upgrade verb.
+    BunUpdate {
+        /// npm package name.
+        package: String,
+        /// `true` updates the global install (`-g`).
+        global: bool,
+    },
     /// `cargo install [--version <v>] <crate>`: cargo has no separate
     /// upgrade verb; re-installing fetches the requested (or latest) version.
     CargoInstall {
@@ -540,6 +575,10 @@ impl Operation {
     /// The canonical argv for this operation, program first. Exact and
     /// stable: argv tests pin it. Plan summaries render
     /// [`Operation::execution_steps`], which can append further steps.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "a flat one-arm-per-operation argv table, not nested logic"
+    )]
     #[must_use]
     pub fn argv(&self) -> Vec<String> {
         match self {
@@ -606,9 +645,24 @@ impl Operation {
                 package,
                 version,
                 global,
-            } => npm_argv("install", package, version.as_ref(), *global),
-            Self::NpmUninstall { package, global } => npm_argv("uninstall", package, None, *global),
-            Self::NpmUpdate { package, global } => npm_argv("update", package, None, *global),
+            } => global_argv("npm", "install", package, version.as_ref(), *global),
+            Self::NpmUninstall { package, global } => {
+                global_argv("npm", "uninstall", package, None, *global)
+            }
+            Self::NpmUpdate { package, global } => {
+                global_argv("npm", "update", package, None, *global)
+            }
+            Self::BunInstall {
+                package,
+                version,
+                global,
+            } => global_argv("bun", "add", package, version.as_ref(), *global),
+            Self::BunUninstall { package, global } => {
+                global_argv("bun", "remove", package, None, *global)
+            }
+            Self::BunUpdate { package, global } => {
+                global_argv("bun", "update", package, None, *global)
+            }
             Self::CargoInstall { crate_, version } => {
                 cargo_install_argv(crate_, version.as_ref(), false)
             }
@@ -666,7 +720,7 @@ impl Operation {
     /// from this operation's canonical argv, wired per the crate's command
     /// helper (captured, stdin-null). This is the canonical render for
     /// display and dry-run; backends derive their executed argv from it.
-    /// The brew/npm/pipx/cargo/uv set dispatches it verbatim, while the
+    /// The brew/npm/bun/pipx/cargo/uv set dispatches it verbatim, while the
     /// distro, flatpak, snap, and mise backends layer interactivity
     /// suppression and, for distro managers, the scriptable program
     /// spelling (`apt-get`, not the interactive `apt`) on top.
@@ -731,6 +785,21 @@ impl Operation {
             }
             Self::NpmUpdate { package, global } => {
                 format!("update npm package `{package}`{}", npm_scope(*global))
+            }
+            Self::BunInstall {
+                package,
+                version,
+                global,
+            } => format!(
+                "install bun package `{}`{}",
+                npm_spec(package, version.as_ref()),
+                npm_scope(*global)
+            ),
+            Self::BunUninstall { package, global } => {
+                format!("uninstall bun package `{package}`{}", npm_scope(*global))
+            }
+            Self::BunUpdate { package, global } => {
+                format!("update bun package `{package}`{}", npm_scope(*global))
             }
             Self::CargoInstall { crate_, version } => match version {
                 Some(version) => format!("install cargo crate `{crate_}` at `{version}`"),
@@ -1147,6 +1216,9 @@ fn resolve_operation(app: &App, target: Target, action: Action<'_>) -> Result<Re
         InstallMethod::Npm { package, version } => {
             resolve_npm(app, action, package, version.as_deref())
         }
+        InstallMethod::Bun { package, version } => {
+            resolve_bun(app, action, package, version.as_deref())
+        }
         InstallMethod::Cargo { crate_, version } => {
             resolve_cargo(app, action, crate_, version.as_deref())
         }
@@ -1431,6 +1503,39 @@ fn resolve_npm(
     };
     Ok(Resolved {
         backend: BackendId::Npm,
+        operation,
+        requires_elevation: false,
+    })
+}
+
+/// bun arm: global CLI-tool scope (`-g`: the bun backend's managed
+/// scope), the version spelled as the `@`-joined spec bun shares with npm.
+fn resolve_bun(
+    app: &App,
+    action: Action<'_>,
+    package: &str,
+    pin: Option<&str>,
+) -> Result<Resolved> {
+    let operation = match action {
+        Action::Install { version } => {
+            let version = pinned_version(app, version, pin)?;
+            if let Some(version) = version.as_ref() {
+                ensure_spellable_version(app, version)?;
+                ensure_bare_operand(app, "package", package, version, "@")?;
+            }
+            Operation::BunInstall {
+                package: package.to_owned(),
+                version,
+                global: true,
+            }
+        }
+        Action::Uninstall { .. } => Operation::BunUninstall {
+            package: package.to_owned(),
+            global: true,
+        },
+    };
+    Ok(Resolved {
+        backend: BackendId::Bun,
         operation,
         requires_elevation: false,
     })
@@ -2235,6 +2340,110 @@ mod tests {
         assert_eq!(plan.backend, BackendId::Npm);
     }
 
+    fn bun_method(package: &str, version: Option<&str>) -> InstallMethod {
+        InstallMethod::Bun {
+            package: package.to_owned(),
+            version: version.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn plans_bun_install_globally_with_the_joined_spec() {
+        let plan = plan_install(
+            &app_with(bun_method("typescript", Some("5.4.5"))),
+            &linux(DistroFamily::Debian),
+            &InstallOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.backend, BackendId::Bun);
+        assert_eq!(
+            plan.operation.argv(),
+            ["bun", "add", "-g", "typescript@5.4.5"]
+        );
+        assert!(!plan.requires_elevation);
+        let unpinned = plan_install(
+            &app_with(bun_method("typescript", None)),
+            &macos(),
+            &InstallOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            unpinned.operation.argv(),
+            ["bun", "add", "-g", "typescript"]
+        );
+    }
+
+    #[test]
+    fn bun_plans_on_every_os_and_arch_the_consumer_targets() {
+        for os in [Os::Linux, Os::MacOs, Os::Windows] {
+            for arch in [Arch::X86_64, Arch::Aarch64] {
+                let target = Target::new(os, arch);
+                let plan = plan_install(
+                    &app_with(bun_method("typescript", None)),
+                    &target,
+                    &InstallOptions::default(),
+                )
+                .unwrap_or_else(|error| panic!("{os:?}/{arch:?} must plan: {error}"));
+                assert_eq!(plan.backend, BackendId::Bun, "{os:?}/{arch:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_requested_bun_version_pins_the_spec_and_a_scoped_name_stays_scoped() {
+        let scoped = plan_install(
+            &app_with(bun_method("@types/node", None)),
+            &macos(),
+            &InstallOptions::new().version(Some(Version::new("22.0.0"))),
+        )
+        .unwrap();
+        assert_eq!(
+            scoped.operation.argv(),
+            ["bun", "add", "-g", "@types/node@22.0.0"],
+            "a leading @ is the scope prefix, not a spec"
+        );
+        let error = plan_install(
+            &app_with(bun_method("typescript@5", None)),
+            &macos(),
+            &InstallOptions::new().version(Some(Version::new("5.4.5"))),
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::InvalidVersion { .. }), "{error:?}");
+        let error = plan_install(
+            &app_with(bun_method("typescript", Some("5.4.5"))),
+            &macos(),
+            &InstallOptions::new().version(Some(Version::new("5.3.3"))),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidVersion { .. }),
+            "a request naming a different version than the method pin is refused: {error:?}"
+        );
+        let error = plan_install(
+            &app_with(bun_method("typescript", None)),
+            &macos(),
+            &InstallOptions::new().version(Some(Version::new(" "))),
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::InvalidVersion { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn plans_bun_uninstall_replaying_the_global_scope() {
+        let plan = plan_uninstall(
+            &app_with(bun_method("typescript", Some("5.4.5"))),
+            &macos(),
+            &UninstallOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.operation.argv(),
+            ["bun", "remove", "-g", "typescript"],
+            "the uninstall addresses the name, never the versioned spec"
+        );
+        assert_eq!(plan.backend, BackendId::Bun);
+    }
+
     #[test]
     fn plans_cargo_install_with_the_version_flag() {
         let plan = plan_install(
@@ -2447,6 +2656,10 @@ mod tests {
                 package: "typescript".to_owned(),
                 global: true,
             },
+            Operation::BunUpdate {
+                package: "typescript".to_owned(),
+                global: true,
+            },
             Operation::CargoUpdate {
                 crate_: "ripgrep".to_owned(),
             },
@@ -2460,6 +2673,53 @@ mod tests {
         for operation in &operations {
             assert_eq!(operation.execution_steps(), [operation.argv()]);
         }
+    }
+
+    #[test]
+    fn bun_operations_render_the_plan_argv() {
+        assert_eq!(
+            Operation::BunInstall {
+                package: "typescript".to_owned(),
+                version: Some(Version::new("5.4.5")),
+                global: true,
+            }
+            .argv(),
+            ["bun", "add", "-g", "typescript@5.4.5"]
+        );
+        assert_eq!(
+            Operation::BunInstall {
+                package: "typescript".to_owned(),
+                version: Some(Version::new("5.4.5")),
+                global: true,
+            }
+            .description(),
+            "install bun package `typescript@5.4.5` globally"
+        );
+        assert_eq!(
+            Operation::BunInstall {
+                package: "typescript".to_owned(),
+                version: None,
+                global: false,
+            }
+            .argv(),
+            ["bun", "add", "typescript"]
+        );
+        assert_eq!(
+            Operation::BunUninstall {
+                package: "typescript".to_owned(),
+                global: true,
+            }
+            .argv(),
+            ["bun", "remove", "-g", "typescript"]
+        );
+        assert_eq!(
+            Operation::BunUpdate {
+                package: "typescript".to_owned(),
+                global: true,
+            }
+            .argv(),
+            ["bun", "update", "-g", "typescript"]
+        );
     }
 
     #[cfg(feature = "mise")]
@@ -3043,6 +3303,11 @@ mod tests {
             Operation::UvInstall {
                 package: "ruff".to_owned(),
                 version: Some(Version::new("0.4.4")),
+            },
+            Operation::BunInstall {
+                package: "@types/node".to_owned(),
+                version: Some(Version::new("22.0.0")),
+                global: true,
             },
         ] {
             let json = serde_json::to_string(&operation).unwrap();
