@@ -40,6 +40,15 @@ pub enum Error {
     #[error("failed to spawn command: {0}")]
     CommandSpawnFailed(String),
 
+    /// `sudo` refused a non-interactive elevation because no cached
+    /// credential was available; run `sudo -v` first or execute as root.
+    #[error("sudo credentials required (run `sudo -v` first or execute as root): {0}")]
+    SudoFailed(String),
+
+    /// An HTTP request failed.
+    #[error("http request failed: {0}")]
+    Http(String),
+
     /// Port number out of valid range.
     #[error("invalid port: {0} (port 0 is not valid)")]
     InvalidPort(u16),
