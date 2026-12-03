@@ -104,9 +104,11 @@ pub(crate) fn suggest_id(bundle_id: &str, rec: &Recommendation) -> String {
 
 /// Setup suggestions content rendered inside the dashboard content area.
 ///
-/// READ-ONLY: nothing here touches the host. Offers arrive via
-/// [`SetupContent::set_offers`]; consent verdicts and dismissals are
-/// session-scoped UI state.
+/// Offers arrive via [`SetupContent::set_offers`]; consent verdicts and
+/// dismissals are session-scoped UI state. Approving a row queues a
+/// [`crate::write_ops::WriteOp::SetupRow`] that the app loop executes off
+/// the UI thread; outcomes land back via
+/// [`SetupContent::set_row_outcome`].
 pub struct SetupContent {
     /// Whether the presence walk ran. `false` means the section renders a
     /// degraded "unavailable" panel instead of live data.
@@ -127,6 +129,12 @@ pub struct SetupContent {
     consent: std::collections::HashMap<&'static str, Consent>,
     /// Rows whose install intent passed the consent gate this session.
     approved: Vec<&'static str>,
+    /// Write ops queued by approval, drained by the app loop.
+    pending_ops: Vec<crate::write_ops::WriteOp>,
+    /// Row ids whose execution succeeded this session.
+    installed: HashSet<&'static str>,
+    /// Row ids whose execution failed this session.
+    failed: HashSet<&'static str>,
     /// Selected row position over the undismissed rows.
     sel: usize,
     /// Whether the detail view replaces the list.
@@ -162,6 +170,9 @@ impl SetupContent {
             dismissed: HashSet::new(),
             consent: std::collections::HashMap::new(),
             approved: Vec::new(),
+            pending_ops: Vec::new(),
+            installed: HashSet::new(),
+            failed: HashSet::new(),
             sel: 0,
             detail_open: false,
             pending_consent: None,
@@ -239,6 +250,32 @@ impl SetupContent {
     #[must_use]
     pub fn approved(&self) -> &[&'static str] {
         &self.approved
+    }
+
+    /// Drain the write ops queued by approvals; the app loop executes these.
+    pub fn drain_write_ops(&mut self) -> Vec<crate::write_ops::WriteOp> {
+        std::mem::take(&mut self.pending_ops)
+    }
+
+    /// Re-queue write ops ahead of anything still pending (a previous batch
+    /// is still in flight).
+    pub fn queue_write_ops_front(&mut self, mut ops: Vec<crate::write_ops::WriteOp>) {
+        ops.append(&mut self.pending_ops);
+        self.pending_ops = ops;
+    }
+
+    /// Record an execution outcome routed by the op tag (the row id).
+    /// Unknown tags are ignored: they belong to other sections' ops.
+    pub fn set_row_outcome(&mut self, tag: &str, ok: bool) {
+        let Some(pos) = self.approved.iter().position(|id| **id == *tag) else {
+            return;
+        };
+        let id = self.approved.remove(pos);
+        if ok {
+            self.installed.insert(id);
+        } else {
+            self.failed.insert(id);
+        }
     }
 
     // ── Input ────────────────────────────────────────────────────────────────
@@ -374,9 +411,7 @@ impl SetupContent {
         };
         let id = rec.id;
         if require_consent(rec, self.consent_for(id)).is_ok() {
-            if !self.approved.contains(&id) {
-                self.approved.push(id);
-            }
+            self.approve_row(id, rec.actions.clone());
             return;
         }
         self.pending_consent = Some(self.sel);
@@ -384,19 +419,30 @@ impl SetupContent {
     }
 
     fn apply_consent(&mut self, verdict: Consent) {
-        let id = self
-            .pending_consent
-            .take()
-            .and_then(|pos| self.row_at(pos))
-            .map(|rec| rec.id);
+        let pos = self.pending_consent.take();
         self.consent_modal.close();
-        let Some(id) = id else {
+        let extracted = pos
+            .and_then(|pos| self.row_at(pos))
+            .map(|rec| (rec.id, rec.actions.clone()));
+        let Some((id, actions)) = extracted else {
             return;
         };
         self.consent.insert(id, verdict);
-        if verdict == Consent::Accepted && !self.approved.contains(&id) {
-            self.approved.push(id);
+        if verdict == Consent::Accepted {
+            self.approve_row(id, actions);
         }
+    }
+
+    fn approve_row(&mut self, id: &'static str, actions: Vec<crate::setup_bundles::InstallAction>) {
+        if self.approved.contains(&id) || self.installed.contains(&id) || self.failed.contains(&id)
+        {
+            return;
+        }
+        self.approved.push(id);
+        self.pending_ops.push(crate::write_ops::WriteOp::SetupRow {
+            row_id: id.to_string(),
+            actions,
+        });
     }
 
     fn close_consent(&mut self) {
@@ -595,8 +641,12 @@ impl SetupContent {
         };
         let kind = rec.license.kind;
         let selected = pos == self.sel;
-        let (marker, marker_color) = if self.approved.contains(&rec.id) {
+        let (marker, marker_color) = if self.installed.contains(&rec.id) {
             ("✓", p.ok)
+        } else if self.failed.contains(&rec.id) {
+            ("✗", p.err)
+        } else if self.approved.contains(&rec.id) {
+            ("⏳", p.warn)
         } else {
             ("·", p.text_dim)
         };
@@ -665,14 +715,18 @@ impl SetupContent {
             )));
         }
         lines.push(Line::raw(""));
-        let approval = if self.approved.contains(&rec.id) {
-            "approved for install (executes once wiring lands)"
+        let approval = if self.installed.contains(&rec.id) {
+            "installed ✓"
+        } else if self.failed.contains(&rec.id) {
+            "execution failed — see the section notice"
+        } else if self.approved.contains(&rec.id) {
+            "queued for install"
         } else {
-            "not approved yet"
+            "not installed yet"
         };
         lines.push(kv_line("install", approval, p, width));
         lines.push(Line::from(Span::styled(
-            "enter: approve for install   esc: back",
+            "enter: install   esc: back",
             Style::new().fg(p.text_muted),
         )));
         lines

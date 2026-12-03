@@ -1,0 +1,501 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use ipnet::IpNet;
+use tempfile::TempDir;
+
+use super::exec::{
+    ExecDeps, ExecPaths, ServiceRunner, apply_setup_row, apply_template, rollback_template,
+};
+use super::loader::load_user_templates;
+use super::model::{
+    TemplateAddress, TemplateError, UserTemplate, parse_template, rule_comment,
+    template_wipe_prefix, write_file_step,
+};
+use super::plan::preview;
+
+const VALID_TOML: &str = r#"
+template = "1"
+id = "web-base"
+name = "Web server base"
+description = "nginx behind Cloudflare with CF-scoped ports"
+
+[[packages]]
+name = "ripgrep"
+method = "cargo"
+
+[[firewall]]
+action = "allow"
+from = "203.0.113.0/24"
+to_port = 22
+
+[[firewall]]
+action = "allow"
+from = "$cloudflare"
+to_port = 443
+comment = "https edge"
+
+[[files]]
+path = "/tmp/toride-template-test/never/created.conf"
+content = "key = 1"
+
+[[manual]]
+instructions = "point DNS at Cloudflare"
+"#;
+
+fn parse_str(text: &str) -> Result<UserTemplate, TemplateError> {
+    parse_template(Path::new("test.toml"), text)
+}
+
+#[test]
+fn valid_template_parses_with_all_steps() {
+    let template = parse_str(VALID_TOML).unwrap();
+    assert_eq!(template.id, "web-base");
+    assert_eq!(template.packages.len(), 1);
+    assert_eq!(template.rules.len(), 2);
+    assert_eq!(template.files.len(), 1);
+    assert_eq!(template.manual.len(), 1);
+    assert_eq!(template.presets.len(), 0);
+    assert_eq!(
+        template.rules[0].from,
+        TemplateAddress::Net("203.0.113.0/24".parse::<IpNet>().unwrap())
+    );
+    assert_eq!(template.rules[1].from, TemplateAddress::Cloudflare);
+}
+
+#[test]
+fn wrong_schema_version_is_rejected() {
+    let err =
+        parse_str("template = \"2\"\nid = \"a\"\nname = \"n\"\n[[manual]]\ninstructions = \"x\"\n")
+            .unwrap_err();
+    assert!(err.to_string().contains("unsupported schema version"));
+}
+
+#[test]
+fn invalid_slugs_are_rejected() {
+    for id in ["", "-lead", "trail-", "double--dash", "UPPER", "with space"] {
+        let text = format!(
+            "template = \"1\"\nid = \"{id}\"\nname = \"n\"\n[[manual]]\ninstructions = \"x\"\n"
+        );
+        assert!(parse_str(&text).is_err(), "id {id:?} must be rejected");
+    }
+}
+
+#[test]
+fn unknown_keys_are_rejected() {
+    let err = parse_str(
+        "template = \"1\"\nid = \"a\"\nname = \"n\"\nnope = true\n[[manual]]\ninstructions = \"x\"\n",
+    )
+    .unwrap_err();
+    assert!(matches!(err, TemplateError::Parse { .. }));
+}
+
+#[test]
+fn empty_template_is_rejected() {
+    let err = parse_str("template = \"1\"\nid = \"a\"\nname = \"n\"\n").unwrap_err();
+    assert!(err.to_string().contains("declares no steps"));
+}
+
+#[test]
+fn version_pin_on_brew_is_rejected() {
+    let err = parse_str(
+        "template = \"1\"\nid = \"a\"\nname = \"n\"\n[[packages]]\nname = \"rg\"\nmethod = \"brew\"\nversion = \"1\"\n",
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("takes no version pin"));
+}
+
+#[test]
+fn managed_comment_namespaces_are_rejected() {
+    let err = parse_str(
+        "template = \"1\"\nid = \"a\"\nname = \"n\"\n[[firewall]]\naction = \"allow\"\nfrom = \"any\"\nto_port = 80\ncomment = \"toride:tpl:steal\"\n",
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("managed namespaces"));
+}
+
+#[test]
+fn unknown_preset_is_rejected() {
+    let err = parse_str("template = \"1\"\nid = \"a\"\nname = \"n\"\npresets = [\"nope\"]\n")
+        .unwrap_err();
+    assert!(err.to_string().contains("unknown preset"));
+}
+
+#[test]
+fn cloudflare_ssh_without_escape_hatch_is_rejected() {
+    let err =
+        parse_str("template = \"1\"\nid = \"a\"\nname = \"n\"\npresets = [\"cloudflare-ssh\"]\n")
+            .unwrap_err();
+    assert!(err.to_string().contains("cloudflare-ssh"));
+}
+
+#[test]
+fn cloudflare_ssh_accepts_admin_cidrs() {
+    let template = parse_str(
+        "template = \"1\"\nid = \"a\"\nname = \"n\"\npresets = [\"cloudflare-ssh\"]\nadmin_cidrs = [\"203.0.113.7/32\"]\n",
+    )
+    .unwrap();
+    assert_eq!(template.admin.len(), 1);
+}
+
+#[test]
+fn cloudflare_ssh_accepts_tunnel_claim() {
+    let template = parse_str(
+        "template = \"1\"\nid = \"a\"\nname = \"n\"\npresets = [\"cloudflare-ssh\"]\nssh_via_cloudflare = true\n",
+    )
+    .unwrap();
+    assert!(template.ssh_via_cloudflare);
+}
+
+#[test]
+fn invalid_admin_cidr_is_rejected() {
+    let err = parse_str(
+        "template = \"1\"\nid = \"a\"\nname = \"n\"\npresets = [\"cloudflare-ssh\"]\nadmin_cidrs = [\"not-a-cidr\"]\n",
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("not a valid network"));
+}
+
+#[test]
+fn service_names_must_end_in_service() {
+    let err = parse_str(
+        "template = \"1\"\nid = \"a\"\nname = \"n\"\n[[services]]\nname = \"nginx\"\nstate = \"enabled\"\n",
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains(".service"));
+}
+
+#[test]
+fn cloudflare_rules_expand_per_range_with_stable_comments() {
+    let template = parse_str(
+        "template = \"1\"\nid = \"web\"\nname = \"n\"\n[[firewall]]\naction = \"allow\"\nfrom = \"$cloudflare\"\nto_port = 443\n",
+    )
+    .unwrap();
+    let ranges = ufw_kit::cloudflare::embedded_fallback();
+    let rules = template.firewall_rules(&ranges).unwrap();
+    assert_eq!(rules.len(), ranges.v4.len());
+    assert!(
+        rules
+            .iter()
+            .all(|(c, _)| c.starts_with("toride:tpl:web:0:cf4:"))
+    );
+    let unique: std::collections::HashSet<_> = rules.iter().map(|(c, _)| c).collect();
+    assert_eq!(unique.len(), rules.len());
+}
+
+#[test]
+fn presets_append_after_template_rules() {
+    let template = parse_str(
+        "template = \"1\"\nid = \"web\"\nname = \"n\"\nadmin_cidrs = [\"203.0.113.7/32\"]\npresets = [\"ssh\"]\n[[firewall]]\naction = \"allow\"\nfrom = \"any\"\nto_port = 80\n",
+    )
+    .unwrap();
+    let ranges = ufw_kit::cloudflare::embedded_fallback();
+    let rules = template.firewall_rules(&ranges).unwrap();
+    assert_eq!(rules.len(), 2);
+    assert_eq!(rules[1].0, "preset:ssh");
+}
+
+#[test]
+fn cloudflare_ssh_preset_resolves_with_admin_ranges() {
+    let template = parse_str(
+        "template = \"1\"\nid = \"cf\"\nname = \"n\"\npresets = [\"cloudflare-ssh\"]\nadmin_cidrs = [\"203.0.113.7/32\"]\n",
+    )
+    .unwrap();
+    let ranges = ufw_kit::cloudflare::embedded_fallback();
+    let rules = template.firewall_rules(&ranges).unwrap();
+    let expected = ranges.v4.len() + 1;
+    assert_eq!(rules.len(), expected);
+    assert!(
+        rules
+            .iter()
+            .all(|(c, _)| c.starts_with("toride:cf-ssh:") || c.starts_with("toride:tpl:cf:"))
+    );
+}
+
+#[test]
+fn comment_and_wipe_helpers_are_consistent() {
+    let comment = rule_comment("web", 0, Some("web edge"), Some("cf4:3"));
+    assert_eq!(comment, "toride:tpl:web:0:cf4:3 web edge");
+    assert!(comment.starts_with(&template_wipe_prefix("web")));
+}
+
+#[test]
+fn preview_renders_firewall_lines_and_flags_embedded_ranges() {
+    let template = parse_str(VALID_TOML).unwrap();
+    let ranges = ufw_kit::cloudflare::embedded_fallback();
+    let target = toride_apps::Target::host();
+    let shown = preview(&template, &ranges, &target).unwrap();
+
+    assert!(
+        shown
+            .firewall
+            .iter()
+            .any(|line| line.contains("from 203.0.113.0/24") && line.contains("port 22"))
+    );
+    assert!(
+        shown
+            .firewall
+            .iter()
+            .all(|line| line.contains("toride:tpl:")),
+        "firewall lines: {:#?}",
+        shown.firewall
+    );
+    assert_eq!(shown.files.len(), 1);
+    assert_eq!(shown.manual, vec!["point DNS at Cloudflare"]);
+    assert!(
+        shown
+            .warnings
+            .iter()
+            .any(|w| w.contains("embedded 2024 snapshot"))
+    );
+}
+
+#[test]
+fn preview_reports_package_plan_failures_without_erroring() {
+    let template = parse_str(
+        "template = \"1\"\nid = \"p\"\nname = \"n\"\n[[packages]]\nname = \"rg\"\nmethod = \"cargo\"\n",
+    )
+    .unwrap();
+    let ranges = ufw_kit::cloudflare::embedded_fallback();
+    let shown = preview(&template, &ranges, &toride_apps::Target::host()).unwrap();
+    assert_eq!(shown.packages.len(), 1);
+    assert!(shown.packages[0].plan.is_ok());
+}
+
+#[test]
+fn loader_reads_sorted_toml_files_and_reports_broken_ones() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("b-second.toml"), VALID_TOML).unwrap();
+    std::fs::write(dir.path().join("a-first.toml"), "not toml at all [").unwrap();
+    std::fs::write(dir.path().join("c-ignored.txt"), VALID_TOML).unwrap();
+
+    let loaded = load_user_templates(dir.path());
+    assert_eq!(loaded.len(), 2);
+    assert!(loaded[0].template.is_err());
+    assert_eq!(loaded[1].id(), Some("web-base"));
+}
+
+#[test]
+fn missing_templates_dir_is_empty() {
+    let dir = TempDir::new().unwrap();
+    assert!(load_user_templates(&dir.path().join("absent")).is_empty());
+}
+
+#[test]
+fn shipped_example_templates_parse() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples");
+    let loaded = load_user_templates(&dir);
+    assert!(
+        loaded.len() >= 2,
+        "expected the shipped examples: {loaded:?}"
+    );
+    for entry in &loaded {
+        let template = entry
+            .template
+            .as_ref()
+            .unwrap_or_else(|e| panic!("shipped example {} must parse: {e}", entry.path.display()));
+        assert!(
+            !template.id.is_empty(),
+            "example {} parsed with an empty id",
+            entry.path.display()
+        );
+    }
+}
+
+#[test]
+fn write_file_step_creates_new_and_skips_existing() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("fresh.conf");
+    let target = target.display().to_string();
+
+    let first = write_file_step(&target, "one\n").unwrap();
+    assert!(first.written);
+    assert_eq!(std::fs::read_to_string(&first.path).unwrap(), "one\n");
+
+    let second = write_file_step(&target, "two\n").unwrap();
+    assert!(!second.written);
+    assert_eq!(std::fs::read_to_string(&second.path).unwrap(), "one\n");
+}
+
+struct FakeWorld {
+    deps: ExecDeps,
+    paths: ExecPaths,
+    _data: TempDir,
+    _units: TempDir,
+    _apps_fake: Arc<toride_runner::FakeRunner>,
+    _service_fake: Arc<toride_runner::FakeRunner>,
+}
+
+fn fake_world() -> FakeWorld {
+    let data = TempDir::new().unwrap();
+    let units = TempDir::new().unwrap();
+    let apps_fake = Arc::new(toride_runner::FakeRunner::new());
+    let service_fake = Arc::new(toride_runner::FakeRunner::new().push_response(
+        toride_runner::CommandOutput::new("active".to_string(), String::new(), Some(0)),
+    ));
+    let ufw_fake = ufw_kit::command::FakeRunner::new().respond(
+        "ufw",
+        &[],
+        Ok(ufw_kit::spec::CommandResult {
+            stdout: "Status: inactive\n".to_string(),
+            stderr: String::new(),
+            exit_code: Some(0),
+        }),
+    );
+    let deps = ExecDeps {
+        apps_runner: toride_apps::CommandRunner::new(apps_fake.clone()),
+        ufw: ufw_kit::Ufw::with_runner(ufw_fake),
+        ufw_paths: ufw_kit::paths::UfwPaths::with_root(&data.path().join("root")),
+        service_runner: ServiceRunner::Shared(service_fake.clone()),
+        units_root: Some(units.path().to_path_buf()),
+        manifest_path: Some(data.path().join("manifest.json").display().to_string()),
+    };
+    let paths = ExecPaths::under(data.path());
+    FakeWorld {
+        deps,
+        paths,
+        _data: data,
+        _units: units,
+        _apps_fake: apps_fake,
+        _service_fake: service_fake,
+    }
+}
+
+fn firewall_only_template(id: &str) -> UserTemplate {
+    parse_str(&format!(
+        "template = \"1\"\nid = \"{id}\"\nname = \"n\"\n[[firewall]]\naction = \"allow\"\nfrom = \"any\"\nto_port = 80\n"
+    ))
+    .unwrap()
+}
+
+#[test]
+fn apply_template_applies_firewall_and_persists_state() {
+    let world = fake_world();
+    let template = firewall_only_template("fw-only");
+    let ranges = ufw_kit::cloudflare::embedded_fallback();
+
+    let outcome = apply_template(&template, &ranges, &world.deps, &world.paths).unwrap();
+    assert_eq!(outcome.firewall_actions.len(), 1);
+    assert!(outcome.firewall_backup_dir.is_some());
+    assert!(outcome.state.is_some());
+    let state_path = world.paths.state_dir.join("fw-only.json");
+    assert!(state_path.exists());
+}
+
+#[test]
+fn apply_template_is_idempotent_on_reapply() {
+    let world = fake_world();
+    let template = firewall_only_template("fw-reapply");
+    let ranges = ufw_kit::cloudflare::embedded_fallback();
+
+    apply_template(&template, &ranges, &world.deps, &world.paths).unwrap();
+    let second = apply_template(&template, &ranges, &world.deps, &world.paths).unwrap();
+    assert_eq!(second.firewall_actions.len(), 1);
+    assert!(second.state.is_some());
+}
+
+#[test]
+fn rollback_removes_state_and_reports_deleted_rules() {
+    let world = fake_world();
+    let template = firewall_only_template("fw-rollback");
+    let ranges = ufw_kit::cloudflare::embedded_fallback();
+
+    apply_template(&template, &ranges, &world.deps, &world.paths).unwrap();
+    let rolled = rollback_template("fw-rollback", &world.deps, &world.paths).unwrap();
+    assert_eq!(rolled.rules_deleted.len(), 1);
+    assert!(
+        rolled.rules_deleted[0]
+            .0
+            .starts_with("toride:tpl:fw-rollback:")
+    );
+    assert!(!world.paths.state_dir.join("fw-rollback.json").exists());
+
+    let again = rollback_template("fw-rollback", &world.deps, &world.paths);
+    assert!(matches!(
+        again,
+        Err(TemplateError::NoApplyState(ref id)) if id == "fw-rollback"
+    ));
+}
+
+#[test]
+fn apply_template_installs_packages_through_the_facade() {
+    let world = fake_world();
+    let template = parse_str(
+        "template = \"1\"\nid = \"pkg\"\nname = \"n\"\n[[packages]]\nname = \"hello-fake\"\nmethod = \"cargo\"\n",
+    )
+    .unwrap();
+    let ranges = ufw_kit::cloudflare::embedded_fallback();
+
+    let outcome = apply_template(&template, &ranges, &world.deps, &world.paths).unwrap();
+    assert!(
+        !outcome.packages_installed.is_empty() || !outcome.packages_present.is_empty(),
+        "expected a fake install to land: {outcome:?}"
+    );
+    assert!(outcome.packages_failed.is_empty(), "{outcome:?}");
+}
+
+#[test]
+fn apply_template_writes_files_and_deploys_services() {
+    let world = fake_world();
+    let dir = TempDir::new().unwrap();
+    let conf = dir.path().join("unit.conf").display().to_string();
+    let template = parse_str(&format!(
+        "template = \"1\"\nid = \"svc\"\nname = \"n\"\n[[files]]\npath = \"{conf}\"\ncontent = \"hello\\n\"\n[[services]]\nname = \"fake.service\"\nstate = \"started\"\n[[services]]\nname = \"deploy.service\"\ncontents = \"[Unit]\\nDescription=fake\\n\"\nstate = \"enabled\"\n"
+    ))
+    .unwrap();
+    let ranges = ufw_kit::cloudflare::embedded_fallback();
+
+    let outcome = apply_template(&template, &ranges, &world.deps, &world.paths).unwrap();
+    assert_eq!(outcome.files_written.len(), 1);
+    assert_eq!(std::fs::read_to_string(&conf).unwrap(), "hello\n");
+    assert!(
+        outcome
+            .service_actions
+            .iter()
+            .any(|line| line.contains("started fake.service"))
+    );
+    assert!(
+        outcome
+            .service_actions
+            .iter()
+            .any(|line| line.contains("deployed deploy.service"))
+    );
+    assert!(outcome.state.is_some());
+    let state = outcome.state.unwrap();
+    assert_eq!(state.services_deployed, vec!["deploy.service".to_string()]);
+}
+
+#[test]
+fn setup_row_executes_hints_manual_and_firewall() {
+    let world = fake_world();
+    let dir = TempDir::new().unwrap();
+    let hint_path = dir.path().join("hint.conf").display().to_string();
+    let actions = vec![
+        crate::setup_bundles::InstallAction::Hint(crate::setup_bundles::ConfigHint {
+            id: "test-hint",
+            title: "Test hint",
+            content: "wrapper = \"sccache\"\n",
+            path: Box::leak(hint_path.clone().into_boxed_str()),
+            on_exists: crate::setup_bundles::OnExists::Skip,
+        }),
+        crate::setup_bundles::InstallAction::Manual {
+            instructions: "run me by hand",
+        },
+        crate::setup_bundles::InstallAction::Firewall {
+            spec: crate::setup_bundles::FirewallRule {
+                port: 8443,
+                protocol: crate::setup_bundles::FirewallProtocol::Tcp,
+                allow: true,
+            },
+        },
+    ];
+
+    let outcome = apply_setup_row("test-row", &actions, &world.deps, &world.paths).unwrap();
+    assert_eq!(outcome.hints_written.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(&hint_path).unwrap(),
+        "wrapper = \"sccache\"\n"
+    );
+    assert_eq!(outcome.manual, vec!["run me by hand"]);
+    assert_eq!(outcome.firewall_actions.len(), 1);
+}

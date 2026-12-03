@@ -47,6 +47,7 @@ use crate::ui::theme::Theme;
 use crate::ui::transition::{TransitionCache, TransitionState};
 use crate::ui::widgets::InteractiveModal;
 use crate::virt_detect;
+use crate::write_ops::{WriteOpError, execute_write_op};
 
 const SHIMMER_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
@@ -97,6 +98,12 @@ pub struct App {
     ssh_revert_pending: bool,
     ssh_write_task: Option<tokio::task::JoinHandle<()>>,
     ssh_write_cooldown: Option<Instant>,
+    write_error_rx: mpsc::UnboundedReceiver<WriteOpError>,
+    write_error_tx: mpsc::UnboundedSender<WriteOpError>,
+    write_done_rx: mpsc::UnboundedReceiver<String>,
+    write_done_tx: mpsc::UnboundedSender<String>,
+    write_ops_in_flight: usize,
+    write_task: Option<tokio::task::JoinHandle<()>>,
     pending_persist: Option<PersistOp>,
     dashboard_grace: u8,
 }
@@ -142,6 +149,8 @@ impl App {
     fn new_with_motion(active_theme: Theme, anim_pref: AnimPref, reduced_motion: bool) -> Self {
         let (ssh_error_tx, ssh_error_rx) = mpsc::unbounded_channel();
         let (ssh_op_done_tx, ssh_op_done_rx) = mpsc::unbounded_channel();
+        let (write_error_tx, write_error_rx) = mpsc::unbounded_channel();
+        let (write_done_tx, write_done_rx) = mpsc::unbounded_channel();
         let mut welcome = WelcomeScreen::new();
         welcome.set_border_color(active_theme.palette().accent);
         let mut dashboard = DashboardScreen::new();
@@ -154,6 +163,12 @@ impl App {
             ssh_ops_in_flight: 0,
             ssh_revert_pending: false,
             ssh_write_task: None,
+            write_error_tx,
+            write_error_rx,
+            write_done_tx,
+            write_done_rx,
+            write_ops_in_flight: 0,
+            write_task: None,
             dashboard_grace: 0,
             nav: Navigator::new(),
             welcome,
@@ -520,6 +535,55 @@ impl App {
         true
     }
 
+    fn flush_write_ops(&mut self) -> bool {
+        if !matches!(self.nav.current(), Screen::Dashboard) {
+            return false;
+        }
+        let ops = self.dashboard.drain_write_ops();
+        if ops.is_empty() {
+            return false;
+        }
+        if self.write_ops_in_flight > 0 {
+            self.dashboard.queue_write_ops_front(ops);
+            return false;
+        }
+        self.write_ops_in_flight += ops.len();
+
+        let error_tx = self.write_error_tx.clone();
+        let done_tx = self.write_done_tx.clone();
+        let handle = tokio::spawn(async move {
+            for op in ops {
+                let tag = op.tag();
+                let fut = std::panic::AssertUnwindSafe(execute_write_op(op));
+                match fut.catch_unwind().await {
+                    Ok(Ok(outcome)) => {
+                        let _ = done_tx.send(format!("ok\u{1}{tag}\u{1}{}", outcome.summary));
+                    }
+                    Ok(Err(err)) => {
+                        let _ = error_tx.send(err);
+                    }
+                    Err(panic) => {
+                        let msg = panic_message(&panic);
+                        let _ = error_tx.send(WriteOpError {
+                            message: format!("write op panicked: {msg}"),
+                            tag,
+                        });
+                    }
+                }
+            }
+        });
+        self.write_task = Some(handle);
+        true
+    }
+
+    fn refresh_write_sections(&mut self) {
+        self.setup_collector.invalidate_offers_cache();
+        self.templates_collector.invalidate_findings_cache();
+        self.setup_collector.start();
+        self.templates_collector.start();
+        self.ufw_kit_collector.start();
+    }
+
     /// Run the main event loop.
     ///
     /// # Errors
@@ -582,6 +646,7 @@ impl App {
                         _ => None,
                     };
                     self.flush_ssh_ops();
+                    self.flush_write_ops();
                     if let Some(action) = action {
                         self.update(action);
                         self.needs_redraw = true;
@@ -754,6 +819,35 @@ impl App {
                     }
                 }
 
+                Some(err) = self.write_error_rx.recv() => {
+                    self.write_ops_in_flight = self.write_ops_in_flight.saturating_sub(1);
+                    self.dashboard.push_write_message(err.message, true);
+                    self.dashboard.setup_op_finished(&err.tag, false);
+                    self.needs_redraw = true;
+                    if self.write_ops_in_flight == 0 {
+                        self.write_task = None;
+                        self.flush_write_ops();
+                        self.refresh_write_sections();
+                    }
+                }
+
+                Some(done) = self.write_done_rx.recv() => {
+                    self.write_ops_in_flight = self.write_ops_in_flight.saturating_sub(1);
+                    let parts: Vec<&str> = done.splitn(3, '\u{1}').collect();
+                    if parts.len() == 3 {
+                        let (ok_mark, tag, summary) = (parts[0], parts[1], parts[2]);
+                        let ok = ok_mark == "ok";
+                        self.dashboard.push_write_message(summary.to_string(), !ok);
+                        self.dashboard.setup_op_finished(tag, ok);
+                    }
+                    self.needs_redraw = true;
+                    if self.write_ops_in_flight == 0 {
+                        self.write_task = None;
+                        self.flush_write_ops();
+                        self.refresh_write_sections();
+                    }
+                }
+
                 _ = refresh_interval.tick() => {
                     if matches!(self.nav.current(), Screen::Dashboard) {
                         self.dashboard.tick_clock();
@@ -774,8 +868,10 @@ impl App {
                         && self.screen_needs_animation() => {}
 
                 _ = toast_tick.tick(),
-                    if self.dashboard.ssh_error_showing() => {
-                    if self.dashboard.ssh_error_expired() {
+                    if self.dashboard.ssh_error_showing()
+                        || self.dashboard.write_message_showing() => {
+                    if self.dashboard.ssh_error_expired() || self.dashboard.write_message_expired()
+                    {
                         self.needs_redraw = true;
                     }
                 }
@@ -784,6 +880,25 @@ impl App {
             if self.should_quit {
                 if let Some(op) = self.pending_persist.take() {
                     let _ = tokio::task::spawn_blocking(move || op.run()).await;
+                }
+                if let Some(mut handle) = self.write_task.take() {
+                    const WRITE_DRAIN_TIMEOUT: std::time::Duration =
+                        std::time::Duration::from_secs(10);
+                    let drain = tokio::time::sleep(WRITE_DRAIN_TIMEOUT);
+                    tokio::pin!(drain);
+                    tokio::select! {
+                        biased;
+                        outcome = &mut handle => {
+                            let _ = outcome;
+                        }
+                        () = &mut drain => {
+                            tracing::warn!(
+                                "write task did not complete within {WRITE_DRAIN_TIMEOUT:?}; \
+                                 aborting"
+                            );
+                            handle.abort();
+                        }
+                    }
                 }
                 if let Some(mut handle) = self.ssh_write_task.take() {
                     const SSH_WRITE_DRAIN_TIMEOUT: std::time::Duration =

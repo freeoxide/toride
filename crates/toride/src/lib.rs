@@ -68,5 +68,7 @@ pub mod ufw_kit_convert;
 pub mod ufw_kit_data;
 /// Rendering layer: screens, widgets, theme, transitions, and layout helpers.
 pub mod ui;
+pub mod user_templates;
 pub mod version;
 pub mod virt_detect;
+pub mod write_ops;

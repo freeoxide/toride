@@ -52,9 +52,29 @@ use tokio::sync::oneshot;
 
 use crate::templates_convert;
 use crate::ui::screens::templates::{FindingEntry, RecipeEntry};
+use crate::user_templates::{
+    LoadedTemplate, TemplateError, TemplatePreview, UserTemplate, load_user_templates, preview,
+    templates_dir, uses_cloudflare,
+};
+
+/// One user template file from the toride templates directory, with its
+/// parse result and (for valid templates) the embedded-ranges preview.
+#[derive(Debug)]
+pub struct UserTemplateEntry {
+    /// The `.toml` file the template came from.
+    pub path: String,
+    /// The parsed template, or why parsing failed.
+    pub result: Result<UserTemplate, TemplateError>,
+    /// The apply preview rendered against the embedded Cloudflare snapshot;
+    /// `None` for invalid templates or when previewing failed.
+    pub preview: Option<TemplatePreview>,
+    /// Whether applying this template needs live Cloudflare ranges at
+    /// apply time (the preview may show the embedded fallback).
+    pub needs_live_ranges: bool,
+}
 
 /// Aggregated recipe-catalogue data for the read-only section.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct TemplatesDataBundle {
     /// Whether the catalogue could be collected at all. `false` is reserved
     /// for the panic case (a `spawn_blocking` `JoinError`): the catalogue is
@@ -77,6 +97,8 @@ pub struct TemplatesDataBundle {
     /// collection has run. Surfaced to the UI so the degraded panel can show
     /// what actually went wrong instead of guessing.
     pub unavailable_reason: Option<String>,
+    /// User templates from `config_dir/toride/templates/*.toml`.
+    pub user_templates: Vec<UserTemplateEntry>,
 }
 
 // ── Collector ───────────────────────────────────────────────────────────────
@@ -266,6 +288,31 @@ async fn collect_real_templates(
             templates_convert::convert_findings(&installed_vec)
         };
 
+        // User templates: parse every `*.toml` under the templates dir and
+        // preview the valid ones against the embedded Cloudflare snapshot
+        // (no network in the collector; live ranges are fetched at apply
+        // time, and the preview carries a staleness warning for those).
+        let ranges = ufw_kit::cloudflare::embedded_fallback();
+        let user_templates = load_user_templates(
+            &templates_dir().unwrap_or_else(|| std::path::PathBuf::from("/nonexistent")),
+        )
+        .into_iter()
+        .map(|loaded: LoadedTemplate| {
+            let needs_live_ranges = loaded.template.as_ref().is_ok_and(uses_cloudflare);
+            let preview = loaded
+                .template
+                .as_ref()
+                .ok()
+                .and_then(|t| preview(t, &ranges, &crate::user_templates::plan_target()).ok());
+            UserTemplateEntry {
+                path: loaded.path.display().to_string(),
+                result: loaded.template,
+                preview,
+                needs_live_ranges,
+            }
+        })
+        .collect();
+
         (
             TemplatesDataBundle {
                 available: true,
@@ -274,6 +321,7 @@ async fn collect_real_templates(
                 total_count,
                 findings,
                 unavailable_reason: None,
+                user_templates,
             },
             used_cache,
         )
@@ -307,6 +355,7 @@ fn empty_bundle() -> TemplatesDataBundle {
         total_count: 0,
         findings: Vec::new(),
         unavailable_reason: None,
+        user_templates: Vec::new(),
     }
 }
 

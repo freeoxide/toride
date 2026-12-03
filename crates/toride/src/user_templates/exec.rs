@@ -1,0 +1,677 @@
+//! Template and setup-row execution: the only `user_templates` code that
+//! mutates the system. Packages route through the toride-apps facade,
+//! firewall rules through a sudo-wrapped ufw-kit client, systemd steps
+//! through toride-service over a sudo-wrapped runner, and config files
+//! through the setup-hint `O_EXCL` contract.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use toride_apps::{
+    AppInstallOptions, Apps, AppsBlocking, AppsError, EnsureAppOutcome, Error as AppsFacadeError,
+    InstallMethod, InstallOptions, Target, plan_install,
+};
+use ufw_kit::cloudflare::CloudflareRanges;
+use ufw_kit::paths::UfwPaths;
+use ufw_kit::{Action, Address, Direction, Protocol, RuleSpec};
+
+use super::model::{
+    ServiceState, TemplateError, TemplatePackage, UserTemplate, cf_preset_wipe_prefixes,
+    template_wipe_prefix, write_file_step,
+};
+use crate::setup_bundles::{ConfigHint, InstallAction, registry_app};
+
+/// Injected execution seams: the real constructors live in
+/// [`ExecDeps::system`]; tests substitute runners and the manifest path.
+pub struct ExecDeps {
+    /// Command seam for the toride-apps facade.
+    pub apps_runner: toride_apps::CommandRunner,
+    /// Firewall write client (sudo-elevating in production).
+    pub ufw: ufw_kit::Ufw,
+    /// ufw config paths the pre-apply backup reads (`/etc/ufw` in
+    /// production, a temp root in tests).
+    pub ufw_paths: UfwPaths,
+    /// Source of the systemd runner.
+    pub service_runner: ServiceRunner,
+    /// Unit-file root override for tests (`None` = `/etc/systemd/system`).
+    pub units_root: Option<PathBuf>,
+    /// Manifest store override for tests (`None` = the platform default).
+    pub manifest_path: Option<String>,
+}
+
+/// Where the systemd runner comes from.
+#[derive(Clone)]
+pub enum ServiceRunner {
+    /// `systemctl` under `sudo -n`.
+    System,
+    /// A shared runner for tests.
+    Shared(Arc<dyn toride_runner::Runner>),
+}
+
+impl ExecDeps {
+    /// The production seam set: sudo-wrapped ufw and systemctl clients and
+    /// the default apps runner.
+    #[must_use]
+    pub fn system() -> Self {
+        Self {
+            apps_runner: toride_apps::CommandRunner::builder().build(),
+            ufw: ufw_kit::Ufw::with_runner(ufw_kit::sudo::SudoCommandRunner::wrap(
+                ufw_kit::command::DuctRunner::new(),
+            )),
+            ufw_paths: UfwPaths::default(),
+            service_runner: ServiceRunner::System,
+            units_root: None,
+            manifest_path: None,
+        }
+    }
+
+    fn apps(&self) -> Result<AppsBlocking, TemplateError> {
+        let mut builder = Apps::builder().runner(self.apps_runner.clone());
+        if let Some(path) = &self.manifest_path {
+            builder = builder.manifest_path(path.clone());
+        }
+        let apps = builder
+            .detect_backends()
+            .map_err(TemplateError::from)?
+            .build()
+            .map_err(TemplateError::from)?;
+        Ok(AppsBlocking::new(apps))
+    }
+
+    fn service_manager(&self) -> toride_service::ServiceManager {
+        let runner: Box<dyn toride_runner::Runner> = match &self.service_runner {
+            ServiceRunner::System => {
+                Box::new(toride_runner::SudoRunner::wrap(toride_runner::DuctRunner))
+            }
+            ServiceRunner::Shared(shared) => Box::new(SharedRunner(Arc::clone(shared))),
+        };
+        match &self.units_root {
+            Some(root) => toride_service::ServiceManager::with_units_root(runner, root.clone()),
+            None => toride_service::ServiceManager::new(runner),
+        }
+    }
+}
+
+struct SharedRunner(Arc<dyn toride_runner::Runner>);
+
+impl toride_runner::Runner for SharedRunner {
+    fn run(
+        &self,
+        spec: &toride_runner::CommandSpec,
+    ) -> Result<toride_runner::CommandOutput, toride_runner::Error> {
+        self.0.run(spec)
+    }
+}
+
+/// Directory roots for firewall backups and template apply-state files.
+#[derive(Debug, Clone)]
+pub struct ExecPaths {
+    /// Firewall config backups land under here, one `timestamp/` dir per
+    /// mutating apply.
+    pub backup_dir: PathBuf,
+    /// `templates-state/<id>.json` apply records live here.
+    pub state_dir: PathBuf,
+}
+
+impl ExecPaths {
+    /// The platform roots under `data_dir/toride/`, when it resolves.
+    #[must_use]
+    pub fn system() -> Option<Self> {
+        let data = dirs::data_dir()?;
+        Some(Self {
+            backup_dir: data.join("toride").join("ufw-backups"),
+            state_dir: data.join("toride").join("templates-state"),
+        })
+    }
+
+    /// Roots under an arbitrary data directory (tests).
+    #[must_use]
+    pub fn under(data_root: &Path) -> Self {
+        Self {
+            backup_dir: data_root.join("ufw-backups"),
+            state_dir: data_root.join("templates-state"),
+        }
+    }
+}
+
+/// What one template apply did.
+#[derive(Debug, Clone, Default)]
+pub struct ApplyOutcome {
+    /// Packages the facade installed, as `<name>: <backend>` lines.
+    pub packages_installed: Vec<String>,
+    /// Packages the facade found already satisfying the request.
+    pub packages_present: Vec<String>,
+    /// Packages that failed, as `<name>: <reason>` lines.
+    pub packages_failed: Vec<String>,
+    /// The ufw-kit apply reports, one line per rule.
+    pub firewall_actions: Vec<String>,
+    /// The pre-apply backup directory, when firewall rules were applied.
+    pub firewall_backup_dir: Option<PathBuf>,
+    /// Rules deleted because a re-apply superseded them.
+    pub rules_deleted_on_reapply: u32,
+    /// Config files written.
+    pub files_written: Vec<PathBuf>,
+    /// Config files skipped because they already existed.
+    pub files_skipped: Vec<PathBuf>,
+    /// Human descriptions of the systemd actions.
+    pub service_actions: Vec<String>,
+    /// Manual steps the user must perform, verbatim.
+    pub manual: Vec<String>,
+    /// Degraded-but-continued conditions.
+    pub warnings: Vec<String>,
+    /// The apply-state record persisted for rollback.
+    pub state: Option<TemplateApplyState>,
+}
+
+/// The persisted apply record a rollback replays.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TemplateApplyState {
+    /// Template the record belongs to.
+    pub template_id: String,
+    /// Unix seconds of the apply.
+    pub applied_at: u64,
+    /// Exact firewall comments the apply owns, in apply order.
+    pub rule_comments: Vec<String>,
+    /// The pre-apply backup directory, when one was made.
+    pub backup_dir: Option<String>,
+    /// Packages the facade installed (rollback reports them left-installed).
+    pub packages_installed: Vec<String>,
+    /// Units `deploy_unit` wrote (rollback stops and disables these).
+    pub services_deployed: Vec<String>,
+    /// Units the apply enabled (rollback disables these).
+    pub services_enabled: Vec<String>,
+    /// Units the apply started (rollback stops these).
+    pub services_started: Vec<String>,
+}
+
+/// What one rollback did.
+#[derive(Debug, Clone, Default)]
+pub struct RollbackOutcome {
+    /// `(comment, deleted count)` for every comment removal.
+    pub rules_deleted: Vec<(String, u32)>,
+    /// Human descriptions of the systemd undo actions.
+    pub service_actions: Vec<String>,
+    /// Undo actions that failed, with reasons.
+    pub service_failures: Vec<String>,
+    /// Packages reported left-installed.
+    pub packages_left: Vec<String>,
+    /// The backup directory from the apply, if recorded.
+    pub backup_dir: Option<String>,
+}
+
+/// Apply a validated template end to end: backup, wipe the template's
+/// managed firewall comments, install packages, ensure rules, write files,
+/// drive services, then persist the apply state.
+///
+/// Package failures do not abort the apply (each failure lands in
+/// [`ApplyOutcome::packages_failed`]); a firewall or service failure does.
+///
+/// # Errors
+///
+/// [`TemplateError`] for any fatal step, with the ufw/app/fs/service
+/// sources preserved.
+pub fn apply_template(
+    template: &UserTemplate,
+    ranges: &CloudflareRanges,
+    deps: &ExecDeps,
+    paths: &ExecPaths,
+) -> Result<ApplyOutcome, TemplateError> {
+    let mut outcome = ApplyOutcome::default();
+    let mut state = TemplateApplyState {
+        template_id: template.id.clone(),
+        applied_at: unix_now(),
+        rule_comments: Vec::new(),
+        backup_dir: None,
+        packages_installed: Vec::new(),
+        services_deployed: Vec::new(),
+        services_enabled: Vec::new(),
+        services_started: Vec::new(),
+    };
+
+    if !template.packages.is_empty() {
+        let mut apps = deps.apps()?;
+        for package in &template.packages {
+            match install_package(package, &mut apps) {
+                PackageResult::Installed(line) => {
+                    state.packages_installed.push(package.name.clone());
+                    outcome.packages_installed.push(line);
+                }
+                PackageResult::Present(line) => outcome.packages_present.push(line),
+                PackageResult::Failed(line) => outcome.packages_failed.push(line),
+            }
+        }
+    }
+
+    let rules = template
+        .firewall_rules(ranges)
+        .map_err(|e| TemplateError::Plan(template.id.clone(), Box::new(e)))?;
+    if !rules.is_empty() || !cf_preset_wipe_prefixes(&template.presets).is_empty() {
+        apply_firewall(
+            &rules,
+            &template_wipe_prefix(&template.id),
+            &cf_preset_wipe_prefixes(&template.presets),
+            deps,
+            paths,
+            &mut outcome,
+            &mut state,
+        )?;
+    }
+
+    for file in &template.files {
+        let written = write_file_step(&file.path, &file.content)?;
+        if written.written {
+            outcome.files_written.push(written.path);
+        } else {
+            outcome.files_skipped.push(written.path);
+        }
+    }
+
+    if !template.services.is_empty() {
+        let manager = deps.service_manager();
+        for svc in &template.services {
+            if let Some(contents) = &svc.contents {
+                manager
+                    .deploy_unit(&svc.name, contents)
+                    .map_err(TemplateError::from)?;
+                state.services_deployed.push(svc.name.clone());
+                outcome
+                    .service_actions
+                    .push(format!("deployed {} (reload, enable, start)", svc.name));
+            }
+            apply_service_state(&manager, svc, &mut state, &mut outcome)?;
+        }
+    }
+
+    outcome.manual.clone_from(&template.manual);
+
+    persist_state(&state, paths)?;
+    outcome.state = Some(state);
+    Ok(outcome)
+}
+
+/// Apply one curated setup row: installs through the facade, hints through
+/// the `O_EXCL` writer, units through deploy, firewall ports through the
+/// sudo-wrapped client, manual steps reported.
+///
+/// # Errors
+///
+/// [`TemplateError`] when a firewall step or a unit deploy fails; package
+/// and hint failures are reported per step instead of aborting.
+pub fn apply_setup_row(
+    row_id: &str,
+    actions: &[InstallAction],
+    deps: &ExecDeps,
+    paths: &ExecPaths,
+) -> Result<SetupRowOutcome, TemplateError> {
+    let mut outcome = SetupRowOutcome::default();
+    let mut firewall_rules: Vec<(String, RuleSpec)> = Vec::new();
+
+    if actions
+        .iter()
+        .any(|action| matches!(action, InstallAction::Install(_)))
+    {
+        let mut apps = deps.apps()?;
+        for action in actions {
+            if let InstallAction::Install(spec) = action {
+                match install_inner(spec.name, &spec.method, &mut apps) {
+                    PackageResult::Installed(line) => outcome.installed.push(line),
+                    PackageResult::Present(line) => outcome.present.push(line),
+                    PackageResult::Failed(line) => outcome.failed.push(line),
+                }
+            }
+        }
+    }
+
+    for (idx, action) in actions.iter().enumerate() {
+        match action {
+            InstallAction::Install(_) => {}
+            InstallAction::Hint(hint) => {
+                if apply_hint_step(hint)? {
+                    outcome
+                        .hints_written
+                        .push(toride_fs::expand_tilde(hint.path));
+                } else {
+                    outcome
+                        .hints_skipped
+                        .push(toride_fs::expand_tilde(hint.path));
+                }
+            }
+            InstallAction::Manual { instructions } => {
+                outcome.manual.push((*instructions).to_string());
+            }
+            InstallAction::Unit { name, contents } => {
+                deps.service_manager()
+                    .deploy_unit(name, contents)
+                    .map_err(TemplateError::from)?;
+                outcome
+                    .units_deployed
+                    .push(format!("{name} (reload, enable, start)"));
+            }
+            InstallAction::Firewall { spec } => {
+                let comment = format!("toride:setup:{row_id}:{idx}");
+                let spec = build_setup_firewall_spec(spec, &comment).map_err(|e| {
+                    TemplateError::Invalid {
+                        id: row_id.to_string(),
+                        detail: format!("firewall step {idx} failed validation: {e}"),
+                    }
+                })?;
+                firewall_rules.push((comment, spec));
+            }
+        }
+    }
+
+    if !firewall_rules.is_empty() {
+        let mut apply_outcome = ApplyOutcome::default();
+        let mut state = TemplateApplyState {
+            template_id: row_id.to_string(),
+            applied_at: unix_now(),
+            rule_comments: Vec::new(),
+            backup_dir: None,
+            packages_installed: Vec::new(),
+            services_deployed: Vec::new(),
+            services_enabled: Vec::new(),
+            services_started: Vec::new(),
+        };
+        apply_firewall(
+            &firewall_rules,
+            &format!("toride:setup:{row_id}:"),
+            &[],
+            deps,
+            paths,
+            &mut apply_outcome,
+            &mut state,
+        )?;
+        outcome.firewall_actions = apply_outcome.firewall_actions;
+        outcome.warnings.extend(apply_outcome.warnings);
+    }
+
+    Ok(outcome)
+}
+
+/// What one curated setup row did.
+#[derive(Debug, Clone, Default)]
+pub struct SetupRowOutcome {
+    /// Packages the facade installed.
+    pub installed: Vec<String>,
+    /// Packages already satisfying the request.
+    pub present: Vec<String>,
+    /// Packages that failed, with reasons.
+    pub failed: Vec<String>,
+    /// Config hints written.
+    pub hints_written: Vec<PathBuf>,
+    /// Config hints skipped (destination existed).
+    pub hints_skipped: Vec<PathBuf>,
+    /// Firewall apply reports.
+    pub firewall_actions: Vec<String>,
+    /// Units deployed.
+    pub units_deployed: Vec<String>,
+    /// Manual steps, verbatim.
+    pub manual: Vec<String>,
+    /// Degraded-but-continued conditions.
+    pub warnings: Vec<String>,
+}
+
+enum PackageResult {
+    Installed(String),
+    Present(String),
+    Failed(String),
+}
+
+fn install_package(package: &TemplatePackage, apps: &mut AppsBlocking) -> PackageResult {
+    install_inner(&package.name, &package.method, apps)
+}
+
+fn install_inner(name: &str, method: &InstallMethod, apps: &mut AppsBlocking) -> PackageResult {
+    let app = registry_app(name, method);
+    let elevated = match plan_install(&app, &Target::host(), &InstallOptions::new()) {
+        Ok(plan) => plan.requires_elevation,
+        Err(_) => matches!(method, InstallMethod::Distro { .. }),
+    };
+    if elevated && !process_is_root() {
+        return PackageResult::Failed(format!(
+            "{name}: requires root; run toride under sudo to install distro packages"
+        ));
+    }
+    let options = AppInstallOptions::new().elevated(elevated);
+    match apps.ensure_installed(&app, options) {
+        Ok(EnsureAppOutcome::Installed { backend, .. }) => {
+            PackageResult::Installed(format!("{name}: installed via {backend}"))
+        }
+        Ok(EnsureAppOutcome::AlreadyPresent(_)) => PackageResult::Present(name.to_string()),
+        Err(AppsError::Backend(AppsFacadeError::ElevationRequired { .. })) => {
+            PackageResult::Failed(format!(
+                "{name}: requires root; run toride under sudo to install distro packages"
+            ))
+        }
+        Err(error) => PackageResult::Failed(format!("{name}: {error}")),
+    }
+}
+
+fn apply_hint_step(hint: &ConfigHint) -> Result<bool, TemplateError> {
+    Ok(matches!(
+        crate::setup_bundles::apply_hint(hint).map_err(TemplateError::from)?,
+        crate::setup_bundles::HintResult::Written { .. }
+    ))
+}
+
+/// Backup the ufw config, wipe the managed comment prefixes, then ensure
+/// every `(comment, spec)` rule. Returns `(rules deleted by the wipe, apply
+/// reports, backup directory)`. Shared by template applies, setup rows, and
+/// the firewall section's preset flows.
+///
+/// # Errors
+///
+/// [`TemplateError::Ufw`] when the backup, wipe, or any ensure fails.
+pub fn apply_managed_firewall_rules(
+    rules: &[(String, RuleSpec)],
+    wipe_prefixes: &[String],
+    deps: &ExecDeps,
+    paths: &ExecPaths,
+) -> Result<(u32, Vec<String>, PathBuf), TemplateError> {
+    deps.ufw.find_ufw().map_err(TemplateError::from)?;
+
+    let bundle = ufw_kit::backup::create_backup(&deps.ufw_paths).map_err(TemplateError::from)?;
+    let backup_dir = paths.backup_dir.join(&bundle.timestamp);
+    ufw_kit::backup::write_backup(&bundle, &backup_dir).map_err(TemplateError::from)?;
+
+    let mut wiped = 0u32;
+    for prefix in wipe_prefixes {
+        wiped += deps
+            .ufw
+            .delete_rules_by_comment(prefix)
+            .map_err(TemplateError::from)?;
+    }
+
+    let mut actions = Vec::with_capacity(rules.len());
+    for (_comment, spec) in rules {
+        let report = deps.ufw.ensure_rule(spec).map_err(TemplateError::from)?;
+        actions.push(report.action);
+    }
+    Ok((wiped, actions, backup_dir))
+}
+
+fn apply_firewall(
+    rules: &[(String, RuleSpec)],
+    wipe_prefix: &str,
+    extra_wipe_prefixes: &[&str],
+    deps: &ExecDeps,
+    paths: &ExecPaths,
+    outcome: &mut ApplyOutcome,
+    state: &mut TemplateApplyState,
+) -> Result<(), TemplateError> {
+    let mut prefixes = Vec::with_capacity(extra_wipe_prefixes.len() + 1);
+    prefixes.push(wipe_prefix.to_string());
+    prefixes.extend(extra_wipe_prefixes.iter().map(|p| (*p).to_string()));
+    let (wiped, actions, backup_dir) = apply_managed_firewall_rules(rules, &prefixes, deps, paths)?;
+
+    outcome.rules_deleted_on_reapply = wiped;
+    if wiped > 0 {
+        outcome.warnings.push(format!(
+            "removed {wiped} stale managed rule(s) before re-applying"
+        ));
+    }
+    outcome.firewall_actions = actions;
+    outcome.firewall_backup_dir = Some(backup_dir.clone());
+    state.backup_dir = Some(backup_dir.display().to_string());
+    for (comment, _) in rules {
+        state.rule_comments.push(comment.clone());
+    }
+    Ok(())
+}
+
+fn apply_service_state(
+    manager: &toride_service::ServiceManager,
+    svc: &super::model::TemplateService,
+    state: &mut TemplateApplyState,
+    outcome: &mut ApplyOutcome,
+) -> Result<(), TemplateError> {
+    let name = svc.name.as_str();
+    match svc.state {
+        ServiceState::Enabled => {
+            manager.enable(name).map_err(TemplateError::from)?;
+            state.services_enabled.push(name.to_string());
+            outcome.service_actions.push(format!("enabled {name}"));
+        }
+        ServiceState::Disabled => {
+            manager.disable(name).map_err(TemplateError::from)?;
+            outcome.service_actions.push(format!("disabled {name}"));
+        }
+        ServiceState::Started => {
+            manager.start(name).map_err(TemplateError::from)?;
+            state.services_started.push(name.to_string());
+            outcome.service_actions.push(format!("started {name}"));
+        }
+        ServiceState::Stopped => {
+            manager.stop(name).map_err(TemplateError::from)?;
+            outcome.service_actions.push(format!("stopped {name}"));
+        }
+        ServiceState::Restarted => {
+            manager.restart(name).map_err(TemplateError::from)?;
+            outcome.service_actions.push(format!("restarted {name}"));
+        }
+    }
+    Ok(())
+}
+
+fn persist_state(state: &TemplateApplyState, paths: &ExecPaths) -> Result<(), TemplateError> {
+    std::fs::create_dir_all(&paths.state_dir).map_err(|e| TemplateError::Io(e.to_string()))?;
+    let body = serde_json::to_string_pretty(state).map_err(|e| TemplateError::Io(e.to_string()))?;
+    toride_fs::atomic_write(&state_path(paths, &state.template_id), &body)
+        .map_err(TemplateError::from)
+}
+
+fn state_path(paths: &ExecPaths, template_id: &str) -> PathBuf {
+    paths.state_dir.join(format!("{template_id}.json"))
+}
+
+/// Roll back a previously applied template: delete its firewall comments,
+/// undo enabled/started/deployed services, and remove the apply record.
+/// Packages stay installed; the record names them instead.
+///
+/// # Errors
+///
+/// [`TemplateError::NoApplyState`] when no apply was recorded;
+/// [`TemplateError::Ufw`] when a firewall deletion fails.
+pub fn rollback_template(
+    template_id: &str,
+    deps: &ExecDeps,
+    paths: &ExecPaths,
+) -> Result<RollbackOutcome, TemplateError> {
+    let path = state_path(paths, template_id);
+    let body = std::fs::read_to_string(&path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            TemplateError::NoApplyState(template_id.to_string())
+        } else {
+            TemplateError::Io(e.to_string())
+        }
+    })?;
+    let state: TemplateApplyState = serde_json::from_str(&body)
+        .map_err(|e| TemplateError::Io(format!("corrupt apply state: {e}")))?;
+
+    let mut outcome = RollbackOutcome {
+        backup_dir: state.backup_dir.clone(),
+        packages_left: state.packages_installed.clone(),
+        ..RollbackOutcome::default()
+    };
+
+    for comment in &state.rule_comments {
+        let deleted = deps
+            .ufw
+            .delete_rules_by_comment(comment)
+            .map_err(TemplateError::from)?;
+        outcome.rules_deleted.push((comment.clone(), deleted));
+    }
+
+    let manager = deps.service_manager();
+    for unit in &state.services_deployed {
+        undo_service(&manager, unit, true, true, &mut outcome);
+    }
+    for unit in &state.services_enabled {
+        undo_service(&manager, unit, false, true, &mut outcome);
+    }
+    for unit in &state.services_started {
+        undo_service(&manager, unit, true, false, &mut outcome);
+    }
+
+    std::fs::remove_file(&path).map_err(|e| TemplateError::Io(e.to_string()))?;
+    Ok(outcome)
+}
+
+fn undo_service(
+    manager: &toride_service::ServiceManager,
+    unit: &str,
+    stop: bool,
+    disable: bool,
+    outcome: &mut RollbackOutcome,
+) {
+    if stop {
+        match manager.stop(unit) {
+            Ok(()) => outcome.service_actions.push(format!("stopped {unit}")),
+            Err(e) => outcome.service_failures.push(format!("stop {unit}: {e}")),
+        }
+    }
+    if disable {
+        match manager.disable(unit) {
+            Ok(()) => outcome.service_actions.push(format!("disabled {unit}")),
+            Err(e) => outcome
+                .service_failures
+                .push(format!("disable {unit}: {e}")),
+        }
+    }
+}
+
+fn build_setup_firewall_spec(
+    rule: &crate::setup_bundles::FirewallRule,
+    comment: &str,
+) -> Result<RuleSpec, ufw_kit::Error> {
+    let action = if rule.allow {
+        Action::Allow
+    } else {
+        Action::Deny
+    };
+    let mut builder = RuleSpec::builder(action)
+        .direction(Direction::In)
+        .from(Address::Any)
+        .to_port(rule.port)
+        .comment(comment);
+    builder = match rule.protocol {
+        crate::setup_bundles::FirewallProtocol::Tcp => builder.proto(Protocol::Tcp),
+        crate::setup_bundles::FirewallProtocol::Udp => builder.proto(Protocol::Udp),
+        crate::setup_bundles::FirewallProtocol::Both => builder.any_proto(),
+    };
+    builder.build()
+}
+
+/// Whether this process runs as root (the distro-install precondition).
+#[must_use]
+pub fn process_is_root() -> bool {
+    toride_ssh::is_root()
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}

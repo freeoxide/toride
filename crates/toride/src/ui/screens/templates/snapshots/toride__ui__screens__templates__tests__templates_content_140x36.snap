@@ -1,8 +1,9 @@
 ---
 source: crates/toride/src/ui/screens/templates/mod.rs
+assertion_line: 1141
 expression: out
 ---
-"╭ HARDENING RECIPES · 2/4 recipes ready · 2 finding(s) ────────────────────────────────────────────────────────────────────────────────────╮"
+"╭ HARDENING RECIPES · 2/4 recipes ready · 2 finding(s) · tab: your templates ──────────────────────────────────────────────────────────────╮"
 "│ Readiness                                                                                                                                │"
 "│   audit    ! partial  (2/4)                                                                                                              │"
 "│   hint     a recipe is ready when its target tool is installed                                                                           │"

@@ -58,6 +58,7 @@ use tachyonfx::{EffectManager, Interpolation, fx};
 
 const AUTO_COLLAPSE_W: u16 = 100;
 const SINGLE_COL_W: u16 = 78;
+const WRITE_TOAST_SECS: u64 = 5;
 const STAT_ROW_H: u16 = 6;
 const MODULE_CARD_H: u16 = 5;
 const GRID_COLS: usize = 2;
@@ -263,6 +264,7 @@ pub struct DashboardScreen {
     input_version: u64,
     modules_version: u64,
     status_version: u64,
+    write_message: Option<(String, Instant, bool)>,
 }
 
 /// A cached offscreen render of one dashboard panel.
@@ -445,6 +447,7 @@ impl DashboardScreen {
             managed_available_count: 0,
             managed_dirty: true,
             delivered: DeliveredBundles::default(),
+            write_message: None,
             modules_cache: PanelBufCache::new(),
             stat_cache: PanelBufCache::new(),
             updates_cache: PanelBufCache::new(),
@@ -703,6 +706,45 @@ impl DashboardScreen {
     /// Drain the SSH ops queued by the SSH panel.
     pub fn drain_ssh_ops(&mut self) -> Vec<crate::ssh_data::SshOp> {
         self.ssh_content.drain_pending_ops()
+    }
+
+    /// Drain the write ops queued by every write-capable section.
+    pub fn drain_write_ops(&mut self) -> Vec<crate::write_ops::WriteOp> {
+        let mut ops = self.setup_content.drain_write_ops();
+        ops.extend(self.templates_content.drain_write_ops());
+        ops.extend(self.ufw_kit_content.drain_write_ops());
+        ops
+    }
+
+    /// Re-queue write ops ahead of anything pending (a previous batch is
+    /// still in flight; ops are self-contained so any queue serves).
+    pub fn queue_write_ops_front(&mut self, ops: Vec<crate::write_ops::WriteOp>) {
+        self.setup_content.queue_write_ops_front(ops);
+    }
+
+    /// Route a finished write op's outcome back to the Setup row that queued
+    /// it; unknown tags are ignored.
+    pub fn setup_op_finished(&mut self, tag: &str, ok: bool) {
+        self.setup_content.set_row_outcome(tag, ok);
+    }
+
+    /// Show the write-op toast on the footer line for 5s.
+    pub fn push_write_message(&mut self, msg: String, is_error: bool) {
+        self.write_message = Some((msg, Instant::now(), is_error));
+    }
+
+    /// Whether the write toast is currently showing.
+    #[must_use]
+    pub fn write_message_showing(&self) -> bool {
+        self.write_message.is_some()
+    }
+
+    /// Whether the write toast has hit its 5s TTL (the next draw clears it).
+    #[must_use]
+    pub fn write_message_expired(&self) -> bool {
+        self.write_message
+            .as_ref()
+            .is_some_and(|(_, ts, _)| ts.elapsed().as_secs() >= 5)
     }
 
     /// Re-queue SSH ops at the front of the pending queue.
@@ -1143,6 +1185,7 @@ impl DashboardScreen {
             .set_unavailable_reason(b.unavailable_reason);
         self.templates_content.set_recipes(b.recipes);
         self.templates_content.set_findings(b.findings);
+        self.templates_content.set_user_templates(b.user_templates);
     }
 
     /// Push a collected tools bundle into the tools panel. Returns `false`
@@ -1366,6 +1409,23 @@ impl DashboardScreen {
                 ("⇧^a", "anim"),
             ],
         );
+
+        if let Some((msg, ts, is_error)) = &self.write_message {
+            if ts.elapsed().as_secs() < WRITE_TOAST_SECS {
+                let color = if *is_error { p.err } else { p.ok };
+                frame.render_widget(ratatui::widgets::Clear, shell.footer);
+                let text = truncate_str(msg, (shell.footer.width as usize).saturating_sub(2));
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled(if *is_error { "✗ " } else { "✓ " }, Style::new().fg(color)),
+                        Span::styled(text, Style::new().fg(color)),
+                    ])),
+                    shell.footer,
+                );
+            } else {
+                self.write_message = None;
+            }
+        }
 
         let content = shell.content;
         if let Some(panel) = self.active_panel_mut() {

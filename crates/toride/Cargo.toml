@@ -69,11 +69,16 @@ toride-backup = { path = "../toride-backup", version = "0.2.0" }
 toride-tailscale = { path = "../toride-tailscale", version = "0.2.0" }
 toride-audit = { path = "../toride-audit", version = "0.2.0", features = ["client", "doctor", "auditd", "integrity", "logs"] }
 toride-mise = { path = "../toride-mise", version = "0.2.0", features = ["json", "toml", "diagnostics", "tracing"] }
-ufw-kit = { path = "../ufw-kit", version = "0.2.0", features = ["client", "doctor", "tokio"] }
+ufw-kit = { path = "../ufw-kit", version = "0.2.0", features = ["client", "doctor", "tokio", "sudo", "http"] }
+# Template [[services]] steps: deploy_unit/enable/disable through systemctl.
+toride-service = { path = "../toride-service", version = "0.2.0" }
+# Template firewall address parsing (admin CIDRs, `from` CIDRs/IPs).
+ipnet = "2"
+thiserror = { workspace = true }
 which = { workspace = true }
 # Direct dep so the proxy cert-expiry wiring can name the `Runner` trait and
 # `DuctRunner`/`FakeRunner` types (the proxy backend takes `&dyn Runner`).
-toride-runner = { path = "../toride-runner", version = "0.2.0" }
+toride-runner = { path = "../toride-runner", version = "0.2.0", features = ["sudo"] }
 # Tool-availability detection for the installed-tools catalogue (tools_data):
 # Detector classifies every catalogue alias on $PATH or at the installer's
 # managed ~/.local/bin location and probes versions through toride-runner.
