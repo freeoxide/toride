@@ -18,6 +18,7 @@ pub mod homebrew;
 pub mod mise;
 pub mod npm;
 pub mod pipx;
+pub mod pnpm;
 pub mod snap;
 pub mod uv;
 
@@ -32,5 +33,6 @@ pub use homebrew::HomebrewBackend;
 pub use mise::MiseBackend;
 pub use npm::NpmBackend;
 pub use pipx::PipxBackend;
+pub use pnpm::PnpmBackend;
 pub use snap::SnapBackend;
 pub use uv::UvBackend;

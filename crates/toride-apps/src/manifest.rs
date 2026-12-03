@@ -210,6 +210,12 @@ pub enum NativeIds {
         /// version lives in the record's own version slot).
         package: String,
     },
+    /// A globally-installed pnpm package, by package name.
+    Pnpm {
+        /// pnpm package name as installed (never the `@`-joined spec: the
+        /// version lives in the record's own version slot).
+        package: String,
+    },
     /// A cargo-installed crate, by crate name.
     Cargo {
         /// Crate name as installed.
@@ -248,6 +254,7 @@ impl NativeIds {
             Self::Direct { .. } => BackendId::Direct,
             Self::Npm { .. } => BackendId::Npm,
             Self::Bun { .. } => BackendId::Bun,
+            Self::Pnpm { .. } => BackendId::Pnpm,
             Self::Cargo { .. } => BackendId::Cargo,
             Self::Pipx { .. } => BackendId::Pipx,
             Self::Uv { .. } => BackendId::Uv,
@@ -1361,6 +1368,13 @@ mod tests {
             BackendId::Bun
         );
         assert_eq!(
+            NativeIds::Pnpm {
+                package: "cowsay".to_owned()
+            }
+            .backend(),
+            BackendId::Pnpm
+        );
+        assert_eq!(
             NativeIds::Cargo {
                 crate_: "ripgrep".to_owned()
             }
@@ -1383,60 +1397,69 @@ mod tests {
         );
     }
 
+    fn language_record(
+        slug: &str,
+        operation: Operation,
+        ids: NativeIds,
+        version: Option<&str>,
+    ) -> (TorideId, InstallRecord) {
+        (
+            app_id(slug),
+            InstallRecord::new(plan_for(slug, operation), ids, version.map(str::to_owned)),
+        )
+    }
+
     #[test]
     fn language_records_round_trip_through_save_and_load() {
         let path = temp_manifest_path("language-round-trip");
         let mut manifest = InstallManifest::at(&path);
         let language_records = [
-            (
-                app_id("typescript"),
-                InstallRecord::new(
-                    plan_for(
-                        "typescript",
-                        Operation::NpmInstall {
-                            package: "typescript".to_owned(),
-                            version: Some(crate::backend::Version::new("5.4.5")),
-                            global: true,
-                        },
-                    ),
-                    NativeIds::Npm {
-                        package: "typescript".to_owned(),
-                    },
-                    Some("5.4.5".to_owned()),
-                ),
+            language_record(
+                "typescript",
+                Operation::NpmInstall {
+                    package: "typescript".to_owned(),
+                    version: Some(crate::backend::Version::new("5.4.5")),
+                    global: true,
+                },
+                NativeIds::Npm {
+                    package: "typescript".to_owned(),
+                },
+                Some("5.4.5"),
             ),
-            (
-                app_id("ripgrep"),
-                InstallRecord::new(
-                    plan_for(
-                        "ripgrep",
-                        Operation::CargoInstall {
-                            crate_: "ripgrep".to_owned(),
-                            version: None,
-                        },
-                    ),
-                    NativeIds::Cargo {
-                        crate_: "ripgrep".to_owned(),
-                    },
-                    None,
-                ),
+            language_record(
+                "ripgrep",
+                Operation::CargoInstall {
+                    crate_: "ripgrep".to_owned(),
+                    version: None,
+                },
+                NativeIds::Cargo {
+                    crate_: "ripgrep".to_owned(),
+                },
+                None,
             ),
-            (
-                app_id("cowsay"),
-                InstallRecord::new(
-                    plan_for(
-                        "cowsay",
-                        Operation::BunInstall {
-                            package: "cowsay".to_owned(),
-                            version: None,
-                            global: true,
-                        },
-                    ),
-                    NativeIds::Bun {
-                        package: "cowsay".to_owned(),
-                    },
-                    Some("1.6.0".to_owned()),
-                ),
+            language_record(
+                "cowsay",
+                Operation::BunInstall {
+                    package: "cowsay".to_owned(),
+                    version: None,
+                    global: true,
+                },
+                NativeIds::Bun {
+                    package: "cowsay".to_owned(),
+                },
+                Some("1.6.0"),
+            ),
+            language_record(
+                "is-odd",
+                Operation::PnpmInstall {
+                    package: "is-odd".to_owned(),
+                    version: None,
+                    global: true,
+                },
+                NativeIds::Pnpm {
+                    package: "is-odd".to_owned(),
+                },
+                Some("3.0.1"),
             ),
             (
                 app_id("black"),
@@ -1447,21 +1470,16 @@ mod tests {
                     Some("24.0.0".to_owned()),
                 ),
             ),
-            (
-                app_id("ruff"),
-                InstallRecord::new(
-                    plan_for(
-                        "ruff",
-                        Operation::UvInstall {
-                            package: "ruff".to_owned(),
-                            version: None,
-                        },
-                    ),
-                    NativeIds::Uv {
-                        package: "ruff".to_owned(),
-                    },
-                    None,
-                ),
+            language_record(
+                "ruff",
+                Operation::UvInstall {
+                    package: "ruff".to_owned(),
+                    version: None,
+                },
+                NativeIds::Uv {
+                    package: "ruff".to_owned(),
+                },
+                None,
             ),
         ];
         for (id, record) in language_records.clone() {
@@ -1470,7 +1488,7 @@ mod tests {
         manifest.save().unwrap();
 
         let reloaded = InstallManifest::load(&path).unwrap();
-        assert_eq!(reloaded.len(), 5);
+        assert_eq!(reloaded.len(), 6);
         for (id, record) in &language_records {
             assert_eq!(reloaded.get(id), Some(record));
         }
@@ -1498,6 +1516,17 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<NativeIds>(json).unwrap(),
             NativeIds::Bun {
+                package: "cowsay".to_owned()
+            }
+        );
+        let json = serde_json::to_value(&NativeIds::Pnpm {
+            package: "cowsay".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(json["Pnpm"]["package"], serde_json::json!("cowsay"));
+        assert_eq!(
+            serde_json::from_value::<NativeIds>(json).unwrap(),
+            NativeIds::Pnpm {
                 package: "cowsay".to_owned()
             }
         );

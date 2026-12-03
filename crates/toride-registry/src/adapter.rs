@@ -315,6 +315,9 @@ fn manager_op(method: &InstallMethod, lifecycle: Lifecycle) -> Option<PlannedOp>
         InstallMethod::Bun { package, version } => {
             Some(bun_op(package, version.as_deref(), lifecycle))
         }
+        InstallMethod::Pnpm { package, version } => {
+            Some(pnpm_op(package, version.as_deref(), lifecycle))
+        }
         InstallMethod::Cargo { crate_, version } => {
             Some(cargo_op(crate_, version.as_deref(), lifecycle))
         }
@@ -392,7 +395,7 @@ fn npm_op(package: &str, version: Option<&str>, lifecycle: Lifecycle) -> Planned
     }
 }
 
-/// `<verb> -g <package>`: the global spelling npm and bun share.
+/// `<verb> -g <package>`: the global spelling npm, bun, and pnpm share.
 fn global_scoped(verb: &str, package: &str) -> Vec<String> {
     vec![verb.to_owned(), "-g".to_owned(), package.to_owned()]
 }
@@ -409,6 +412,27 @@ fn bun_op(package: &str, version: Option<&str>, lifecycle: Lifecycle) -> Planned
     };
     PlannedOp::Command {
         program: "bun".to_owned(),
+        args,
+    }
+}
+
+fn pnpm_op(package: &str, version: Option<&str>, lifecycle: Lifecycle) -> PlannedOp {
+    let args = match lifecycle {
+        Lifecycle::Install => vec![
+            "add".to_owned(),
+            "-g".to_owned(),
+            joined_spec(package, version, "@"),
+        ],
+        Lifecycle::Update => vec![
+            "update".to_owned(),
+            "-g".to_owned(),
+            "--latest".to_owned(),
+            package.to_owned(),
+        ],
+        Lifecycle::Uninstall => global_scoped("remove", package),
+    };
+    PlannedOp::Command {
+        program: "pnpm".to_owned(),
         args,
     }
 }
@@ -513,6 +537,7 @@ fn method_covers_os(method: &InstallMethod, os: Os) -> bool {
         InstallMethod::Direct { .. }
         | InstallMethod::Npm { .. }
         | InstallMethod::Bun { .. }
+        | InstallMethod::Pnpm { .. }
         | InstallMethod::Cargo { .. }
         | InstallMethod::Pipx { .. }
         | InstallMethod::Uv { .. }
@@ -1336,6 +1361,27 @@ mod tests {
     }
 
     #[test]
+    fn plan_renders_pnpm_global_add_argv() {
+        let mut pnpm = stub_app("typescript", SourceKind::Distro);
+        pnpm.install = InstallMethod::Pnpm {
+            package: "typescript".to_owned(),
+            version: Some("5.4.5".to_owned()),
+        };
+        assert_eq!(
+            Registry::plan(&pnpm, &host(Os::Windows, None)),
+            PlannedOp::Command {
+                program: "pnpm".to_owned(),
+                args: vec![
+                    "add".to_owned(),
+                    "-g".to_owned(),
+                    "typescript@5.4.5".to_owned(),
+                ],
+            },
+            "pnpm covers every OS, Windows included: no platform gate applies"
+        );
+    }
+
+    #[test]
     fn plan_falls_back_to_direct_download_when_claims_exclude_the_host() {
         let mut app = stub_app("brave-browser", SourceKind::HomebrewCask);
         app.install = InstallMethod::Homebrew {
@@ -1705,6 +1751,28 @@ mod tests {
     }
 
     #[test]
+    fn plan_update_renders_pnpm_latest_upgrade_argv() {
+        let mut pnpm = stub_app("typescript", SourceKind::Distro);
+        pnpm.install = InstallMethod::Pnpm {
+            package: "typescript".to_owned(),
+            version: Some("5.4.5".to_owned()),
+        };
+        assert_eq!(
+            Registry::plan_update(&pnpm, &host(Os::Linux, None)),
+            PlannedOp::Command {
+                program: "pnpm".to_owned(),
+                args: vec![
+                    "update".to_owned(),
+                    "-g".to_owned(),
+                    "--latest".to_owned(),
+                    "typescript".to_owned(),
+                ],
+            },
+            "pnpm's update passes --latest so an exact pin moves"
+        );
+    }
+
+    #[test]
     fn plan_uninstall_renders_the_native_manager_removal_argv_per_method() {
         let mut cask = stub_app("brave-browser", SourceKind::HomebrewCask);
         cask.install = InstallMethod::Homebrew {
@@ -1812,6 +1880,24 @@ mod tests {
                 ],
             },
             "bun removes through `remove`, never npm's `uninstall`"
+        );
+
+        let mut pnpm = stub_app("typescript", SourceKind::Distro);
+        pnpm.install = InstallMethod::Pnpm {
+            package: "typescript".to_owned(),
+            version: Some("5.4.5".to_owned()),
+        };
+        assert_eq!(
+            Registry::plan_uninstall(&pnpm, &host(Os::MacOs, None)),
+            PlannedOp::Command {
+                program: "pnpm".to_owned(),
+                args: vec![
+                    "remove".to_owned(),
+                    "-g".to_owned(),
+                    "typescript".to_owned()
+                ],
+            },
+            "pnpm removes through `remove`, never npm's `uninstall`"
         );
 
         let mut cargo = stub_app("ripgrep", SourceKind::Distro);

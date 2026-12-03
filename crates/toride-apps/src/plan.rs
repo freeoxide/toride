@@ -48,8 +48,8 @@
 //!    routing refusals always outrank version refusals; distro and direct
 //!    methods take no version operand (the direct URL already addresses
 //!    the artifact) and refuse one the same way
-//!    ([`Error::VersionNotSelectable`]). A bun package name that is not
-//!    spelled like `name` or `@scope/name` is refused the same way
+//!    ([`Error::VersionNotSelectable`]). A bun or pnpm package name that
+//!    is not spelled like `name` or `@scope/name` is refused the same way
 //!    ([`Error::InvalidPackage`]), before its version is looked at.
 
 use serde::{Deserialize, Serialize};
@@ -67,7 +67,7 @@ fn argv(parts: &[&str]) -> Vec<String> {
 }
 
 /// The `-g`-scoped argv of a package manager over the npm registry (npm,
-/// bun): `<program> <verb> [-g] <package>[@<version>]`.
+/// bun, pnpm): `<program> <verb> [-g] <package>[@<version>]`.
 fn global_argv(
     program: &str,
     verb: &str,
@@ -81,6 +81,20 @@ fn global_argv(
     }
     parts.push(npm_spec(package, version));
     parts
+}
+
+fn npm_style_description(
+    verb: &str,
+    manager: &str,
+    package: &str,
+    version: Option<&Version>,
+    global: bool,
+) -> String {
+    format!(
+        "{verb} {manager} package `{}`{}",
+        npm_spec(package, version),
+        npm_scope(global)
+    )
 }
 
 fn cargo_install_argv(crate_: &str, version: Option<&Version>, force: bool) -> Vec<String> {
@@ -468,6 +482,34 @@ pub enum Operation {
         /// `true` updates the global install (`-g`).
         global: bool,
     },
+    /// `pnpm add [-g] <package>[@<version>]`: the same `@`-joined spec npm
+    /// addresses, through pnpm's own install verb.
+    PnpmInstall {
+        /// npm package name.
+        package: String,
+        /// Exact version, spelled `package@<version>`; `None` takes the
+        /// registry's current.
+        version: Option<Version>,
+        /// `true` installs globally (`-g`), the CLI-tool scope this crate's
+        /// pnpm backend manages.
+        global: bool,
+    },
+    /// `pnpm remove [-g] <package>`.
+    PnpmUninstall {
+        /// npm package name.
+        package: String,
+        /// `true` removes the global install (`-g`), must match the install
+        /// scope.
+        global: bool,
+    },
+    /// `pnpm update [-g] --latest <package>`: without `--latest` pnpm leaves
+    /// an exactly pinned package where it is.
+    PnpmUpdate {
+        /// npm package name.
+        package: String,
+        /// `true` updates the global install (`-g`).
+        global: bool,
+    },
     /// `cargo install [--version <v>] <crate>`: cargo has no separate
     /// upgrade verb; re-installing fetches the requested (or latest) version.
     CargoInstall {
@@ -672,6 +714,23 @@ impl Operation {
                 parts.push(package.as_str());
                 argv(&parts)
             }
+            Self::PnpmInstall {
+                package,
+                version,
+                global,
+            } => global_argv("pnpm", "add", package, version.as_ref(), *global),
+            Self::PnpmUninstall { package, global } => {
+                global_argv("pnpm", "remove", package, None, *global)
+            }
+            Self::PnpmUpdate { package, global } => {
+                let mut parts = vec!["pnpm", "update"];
+                if *global {
+                    parts.push("-g");
+                }
+                parts.push("--latest");
+                parts.push(package.as_str());
+                argv(&parts)
+            }
             Self::CargoInstall { crate_, version } => {
                 cargo_install_argv(crate_, version.as_ref(), false)
             }
@@ -729,7 +788,7 @@ impl Operation {
     /// from this operation's canonical argv, wired per the crate's command
     /// helper (captured, stdin-null). This is the canonical render for
     /// display and dry-run; backends derive their executed argv from it.
-    /// The brew/npm/bun/pipx/cargo/uv set dispatches it verbatim, while the
+    /// The brew/npm/bun/pnpm/pipx/cargo/uv set dispatches it verbatim, while the
     /// distro, flatpak, snap, and mise backends layer interactivity
     /// suppression and, for distro managers, the scriptable program
     /// spelling (`apt-get`, not the interactive `apt`) on top.
@@ -784,31 +843,34 @@ impl Operation {
                 package,
                 version,
                 global,
-            } => format!(
-                "install npm package `{}`{}",
-                npm_spec(package, version.as_ref()),
-                npm_scope(*global)
-            ),
+            } => npm_style_description("install", "npm", package, version.as_ref(), *global),
             Self::NpmUninstall { package, global } => {
-                format!("uninstall npm package `{package}`{}", npm_scope(*global))
+                npm_style_description("uninstall", "npm", package, None, *global)
             }
             Self::NpmUpdate { package, global } => {
-                format!("update npm package `{package}`{}", npm_scope(*global))
+                npm_style_description("update", "npm", package, None, *global)
             }
             Self::BunInstall {
                 package,
                 version,
                 global,
-            } => format!(
-                "install bun package `{}`{}",
-                npm_spec(package, version.as_ref()),
-                npm_scope(*global)
-            ),
+            } => npm_style_description("install", "bun", package, version.as_ref(), *global),
             Self::BunUninstall { package, global } => {
-                format!("uninstall bun package `{package}`{}", npm_scope(*global))
+                npm_style_description("uninstall", "bun", package, None, *global)
             }
             Self::BunUpdate { package, global } => {
-                format!("update bun package `{package}`{}", npm_scope(*global))
+                npm_style_description("update", "bun", package, None, *global)
+            }
+            Self::PnpmInstall {
+                package,
+                version,
+                global,
+            } => npm_style_description("install", "pnpm", package, version.as_ref(), *global),
+            Self::PnpmUninstall { package, global } => {
+                npm_style_description("uninstall", "pnpm", package, None, *global)
+            }
+            Self::PnpmUpdate { package, global } => {
+                npm_style_description("update", "pnpm", package, None, *global)
             }
             Self::CargoInstall { crate_, version } => match version {
                 Some(version) => format!("install cargo crate `{crate_}` at `{version}`"),
@@ -1097,8 +1159,8 @@ struct Resolved {
 ///   routed method cannot express;
 /// - [`Error::InvalidVersion`] when `options` carries a version that
 ///   cannot be spelled into any native address at all;
-/// - [`Error::InvalidPackage`] when a bun method's package is not spelled
-///   like an npm package name.
+/// - [`Error::InvalidPackage`] when a bun or pnpm method's package is not
+///   spelled like an npm package name.
 pub fn plan_install(app: &App, target: &Target, options: &InstallOptions) -> Result<InstallPlan> {
     if app.availability == Availability::Disabled {
         return Err(Error::AppDisabled {
@@ -1229,6 +1291,9 @@ fn resolve_operation(app: &App, target: Target, action: Action<'_>) -> Result<Re
         }
         InstallMethod::Bun { package, version } => {
             resolve_bun(app, action, package, version.as_deref())
+        }
+        InstallMethod::Pnpm { package, version } => {
+            resolve_pnpm(app, action, package, version.as_deref())
         }
         InstallMethod::Cargo { crate_, version } => {
             resolve_cargo(app, action, crate_, version.as_deref())
@@ -1550,6 +1615,42 @@ fn resolve_bun(
     };
     Ok(Resolved {
         backend: BackendId::Bun,
+        operation,
+        requires_elevation: false,
+    })
+}
+
+/// pnpm arm: global CLI-tool scope (`-g`: the pnpm backend's managed
+/// scope), the version spelled as the `@`-joined spec pnpm shares with npm.
+/// The package has to be spelled like an npm package name first: anything
+/// else could be read on the command line as a flag.
+fn resolve_pnpm(
+    app: &App,
+    action: Action<'_>,
+    package: &str,
+    pin: Option<&str>,
+) -> Result<Resolved> {
+    ensure_package_name(app, package)?;
+    let operation = match action {
+        Action::Install { version } => {
+            let version = pinned_version(app, version, pin)?;
+            if let Some(version) = version.as_ref() {
+                ensure_spellable_version(app, version)?;
+                ensure_exact_version(app, version)?;
+            }
+            Operation::PnpmInstall {
+                package: package.to_owned(),
+                version,
+                global: true,
+            }
+        }
+        Action::Uninstall { .. } => Operation::PnpmUninstall {
+            package: package.to_owned(),
+            global: true,
+        },
+    };
+    Ok(Resolved {
+        backend: BackendId::Pnpm,
         operation,
         requires_elevation: false,
     })
@@ -2635,6 +2736,215 @@ mod tests {
         }
     }
 
+    fn pnpm_method(package: &str, version: Option<&str>) -> InstallMethod {
+        InstallMethod::Pnpm {
+            package: package.to_owned(),
+            version: version.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn plans_pnpm_install_globally_with_the_joined_spec() {
+        let plan = plan_install(
+            &app_with(pnpm_method("typescript", Some("5.4.5"))),
+            &linux(DistroFamily::Debian),
+            &InstallOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.backend, BackendId::Pnpm);
+        assert_eq!(
+            plan.operation.argv(),
+            ["pnpm", "add", "-g", "typescript@5.4.5"]
+        );
+        assert!(!plan.requires_elevation);
+        let unpinned = plan_install(
+            &app_with(pnpm_method("typescript", None)),
+            &macos(),
+            &InstallOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            unpinned.operation.argv(),
+            ["pnpm", "add", "-g", "typescript"]
+        );
+    }
+
+    #[test]
+    fn pnpm_plans_on_every_os_and_arch_the_consumer_targets() {
+        for os in [Os::Linux, Os::MacOs, Os::Windows] {
+            for arch in [Arch::X86_64, Arch::Aarch64] {
+                let target = Target::new(os, arch);
+                let plan = plan_install(
+                    &app_with(pnpm_method("typescript", None)),
+                    &target,
+                    &InstallOptions::default(),
+                )
+                .unwrap_or_else(|error| panic!("{os:?}/{arch:?} must plan: {error}"));
+                assert_eq!(plan.backend, BackendId::Pnpm, "{os:?}/{arch:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_requested_pnpm_version_pins_the_spec_and_a_scoped_name_stays_scoped() {
+        let scoped = plan_install(
+            &app_with(pnpm_method("@types/node", None)),
+            &macos(),
+            &InstallOptions::new().version(Some(Version::new("22.0.0"))),
+        )
+        .unwrap();
+        assert_eq!(
+            scoped.operation.argv(),
+            ["pnpm", "add", "-g", "@types/node@22.0.0"],
+            "a leading @ is the scope prefix, not a spec"
+        );
+        let error = plan_install(
+            &app_with(pnpm_method("typescript@5", None)),
+            &macos(),
+            &InstallOptions::new().version(Some(Version::new("5.4.5"))),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidPackage { .. }),
+            "a spec in the name's place is refused as a package name, before the version: {error:?}"
+        );
+        let error = plan_install(
+            &app_with(pnpm_method("typescript", Some("5.4.5"))),
+            &macos(),
+            &InstallOptions::new().version(Some(Version::new("5.3.3"))),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidVersion { .. }),
+            "a request naming a different version than the method pin is refused: {error:?}"
+        );
+        let error = plan_install(
+            &app_with(pnpm_method("typescript", None)),
+            &macos(),
+            &InstallOptions::new().version(Some(Version::new(" "))),
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::InvalidVersion { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn plans_pnpm_uninstall_replaying_the_global_scope() {
+        let plan = plan_uninstall(
+            &app_with(pnpm_method("typescript", Some("5.4.5"))),
+            &macos(),
+            &UninstallOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.operation.argv(),
+            ["pnpm", "remove", "-g", "typescript"],
+            "the uninstall addresses the name, never the versioned spec"
+        );
+        assert_eq!(plan.backend, BackendId::Pnpm);
+    }
+
+    #[test]
+    fn a_pnpm_package_that_is_not_a_name_never_reaches_argv() {
+        for package in [
+            "--allow-build",
+            "--registry=http://127.0.0.1:9/",
+            "cowsay --allow-build",
+            "a;b",
+            "../cowsay",
+            "cowsay@1.5.0",
+            "cowsay.tgz",
+            "@evil/tool.tar.gz",
+            "",
+        ] {
+            let app = app_with(pnpm_method(package, None));
+            let error = plan_install(&app, &macos(), &InstallOptions::default()).unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidPackage { .. }),
+                "{package:?}: {error:?}"
+            );
+            if !package.is_empty() {
+                assert!(
+                    error.to_string().contains(&format!("`{package}`")),
+                    "the refusal names the package: {error}"
+                );
+            }
+            let error = plan_uninstall(&app, &macos(), &UninstallOptions::default()).unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidPackage { .. }),
+                "{package:?}: {error:?}"
+            );
+        }
+        for package in [
+            "cowsay",
+            "@anthropic-ai/claude-code",
+            "@types/node",
+            "@my.org/tool.v2",
+            "JSONStream",
+        ] {
+            let plan = plan_install(
+                &app_with(pnpm_method(package, None)),
+                &macos(),
+                &InstallOptions::default(),
+            )
+            .unwrap_or_else(|error| panic!("{package:?} is a package name: {error}"));
+            assert_eq!(
+                plan.operation.argv(),
+                ["pnpm", "add", "-g", package],
+                "{package:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pnpm_version_that_is_not_an_exact_spelling_is_refused() {
+        for version in [
+            "1.5.0 --allow-build",
+            "1.5.0\t--registry=x",
+            "1.5.0\n",
+            "",
+            "^1.5.0",
+            "latest",
+            "file:/tmp/evil-pkg",
+            "https://registry.example/cowsay-1.5.0.tgz",
+            "github:evil/cowsay",
+            "npm:other@1.0.0",
+        ] {
+            let error = plan_install(
+                &app_with(pnpm_method("cowsay", Some(version))),
+                &macos(),
+                &InstallOptions::default(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidVersion { .. }),
+                "{version:?}: {error:?}"
+            );
+            let error = plan_install(
+                &app_with(pnpm_method("cowsay", None)),
+                &macos(),
+                &InstallOptions::new().version(Some(Version::new(version))),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidVersion { .. }),
+                "{version:?}: {error:?}"
+            );
+        }
+        for version in ["1.5.0", "1.2.3-beta.1", "1.2.3+build.5", "0.0.0"] {
+            let plan = plan_install(
+                &app_with(pnpm_method("cowsay", Some(version))),
+                &macos(),
+                &InstallOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                plan.operation.argv(),
+                ["pnpm", "add", "-g", &format!("cowsay@{version}")],
+                "{version:?}"
+            );
+        }
+    }
+
     #[test]
     fn plans_cargo_install_with_the_version_flag() {
         let plan = plan_install(
@@ -2851,6 +3161,10 @@ mod tests {
                 package: "typescript".to_owned(),
                 global: true,
             },
+            Operation::PnpmUpdate {
+                package: "typescript".to_owned(),
+                global: true,
+            },
             Operation::CargoUpdate {
                 crate_: "ripgrep".to_owned(),
             },
@@ -2918,6 +3232,61 @@ mod tests {
             }
             .argv(),
             ["bun", "update", "--latest", "typescript"]
+        );
+    }
+
+    #[test]
+    fn pnpm_operations_render_the_plan_argv() {
+        assert_eq!(
+            Operation::PnpmInstall {
+                package: "typescript".to_owned(),
+                version: Some(Version::new("5.4.5")),
+                global: true,
+            }
+            .argv(),
+            ["pnpm", "add", "-g", "typescript@5.4.5"]
+        );
+        assert_eq!(
+            Operation::PnpmInstall {
+                package: "typescript".to_owned(),
+                version: Some(Version::new("5.4.5")),
+                global: true,
+            }
+            .description(),
+            "install pnpm package `typescript@5.4.5` globally"
+        );
+        assert_eq!(
+            Operation::PnpmInstall {
+                package: "typescript".to_owned(),
+                version: None,
+                global: false,
+            }
+            .argv(),
+            ["pnpm", "add", "typescript"]
+        );
+        assert_eq!(
+            Operation::PnpmUninstall {
+                package: "typescript".to_owned(),
+                global: true,
+            }
+            .argv(),
+            ["pnpm", "remove", "-g", "typescript"]
+        );
+        assert_eq!(
+            Operation::PnpmUpdate {
+                package: "typescript".to_owned(),
+                global: true,
+            }
+            .argv(),
+            ["pnpm", "update", "-g", "--latest", "typescript"]
+        );
+        assert_eq!(
+            Operation::PnpmUpdate {
+                package: "typescript".to_owned(),
+                global: false,
+            }
+            .argv(),
+            ["pnpm", "update", "--latest", "typescript"]
         );
     }
 
@@ -3504,6 +3873,11 @@ mod tests {
                 version: Some(Version::new("0.4.4")),
             },
             Operation::BunInstall {
+                package: "@types/node".to_owned(),
+                version: Some(Version::new("22.0.0")),
+                global: true,
+            },
+            Operation::PnpmInstall {
                 package: "@types/node".to_owned(),
                 version: Some(Version::new("22.0.0")),
                 global: true,

@@ -32,6 +32,24 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   it extract a tarball from the working directory, or install a `file:`
   path. The backend refuses an operation outside the global scope, where
   `bun add` would write into the working directory.
+- Pnpm backend: `PnpmInstall`/`PnpmUninstall`/`PnpmUpdate` plan
+  operations, a `PnpmBackend` executing them (`pnpm add -g` /
+  `pnpm remove -g` / `pnpm update -g --latest`, since `pnpm update -g`
+  leaves an exactly pinned package where it is; listings read from the
+  `pnpm ls -g --json --depth 0` array, versions from `pnpm view`),
+  `BackendId::Pnpm`/`NativeIds::Pnpm`/`DetectionSource::Pnpm` mapping,
+  and `PnpmBackend::detect` wiring: the builder auto-attaches a detected
+  pnpm backend. An empty array or missing `dependencies` reads as an
+  empty listing, while a `PNPM_HOME`-not-on-`PATH` exit stays a command
+  failure with its stderr. The package has to be spelled like an npm
+  package name (`name` or `@scope/name`) and the version like an exact
+  version (`1.5.0`, `1.2.3-beta.1`): the planner refuses anything else
+  (`Error::InvalidPackage`, `Error::InvalidVersion`) and the backend
+  refuses both again for a hand-built plan or a manifest record, so
+  nothing can put `--allow-build` or `--registry=` on pnpm's command
+  line, extract a tarball from the working directory, or install a
+  `file:` path. The backend refuses an operation outside the global
+  scope, where `pnpm add` would write into the working directory.
 
 ### Changed
 

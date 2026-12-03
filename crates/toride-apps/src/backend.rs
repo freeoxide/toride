@@ -55,6 +55,8 @@ pub enum BackendId {
     Npm,
     /// Global bun packages (`bun add -g`).
     Bun,
+    /// Global pnpm packages (`pnpm add -g`).
+    Pnpm,
     /// Cargo-installed crates (`cargo install`).
     Cargo,
     /// pipx-installed Python apps (`pipx install`).
@@ -85,6 +87,7 @@ impl std::fmt::Display for BackendId {
             }
             Self::Npm => f.write_str("npm"),
             Self::Bun => f.write_str("bun"),
+            Self::Pnpm => f.write_str("pnpm"),
             Self::Cargo => f.write_str("cargo"),
             Self::Pipx => f.write_str("pipx"),
             Self::Uv => f.write_str("uv"),
@@ -1323,6 +1326,7 @@ mod tests {
         );
         assert_eq!(BackendId::Npm.to_string(), "npm");
         assert_eq!(BackendId::Bun.to_string(), "bun");
+        assert_eq!(BackendId::Pnpm.to_string(), "pnpm");
         assert_eq!(BackendId::Cargo.to_string(), "cargo");
         assert_eq!(BackendId::Pipx.to_string(), "pipx");
         assert_eq!(BackendId::Uv.to_string(), "uv");

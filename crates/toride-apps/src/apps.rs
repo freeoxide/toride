@@ -108,7 +108,7 @@ use crate::backends::flatpak::FlatpakListScope;
 use crate::backends::homebrew::{BrewKind, OutdatedScope};
 use crate::backends::{
     BunBackend, CargoBackend, DistroBackend, FlatpakBackend, HomebrewBackend, NpmBackend,
-    PipxBackend, SnapBackend, UvBackend,
+    PipxBackend, PnpmBackend, SnapBackend, UvBackend,
 };
 use crate::error::Error as BackendError;
 use crate::manifest::{InstallManifest, InstallRecord, ManifestError, ManifestResult, NativeIds};
@@ -600,6 +600,8 @@ struct AttachedBackends {
     npm: Option<NpmBackend>,
     /// bun backend, when attached.
     bun: Option<BunBackend>,
+    /// pnpm backend, when attached.
+    pnpm: Option<PnpmBackend>,
     /// cargo backend, when attached.
     cargo: Option<CargoBackend>,
     /// pipx backend, when attached.
@@ -846,7 +848,7 @@ impl Apps {
     /// nothing and returns an empty list.
     ///
     /// Foreign presence rides one shared listing per listing-backed
-    /// backend (flatpak, npm, bun, cargo, pipx, uv, mise): the first
+    /// backend (flatpak, npm, bun, pnpm, cargo, pipx, uv, mise): the first
     /// unrecorded item's check takes the backend's full listing, later
     /// checks filter it in memory, so N items pay one full listing
     /// instead of N. Backends with cheaper per-id probes (homebrew's
@@ -1018,7 +1020,7 @@ impl Apps {
     /// exists: brew's kind-scoped `outdated` verdict and snap's
     /// `refresh --list` verdict each answer alone (an absent token never
     /// counts as current). Every signal-less backend (flatpak, distro,
-    /// npm, bun, cargo, pipx, uv) falls back to installed-equals-available
+    /// npm, bun, pnpm, cargo, pipx, uv) falls back to installed-equals-available
     /// (opaque strings, never semver), and distro's availability probe
     /// reports nothing, so distro records always refresh. A dry run
     /// executes nothing and touches no state: it answers
@@ -1243,6 +1245,7 @@ impl Apps {
                 .await?),
             NativeIds::Npm { .. }
             | NativeIds::Bun { .. }
+            | NativeIds::Pnpm { .. }
             | NativeIds::Cargo { .. }
             | NativeIds::Pipx { .. }
             | NativeIds::Uv { .. }
@@ -1464,6 +1467,9 @@ impl Apps {
         if let Some(backend) = &self.backends.bun {
             set = set.bun(backend);
         }
+        if let Some(backend) = &self.backends.pnpm {
+            set = set.pnpm(backend);
+        }
         if let Some(backend) = &self.backends.cargo {
             set = set.cargo(backend);
         }
@@ -1494,6 +1500,7 @@ impl Apps {
             BackendId::Direct => self.backends.direct.as_ref().map(|b| b as &dyn Backend),
             BackendId::Npm => self.backends.npm.as_ref().map(|b| b as &dyn Backend),
             BackendId::Bun => self.backends.bun.as_ref().map(|b| b as &dyn Backend),
+            BackendId::Pnpm => self.backends.pnpm.as_ref().map(|b| b as &dyn Backend),
             BackendId::Cargo => self.backends.cargo.as_ref().map(|b| b as &dyn Backend),
             BackendId::Pipx => self.backends.pipx.as_ref().map(|b| b as &dyn Backend),
             BackendId::Uv => self.backends.uv.as_ref().map(|b| b as &dyn Backend),
@@ -1609,6 +1616,7 @@ impl Apps {
             }
             NativeIds::Npm { .. }
             | NativeIds::Bun { .. }
+            | NativeIds::Pnpm { .. }
             | NativeIds::Cargo { .. }
             | NativeIds::Pipx { .. }
             | NativeIds::Uv { .. }
@@ -1791,6 +1799,7 @@ impl Apps {
                 .available_versions_sync(native_id(ids))?),
             NativeIds::Npm { .. }
             | NativeIds::Bun { .. }
+            | NativeIds::Pnpm { .. }
             | NativeIds::Cargo { .. }
             | NativeIds::Pipx { .. }
             | NativeIds::Uv { .. }
@@ -1906,6 +1915,7 @@ impl Apps {
             }
             NativeIds::Npm { .. }
             | NativeIds::Bun { .. }
+            | NativeIds::Pnpm { .. }
             | NativeIds::Cargo { .. }
             | NativeIds::Pipx { .. }
             | NativeIds::Uv { .. }
@@ -1995,6 +2005,8 @@ pub struct AppsBuilder {
     npm: Option<NpmBackend>,
     /// The bun backend, when attached.
     bun: Option<BunBackend>,
+    /// The pnpm backend, when attached.
+    pnpm: Option<PnpmBackend>,
     /// The cargo backend, when attached.
     cargo: Option<CargoBackend>,
     /// The pipx backend, when attached.
@@ -2099,6 +2111,14 @@ impl AppsBuilder {
         self
     }
 
+    /// Attach the pnpm backend: consume-and-return (see
+    /// [`AppsBuilder::npm`] for the unattached behavior).
+    #[must_use]
+    pub fn pnpm(mut self, backend: PnpmBackend) -> Self {
+        self.pnpm = Some(backend);
+        self
+    }
+
     /// Attach the cargo backend: consume-and-return (see
     /// [`AppsBuilder::npm`] for the unattached behavior).
     #[must_use]
@@ -2172,7 +2192,7 @@ impl AppsBuilder {
 
     /// Attach every backend this host supports: homebrew, flatpak, and
     /// snap via their PATH checks, distro via os-release(5) detection
-    /// plus its PATH checks, and the language backends: npm, bun, cargo,
+    /// plus its PATH checks, and the language backends: npm, bun, pnpm, cargo,
     /// pipx, uv via each manager's own PATH check, mise (under the `mise`
     /// feature) via its offline discovery cascade (`$PATH` plus the
     /// managed, system-wide, and app-bundled fallbacks, file checks
@@ -2232,6 +2252,7 @@ impl AppsBuilder {
         }
         attach_language_backend(&mut builder.npm, NpmBackend::detect(runner.clone()))?;
         attach_language_backend(&mut builder.bun, BunBackend::detect(runner.clone()))?;
+        attach_language_backend(&mut builder.pnpm, PnpmBackend::detect(runner.clone()))?;
         attach_language_backend(&mut builder.cargo, CargoBackend::detect(runner.clone()))?;
         attach_language_backend(&mut builder.pipx, PipxBackend::detect(runner.clone()))?;
         attach_language_backend(&mut builder.uv, UvBackend::detect(runner.clone()))?;
@@ -2283,6 +2304,7 @@ impl AppsBuilder {
                 direct: self.direct,
                 npm: self.npm,
                 bun: self.bun,
+                pnpm: self.pnpm,
                 cargo: self.cargo,
                 pipx: self.pipx,
                 uv: self.uv,
@@ -2838,6 +2860,9 @@ impl Apps {
             InstallMethod::Bun { package, .. } => Some(NativeIds::Bun {
                 package: package.clone(),
             }),
+            InstallMethod::Pnpm { package, .. } => Some(NativeIds::Pnpm {
+                package: package.clone(),
+            }),
             InstallMethod::Cargo { crate_, .. } => Some(NativeIds::Cargo {
                 crate_: crate_.clone(),
             }),
@@ -2925,6 +2950,9 @@ impl Apps {
             Operation::BunInstall { package, .. } => Ok(NativeIds::Bun {
                 package: package.clone(),
             }),
+            Operation::PnpmInstall { package, .. } => Ok(NativeIds::Pnpm {
+                package: package.clone(),
+            }),
             Operation::CargoInstall { crate_, .. } => Ok(NativeIds::Cargo {
                 crate_: crate_.clone(),
             }),
@@ -2992,6 +3020,10 @@ fn uninstall_plan_from_record(
             global: true,
         },
         NativeIds::Bun { package } => Operation::BunUninstall {
+            package: package.clone(),
+            global: true,
+        },
+        NativeIds::Pnpm { package } => Operation::PnpmUninstall {
             package: package.clone(),
             global: true,
         },
@@ -3067,6 +3099,10 @@ fn update_plan_from_record(id: &TorideId, record: &InstallRecord) -> AppsResult<
             package: package.clone(),
             global: true,
         },
+        NativeIds::Pnpm { package } => Operation::PnpmUpdate {
+            package: package.clone(),
+            global: true,
+        },
         NativeIds::Cargo { crate_ } => Operation::CargoUpdate {
             crate_: crate_.clone(),
         },
@@ -3100,6 +3136,7 @@ fn native_id(ids: &NativeIds) -> &str {
         NativeIds::Direct { bin_path, .. } => bin_path,
         NativeIds::Npm { package }
         | NativeIds::Bun { package }
+        | NativeIds::Pnpm { package }
         | NativeIds::Pipx { package }
         | NativeIds::Uv { package } => package,
         NativeIds::Snap { name } => name,
@@ -3142,6 +3179,7 @@ fn requested_version_satisfied(
         NativeIds::Homebrew { .. }
         | NativeIds::Npm { .. }
         | NativeIds::Bun { .. }
+        | NativeIds::Pnpm { .. }
         | NativeIds::Cargo { .. }
         | NativeIds::Pipx { .. }
         | NativeIds::Uv { .. }
@@ -3197,6 +3235,7 @@ fn native_subject(ids: &NativeIds) -> String {
         NativeIds::Direct { bin_path, .. } => format!("direct binary `{bin_path}`"),
         NativeIds::Npm { package } => format!("npm package `{package}`"),
         NativeIds::Bun { package } => format!("bun package `{package}`"),
+        NativeIds::Pnpm { package } => format!("pnpm package `{package}`"),
         NativeIds::Cargo { crate_ } => format!("cargo crate `{crate_}`"),
         NativeIds::Pipx { package } => format!("pipx package `{package}`"),
         NativeIds::Uv { package } => format!("uv tool `{package}`"),
@@ -3429,6 +3468,15 @@ mod tests {
             })
         );
         assert_eq!(
+            apps.native_ids_for(&app_with_method(InstallMethod::Pnpm {
+                package: "cowsay".to_owned(),
+                version: None,
+            })),
+            Some(NativeIds::Pnpm {
+                package: "cowsay".to_owned(),
+            })
+        );
+        assert_eq!(
             apps.native_ids_for(&app_with_method(InstallMethod::Cargo {
                 crate_: "ripgrep".to_owned(),
                 version: None,
@@ -3509,6 +3557,24 @@ mod tests {
                 package: "cowsay".to_owned(),
             },
             "the bun record carries the bare package name too"
+        );
+        let pnpm = InstallPlan {
+            app: TorideId::slugify("cowsay"),
+            backend: BackendId::Pnpm,
+            operation: Operation::PnpmInstall {
+                package: "cowsay".to_owned(),
+                version: Some(Version::new("1.5.0")),
+                global: true,
+            },
+            dry_run: false,
+            requires_elevation: false,
+        };
+        assert_eq!(
+            apps.native_ids_from_executed(&pnpm).unwrap(),
+            NativeIds::Pnpm {
+                package: "cowsay".to_owned(),
+            },
+            "the pnpm record carries the bare package name too"
         );
         let cargo = InstallPlan {
             app: TorideId::slugify("ripgrep"),
@@ -3648,6 +3714,37 @@ mod tests {
     }
 
     #[test]
+    fn record_sourced_plans_replay_pnpm_ids_verbatim() {
+        let record = record_for(
+            Operation::PnpmInstall {
+                package: "cowsay".to_owned(),
+                version: Some(Version::new("1.5.0")),
+                global: true,
+            },
+            NativeIds::Pnpm {
+                package: "cowsay".to_owned(),
+            },
+        );
+        let uninstall = uninstall_plan_from_record(&TorideId::slugify("cowsay"), &record, false)
+            .unwrap()
+            .operation;
+        assert_eq!(
+            uninstall.argv(),
+            ["pnpm", "remove", "-g", "cowsay"],
+            "the uninstall replays the recorded global scope and drops the pin"
+        );
+        let update = update_plan_from_record(&TorideId::slugify("cowsay"), &record).unwrap();
+        assert_eq!(
+            update.operation.argv(),
+            ["pnpm", "update", "-g", "--latest", "cowsay"]
+        );
+        assert!(
+            !update.requires_elevation,
+            "a global pnpm package never needs root"
+        );
+    }
+
+    #[test]
     fn native_ids_from_executed_read_the_snap_operation() {
         let apps = empty_apps();
         let plan = InstallPlan {
@@ -3758,6 +3855,12 @@ mod tests {
                 package: "cowsay".to_owned()
             }),
             "bun package `cowsay`"
+        );
+        assert_eq!(
+            native_subject(&NativeIds::Pnpm {
+                package: "cowsay".to_owned()
+            }),
+            "pnpm package `cowsay`"
         );
         assert_eq!(
             native_subject(&NativeIds::Cargo {

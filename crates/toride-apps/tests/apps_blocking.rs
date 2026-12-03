@@ -15,7 +15,7 @@ use toride_apps::apps::{
     AppsError, EnsureAppOutcome, UninstallAppOutcome, UpdateOutcome,
 };
 use toride_apps::backends::{
-    BunBackend, DistroBackend, FlatpakBackend, HomebrewBackend, NpmBackend,
+    BunBackend, DistroBackend, FlatpakBackend, HomebrewBackend, NpmBackend, PnpmBackend,
 };
 use toride_apps::manifest::{
     InstallManifest, InstallRecord, ManifestError, ManifestResult, NativeIds, RecordSnapshot,
@@ -1568,6 +1568,209 @@ fn bun_records_update_and_uninstall_replay_the_recorded_package() {
         "bun's missing-lockfile failure after the last removal is an empty tree: {warning:?}"
     );
     fake.assert_called_with(&command("bun", ["remove", "-g", "typescript"]));
+    assert!(blocking.records().is_empty(), "the record was removed");
+    assert_eq!(blocking.status(&id).unwrap(), AppStatus::NotInstalled);
+    fake.assert_no_unmatched_calls();
+}
+
+fn pnpm_package_app(slug: &str, package: &str) -> App {
+    app(
+        slug,
+        InstallMethod::Pnpm {
+            package: package.to_owned(),
+            version: None,
+        },
+    )
+}
+
+fn pnpm_blocking(fake: &FakeRunner, manifest_path: &Utf8PathBuf) -> AppsBlocking {
+    let seam = CommandRunner::new(Arc::new(fake.clone()));
+    Apps::builder()
+        .runner(seam.clone())
+        .target(Target::macos(toride_apps::Arch::X86_64))
+        .manifest_path(manifest_path)
+        .pnpm(PnpmBackend::new(seam))
+        .build()
+        .expect("facade builds over the fake seam")
+        .blocking()
+}
+
+fn pnpm_listing() -> CommandSpec {
+    command("pnpm", ["ls", "-g", "--json", "--depth", "0"])
+}
+
+fn pnpm_global_json(package: &str, version: &str) -> CommandOutput {
+    CommandOutput::from_stdout(format!(
+        r#"[{{"path":"/home/u/.local/share/pnpm/global/5","dependencies":{{"{package}":{{"version":"{version}"}}}}}}]"#
+    ))
+}
+
+fn pnpm_empty_json() -> CommandOutput {
+    CommandOutput::from_stdout(r#"[{"path":"/home/u/.local/share/pnpm/global/5","private":false}]"#)
+}
+
+fn pnpm_offered_version() -> CommandSpec {
+    command("pnpm", ["view", "typescript", "version"])
+}
+
+/// A pinned pnpm install as the facade records it, seeded into `path`.
+fn seed_pnpm_record(path: &Utf8PathBuf) {
+    let mut manifest = InstallManifest::at(path);
+    manifest.record(
+        &id("typescript"),
+        InstallRecord::new(
+            toride_apps::InstallPlan {
+                app: id("typescript"),
+                backend: BackendId::Pnpm,
+                operation: toride_apps::Operation::PnpmInstall {
+                    package: "typescript".to_owned(),
+                    version: Some(Version::new("5.4.5")),
+                    global: true,
+                },
+                dry_run: false,
+                requires_elevation: false,
+            },
+            NativeIds::Pnpm {
+                package: "typescript".to_owned(),
+            },
+            Some("5.4.5".to_owned()),
+        )
+        .with_installed_at(1_700_000_000),
+    );
+    manifest.save().expect("seed manifest saves");
+}
+
+#[test]
+fn ensure_installed_pnpm_at_a_version_pins_installs_and_answers_present() {
+    let path = temp_manifest_path("pnpm-installed-version-pin");
+    let fake = FakeRunner::new()
+        .strict()
+        .respond(pnpm_listing(), pnpm_empty_json())
+        .respond(
+            pnpm_offered_version(),
+            CommandOutput::from_stdout("5.5.0\n"),
+        )
+        .respond(
+            command("pnpm", ["add", "-g", "typescript@5.4.5"]),
+            CommandOutput::from_stdout("+ typescript 5.4.5"),
+        )
+        .respond(pnpm_listing(), pnpm_global_json("typescript", "5.4.5"))
+        .respond(pnpm_listing(), pnpm_global_json("typescript", "5.4.5"))
+        .respond(pnpm_listing(), pnpm_global_json("typescript", "5.4.5"))
+        .respond(pnpm_listing(), pnpm_global_json("typescript", "5.4.5"));
+    let mut blocking = pnpm_blocking(&fake, &path);
+    let typescript = pnpm_package_app("typescript", "typescript");
+    let id = typescript.id.clone();
+    let pinned = || AppInstallOptions::new().version(Some(Version::new("5.4.5")));
+    let present = || {
+        EnsureAppOutcome::AlreadyPresent(AppStatus::Installed {
+            backend: BackendId::Pnpm,
+            version: Some("5.4.5".to_owned()),
+        })
+    };
+
+    let outcome = blocking
+        .ensure_installed(&typescript, pinned())
+        .expect("pnpm add -g at a pinned version succeeds on the calling thread");
+    let EnsureAppOutcome::Installed {
+        backend,
+        ids,
+        version,
+        verified,
+        warning,
+    } = outcome
+    else {
+        panic!("expected Installed, got {outcome:?}");
+    };
+    assert_eq!(backend, BackendId::Pnpm);
+    assert_eq!(
+        ids,
+        NativeIds::Pnpm {
+            package: "typescript".to_owned()
+        },
+        "the record carries the package name, never the joined spec"
+    );
+    assert_eq!(
+        version.as_deref(),
+        Some("5.4.5"),
+        "the verify probe read pnpm's listing"
+    );
+    assert!(verified);
+    assert_eq!(warning, None);
+    fake.assert_called_with(&command("pnpm", ["add", "-g", "typescript@5.4.5"]));
+    assert_eq!(blocking.records().len(), 1, "the install saved its record");
+
+    assert_eq!(
+        blocking.ensure_installed(&typescript, pinned()).unwrap(),
+        present(),
+        "a record at the requested pin answers AlreadyPresent at that version"
+    );
+    assert_eq!(
+        blocking
+            .ensure_installed(&typescript, AppInstallOptions::new())
+            .unwrap(),
+        present(),
+        "a version-less request answers AlreadyPresent at the recorded version"
+    );
+    assert_eq!(
+        blocking.status(&id).unwrap(),
+        AppStatus::Installed {
+            backend: BackendId::Pnpm,
+            version: Some("5.4.5".to_owned()),
+        },
+        "status re-read the global listing"
+    );
+    fake.assert_no_unmatched_calls();
+}
+
+#[test]
+fn pnpm_records_update_and_uninstall_replay_the_recorded_package() {
+    let path = temp_manifest_path("pnpm-lifecycle");
+    seed_pnpm_record(&path);
+    let fake = FakeRunner::new()
+        .strict()
+        .respond(pnpm_listing(), pnpm_global_json("typescript", "5.4.5"))
+        .respond(
+            pnpm_offered_version(),
+            CommandOutput::from_stdout("5.5.0\n"),
+        )
+        .respond(
+            command("pnpm", ["update", "-g", "--latest", "typescript"]),
+            CommandOutput::from_stdout("+ typescript 5.5.0"),
+        )
+        .respond(pnpm_listing(), pnpm_global_json("typescript", "5.5.0"))
+        .respond(
+            command("pnpm", ["remove", "-g", "typescript"]),
+            CommandOutput::from_stdout("- typescript 5.5.0"),
+        )
+        .respond(pnpm_listing(), pnpm_empty_json());
+    let mut blocking = pnpm_blocking(&fake, &path);
+    let id = id("typescript");
+
+    assert_eq!(
+        blocking.update(&id, &AppUpdateOptions::new()).unwrap(),
+        UpdateOutcome::Updated {
+            from: Some(Version::new("5.4.5")),
+            to: Some(Version::new("5.5.0")),
+        }
+    );
+    fake.assert_called_with(&command("pnpm", ["update", "-g", "--latest", "typescript"]));
+    let on_disk = std::fs::read_to_string(path.as_std_path()).unwrap();
+    assert!(on_disk.contains("5.5.0"), "{on_disk}");
+
+    let outcome = blocking.uninstall(&id, AppUninstallOptions::new()).unwrap();
+    let UninstallAppOutcome::Removed {
+        backend, warning, ..
+    } = outcome
+    else {
+        panic!("expected Removed, got {outcome:?}");
+    };
+    assert_eq!(backend, BackendId::Pnpm);
+    assert!(
+        warning.is_none(),
+        "a dependencies-free listing after removal is empty: {warning:?}"
+    );
+    fake.assert_called_with(&command("pnpm", ["remove", "-g", "typescript"]));
     assert!(blocking.records().is_empty(), "the record was removed");
     assert_eq!(blocking.status(&id).unwrap(), AppStatus::NotInstalled);
     fake.assert_no_unmatched_calls();

@@ -180,6 +180,28 @@
 //!   operation that asks for less: `bun add` without `-g` writes a
 //!   `package.json`, a lockfile and `node_modules` into the working
 //!   directory.
+//! - [`InstallMethod::Pnpm`] routes through the planner the same way:
+//!   [`Operation::PnpmInstall`] / [`Operation::PnpmUninstall`] /
+//!   [`Operation::PnpmUpdate`] run `pnpm add -g` / `pnpm remove -g` /
+//!   `pnpm update -g --latest` (without `--latest`, pnpm leaves an exactly
+//!   pinned package where it is), executed by [`PnpmBackend`]. It
+//!   auto-attaches through
+//!   [`detect_backends`](AppsBuilder::detect_backends) when `pnpm` is
+//!   discoverable, or per-instance through the builder's `pnpm` slot, and
+//!   records carry the package name ([`NativeIds::Pnpm`]).
+//!   Default-feature and tokio-free like npm. Its listing is pnpm's JSON
+//!   array (`pnpm ls -g --json --depth 0`), where an empty array or
+//!   missing `dependencies` reads as empty and a `PNPM_HOME`-not-on-`PATH`
+//!   exit stays a command failure with its stderr; versions come from
+//!   `pnpm view`. The package has to be spelled like an npm package name
+//!   (`name` or `@scope/name`) and the version like an exact version
+//!   (`1.5.0`, `1.2.3-beta.1`): the planner refuses anything else, and so
+//!   does the backend for a plan or a record that carries one, so nothing
+//!   can put `--allow-build` or `--registry=` on pnpm's command line,
+//!   extract a tarball from the working directory, or install a `file:`
+//!   path. The backend manages the global scope only and refuses an
+//!   operation that asks for less: `pnpm add` without `-g` writes into
+//!   the working directory.
 //! - [`InstallMethod::Direct`] → `DirectInstall` / `DirectUninstall`
 //!   operations under the non-default `direct`
 //!   feature: toride-installer's sha256-enforcing pipeline (`Strict` by
@@ -235,7 +257,7 @@ pub use store::{JsonRecordStore, RecordStore, StoreLoad};
 
 #[cfg(feature = "mise")]
 pub use backends::MiseBackend;
-pub use backends::{BunBackend, CargoBackend, NpmBackend, PipxBackend, UvBackend};
+pub use backends::{BunBackend, CargoBackend, NpmBackend, PipxBackend, PnpmBackend, UvBackend};
 
 // Re-exported host-side contract types callers need beside the planner.
 pub use toride_registry::{Arch, DistroFamily, InstallMethod, Os, TorideId};

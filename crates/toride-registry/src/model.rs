@@ -437,7 +437,7 @@ pub struct Artifact {
 
 /// How to install: the descriptor install planning consumes. One variant
 /// per install technology: brew / flatpak / distro / direct URL / the
-/// language managers (npm, bun, cargo, pipx, uv, mise).
+/// language managers (npm, bun, pnpm, cargo, pipx, uv, mise).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum InstallMethod {
@@ -491,6 +491,14 @@ pub enum InstallMethod {
     /// `bun add -g <package>[@<version>]`: bun's global CLI-tool scope over
     /// the npm registry.
     Bun {
+        /// npm package name.
+        package: String,
+        /// Exact version pin; `None` takes the registry's current.
+        version: Option<String>,
+    },
+    /// `pnpm add -g <package>[@<version>]`: pnpm's global CLI-tool scope over
+    /// the npm registry.
+    Pnpm {
         /// npm package name.
         package: String,
         /// Exact version pin; `None` takes the registry's current.
@@ -802,6 +810,13 @@ mod tests {
                     version: None,
                 },
                 r#"{"Bun":{"package":"typescript","version":null}}"#,
+            ),
+            (
+                InstallMethod::Pnpm {
+                    package: "typescript".to_owned(),
+                    version: None,
+                },
+                r#"{"Pnpm":{"package":"typescript","version":null}}"#,
             ),
             (
                 InstallMethod::Cargo {
