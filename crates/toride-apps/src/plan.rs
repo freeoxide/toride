@@ -1853,16 +1853,48 @@ pub(crate) fn is_npm_package_name(name: &str) -> bool {
         }
 }
 
-/// Whether `text` is spelled like an exact version: a digit first, then
-/// digits, letters, dots, hyphens and a `+` for build metadata (`1.5.0`,
-/// `1.2.3-beta.1+build.5`). bun and pnpm take dependency specifiers where
-/// a version looks like it belongs: `file:…` installed an arbitrary
-/// directory, and `https:…`, `github:…` and `npm:…` all reach argv as one
-/// word, so "one word" is not enough of a check.
+/// Whether `text` is spelled like an exact version: three numeric parts
+/// (`major.minor.patch`, no leading zeroes) with optional `-pre` and
+/// `+build` dot-separated identifiers (`1.5.0`, `1.2.3-beta.1+build.5`).
+/// bun and pnpm resolve partial versions (`3`, `3.0`) and wildcard segments
+/// (`3.0.x`, `1.5.X`) as ranges, and accept dependency specifiers (`file:…`,
+/// `https:…`, `github:…`, `npm:…`) in the version slot, so a character-class
+/// check is not enough.
 pub(crate) fn is_exact_version(text: &str) -> bool {
-    let mut chars = text.chars();
-    chars.next().is_some_and(|first| first.is_ascii_digit())
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+    fn is_semver_num(part: &str) -> bool {
+        !part.is_empty()
+            && part.bytes().all(|b| b.is_ascii_digit())
+            && (part.len() == 1 || !part.starts_with('0'))
+    }
+    fn is_dot_identifiers(s: &str) -> bool {
+        !s.is_empty()
+            && s.split('.').all(|ident| {
+                !ident.is_empty() && ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            })
+    }
+
+    let (without_build, build) = match text.split_once('+') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (text, None),
+    };
+    if build.is_some_and(|b| !is_dot_identifiers(b)) {
+        return false;
+    }
+
+    let (core, pre) = match without_build.split_once('-') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (without_build, None),
+    };
+    if pre.is_some_and(|p| !is_dot_identifiers(p)) {
+        return false;
+    }
+
+    let mut parts = core.split('.');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(major), Some(minor), Some(patch), None)
+            if is_semver_num(major) && is_semver_num(minor) && is_semver_num(patch)
+    )
 }
 
 /// Refuse a package name that is not spelled like an npm package name.
@@ -2903,6 +2935,13 @@ mod tests {
             "1.5.0\n",
             "",
             "^1.5.0",
+            "3.0.x",
+            "1.5.X",
+            "3.0",
+            "3",
+            "1.2.3-",
+            "1.2.3+",
+            "01.5.0",
             "latest",
             "file:/tmp/evil-pkg",
             "https://registry.example/cowsay-1.5.0.tgz",
@@ -2930,7 +2969,13 @@ mod tests {
                 "{version:?}: {error:?}"
             );
         }
-        for version in ["1.5.0", "1.2.3-beta.1", "1.2.3+build.5", "0.0.0"] {
+        for version in [
+            "1.5.0",
+            "1.2.3-beta.1",
+            "1.2.3+build.5",
+            "1.2.3-beta.1+build.5",
+            "0.0.0",
+        ] {
             let plan = plan_install(
                 &app_with(pnpm_method("cowsay", Some(version))),
                 &macos(),

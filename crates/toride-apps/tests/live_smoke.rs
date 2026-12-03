@@ -21,8 +21,9 @@
 //! Throwaway state only, never the user's real tool config, and every
 //! scratch dir self-deletes on exit: npm `-g` into a scratch
 //! `npm_config_prefix`, bun `-g` into a scratch `BUN_INSTALL`, pnpm `-g`
-//! into a scratch `PNPM_HOME` (prepended to child `PATH`) and
-//! `npm_config_store_dir`, `cargo
+//! into scratch `PNPM_HOME` (prepended to child `PATH`),
+//! `npm_config_store_dir`, `npm_config_cache_dir`, `npm_config_state_dir`,
+//! and `npm_config_cache`, `cargo
 //! install` into a scratch `CARGO_INSTALL_ROOT` (the shared crates.io
 //! registry cache stays read-mostly, like any build), mise against
 //! isolated `MISE_DATA_DIR` / `MISE_CONFIG_FILE`, uv/pipx into scratch
@@ -514,9 +515,17 @@ fn pnpm_scratch_runner(scratch: &ScratchDir) -> CommandRunner {
     let pnpm_home = scratch.path().join("pnpm-home");
     let store_dir = scratch.path().join("pnpm-store");
     let cache_dir = scratch.path().join("pnpm-cache");
-    std::fs::create_dir_all(&pnpm_home).expect("scratch pnpm home is creatable");
-    std::fs::create_dir_all(&store_dir).expect("scratch pnpm store dir is creatable");
-    std::fs::create_dir_all(&cache_dir).expect("scratch pnpm cache dir is creatable");
+    let state_dir = scratch.path().join("pnpm-state");
+    let npm_cache_dir = scratch.path().join("npm-cache");
+    for dir in [
+        &pnpm_home,
+        &store_dir,
+        &cache_dir,
+        &state_dir,
+        &npm_cache_dir,
+    ] {
+        std::fs::create_dir_all(dir).expect("scratch pnpm dir is creatable");
+    }
     let mut path_entries = vec![pnpm_home.clone().into_std_path_buf()];
     if let Some(existing) = std::env::var_os("PATH") {
         path_entries.extend(std::env::split_paths(&existing));
@@ -530,6 +539,8 @@ fn pnpm_scratch_runner(scratch: &ScratchDir) -> CommandRunner {
         .env("PATH", child_path)
         .env("npm_config_store_dir", store_dir.as_str())
         .env("npm_config_cache_dir", cache_dir.as_str())
+        .env("npm_config_state_dir", state_dir.as_str())
+        .env("npm_config_cache", npm_cache_dir.as_str())
         .build()
 }
 
