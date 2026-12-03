@@ -613,14 +613,11 @@ impl Detector for MultiSourceDetector {
 
 #[cfg(unix)]
 fn is_executable_file(path: &Utf8PathBuf) -> bool {
+    use std::os::unix::fs::PermissionsExt;
     let Ok(metadata) = std::fs::metadata(path.as_std_path()) else {
         return false;
     };
-    if !metadata.is_file() {
-        return false;
-    }
-    use std::os::unix::fs::PermissionsExt;
-    metadata.permissions().mode() & 0o111 != 0
+    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
 }
 
 /// Off Unix a file carries no permission bits: the name match on the
