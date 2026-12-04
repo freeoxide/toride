@@ -126,7 +126,10 @@ pub struct SetupContent {
     /// config ([`SetupContent::seed_dismissed`]), keyed by the namespaced
     /// [`suggest_id`] form (`setup.suggest.<bundle>.<rec>`) so the same set
     /// filters offered rows and the findings feed; they survive offer
-    /// refreshes and restarts.
+    /// refreshes and restarts. The saved set stays verbatim — stale ids
+    /// (row since satisfied or gone from the catalogue) are never pruned so
+    /// a returning row stays dismissed — while display counts use only
+    /// [`SetupContent::live_dismissed_count`].
     dismissed: HashSet<String>,
     /// Full-set snapshot queued by [`SetupContent::dismiss_selected`] and
     /// drained once via [`SetupContent::take_persist_request`] for the app
@@ -393,6 +396,25 @@ impl SetupContent {
         rows
     }
 
+    /// Dismissed ids matching a row still offered this session: the rows the
+    /// dismissal set is actually hiding, and the only subset the display
+    /// counts. The full set keeps persisting verbatim (a returning row stays
+    /// dismissed); only the count and empty-state copy derive this subset.
+    fn live_dismissed_count(&self) -> usize {
+        let Some(offers) = &self.offers else {
+            return 0;
+        };
+        let mut live = 0;
+        for bundle in &offers.bundles {
+            for rec in &bundle.recommendations {
+                if self.dismissed.contains(&suggest_id(bundle.id, rec)) {
+                    live += 1;
+                }
+            }
+        }
+        live
+    }
+
     fn row_parts(
         &self,
         pos: usize,
@@ -614,7 +636,7 @@ impl SetupContent {
                 ),
             ]));
         }
-        let dismissed = self.dismissed.len();
+        let dismissed = self.live_dismissed_count();
         if dismissed > 0 {
             lines.push(Line::from(Span::styled(
                 format!("{dismissed} dismissed"),
@@ -648,7 +670,7 @@ impl SetupContent {
         let Some(offers) = &self.offers else {
             return "collecting setup offers".to_string();
         };
-        if self.dismissed.is_empty() {
+        if self.live_dismissed_count() == 0 {
             if offers.satisfied.is_empty() {
                 "nothing to suggest on this host".to_string()
             } else {
@@ -1205,6 +1227,122 @@ mod tests {
             request.contains("setup.suggest.rust.rust-sccache")
                 && request.contains("setup.suggest.containers.containers-orbstack"),
             "later dismissals carry the accumulated set: {request:?}"
+        );
+    }
+
+    #[test]
+    fn stale_seeded_id_filters_nothing() {
+        let mut c = SetupContent::new();
+        c.seed_dismissed(HashSet::from(
+            ["setup.suggest.ghost.ghost-tool".to_string()],
+        ));
+        c.set_available(true);
+        c.set_offers(mac_offers());
+        assert_eq!(
+            c.suggestion_count(),
+            populated().suggestion_count(),
+            "a stale id matches no offered row, so nothing is filtered"
+        );
+    }
+
+    #[test]
+    fn stale_seeded_ids_do_not_inflate_the_dismissed_count() {
+        let mut c = populated();
+        c.seed_dismissed(HashSet::from(
+            ["setup.suggest.ghost.ghost-tool".to_string()],
+        ));
+        let out = render_to_string(&mut c, 120, 100);
+        assert!(
+            !out.contains("dismissed"),
+            "stale ids must not render a count line: {out}"
+        );
+
+        select(&mut c, "rust-sccache");
+        c.handle_key(KeyCode::Char('x'));
+        let out = render_to_string(&mut c, 120, 100);
+        assert!(
+            out.contains("1 dismissed"),
+            "a live dismissal still counts: {out}"
+        );
+        assert!(!out.contains("2 dismissed"), "stale id adds nothing: {out}");
+    }
+
+    #[test]
+    fn stale_ids_do_not_override_the_already_installed_empty_state() {
+        let mut c = SetupContent::new();
+        c.seed_dismissed(HashSet::from([
+            "setup.suggest.rust.rust-sccache".to_string()
+        ]));
+        c.set_available(true);
+        c.set_offers(SetupOffers {
+            bundles: Vec::new(),
+            satisfied: vec!["rust-sccache", "python-uv"],
+        });
+        let out = render_to_string(&mut c, 80, 20);
+        assert!(
+            out.contains("all 2 suggested tools are already installed"),
+            "presence explains the empty pane, not dismissals: {out}"
+        );
+        assert!(
+            !out.contains("every suggestion is dismissed"),
+            "stale ids must not claim live dismissals: {out}"
+        );
+    }
+
+    #[test]
+    fn stale_id_still_suppresses_a_returning_row() {
+        let mut c = SetupContent::new();
+        c.seed_dismissed(HashSet::from([
+            "setup.suggest.containers.containers-orbstack".to_string(),
+        ]));
+        c.set_available(true);
+        let mut absent = mac_offers();
+        absent.bundles.retain(|b| b.id != "containers");
+        let mut unseeded = SetupContent::new();
+        unseeded.set_available(true);
+        unseeded.set_offers(absent.clone());
+        c.set_offers(absent);
+        assert_eq!(
+            c.suggestion_count(),
+            unseeded.suggestion_count(),
+            "while the row is absent the stale id filters nothing"
+        );
+
+        c.set_offers(mac_offers());
+        for pos in 0..c.visible_rows().len() {
+            assert_ne!(
+                c.row_at(pos).expect("row").id,
+                "containers-orbstack",
+                "the persisted dismissal suppresses the returning row"
+            );
+        }
+        let out = render_to_string(&mut c, 120, 100);
+        assert!(
+            out.contains("1 dismissed"),
+            "the returned row counts as dismissed again: {out}"
+        );
+    }
+
+    #[test]
+    fn dismissed_save_keeps_stale_ids_for_future_rows() {
+        let mut c = SetupContent::new();
+        c.seed_dismissed(HashSet::from(
+            ["setup.suggest.ghost.ghost-tool".to_string()],
+        ));
+        c.set_available(true);
+        c.set_offers(mac_offers());
+        select(&mut c, "rust-sccache");
+        c.handle_key(KeyCode::Char('x'));
+        let request = c
+            .take_persist_request()
+            .expect("a live dismissal queues a save");
+        assert!(
+            request.contains("setup.suggest.ghost.ghost-tool"),
+            "the save stays faithful: stale ids persist for catalogue growth: {request:?}"
+        );
+        assert!(
+            request.contains("setup.suggest.rust.rust-sccache"),
+            "the live dismissal persists: {request:?}"
         );
     }
 
