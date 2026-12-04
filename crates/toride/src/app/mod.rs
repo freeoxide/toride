@@ -3,6 +3,7 @@
 mod input;
 mod render;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -121,10 +122,11 @@ enum RevertScheduling {
     Defer,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PersistOp {
     Theme(Theme),
     Animations(AnimPref),
+    Dismissed(HashSet<String>),
 }
 
 impl PersistOp {
@@ -132,17 +134,22 @@ impl PersistOp {
         match self {
             PersistOp::Theme(theme) => persistence::save_theme(theme),
             PersistOp::Animations(pref) => persistence::save_animations(pref),
+            PersistOp::Dismissed(ids) => persistence::save_dismissed(&ids),
         }
     }
 }
 
 impl App {
-    /// Create a new application starting at the welcome screen.
+    /// Create a new application starting at the welcome screen, restoring
+    /// persisted preferences (theme, animations, setup dismissals).
     #[must_use]
     pub fn new() -> Self {
         let active_theme = persistence::load_theme();
         let (anim_pref, reduced_motion) = Self::resolve_motion();
-        Self::new_with_motion(active_theme, anim_pref, reduced_motion)
+        let mut app = Self::new_with_motion(active_theme, anim_pref, reduced_motion);
+        app.dashboard
+            .set_dismissed_setup(persistence::load_dismissed());
+        app
     }
 
     #[must_use]
@@ -494,6 +501,14 @@ impl App {
         }
     }
 
+    /// Move the setup pane's queued dismissal-save request, if any, into
+    /// `pending_persist` so the event loop's fire-and-forget save picks it up.
+    fn drain_dismissed_persist(&mut self) {
+        if let Some(ids) = self.dashboard.take_dismissed_persist() {
+            self.pending_persist = Some(PersistOp::Dismissed(ids));
+        }
+    }
+
     fn flush_ssh_ops(&mut self) -> bool {
         if !matches!(self.nav.current(), Screen::Dashboard) {
             return false;
@@ -647,6 +662,7 @@ impl App {
                     };
                     self.flush_ssh_ops();
                     self.flush_write_ops();
+                    self.drain_dismissed_persist();
                     if let Some(action) = action {
                         self.update(action);
                         self.needs_redraw = true;
@@ -947,6 +963,7 @@ fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::time::Duration;
 
     use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
@@ -1065,6 +1082,38 @@ mod tests {
             Some(PersistOp::Theme(app.active_theme)),
             "deferred write must match the newly active theme"
         );
+    }
+
+    #[test]
+    fn new_for_test_has_no_queued_dismissal_request() {
+        let mut app = App::new_for_test(AnimPref::Off, true);
+        assert!(
+            app.dashboard.take_dismissed_persist().is_none(),
+            "a fresh app must not queue a dismissal save"
+        );
+        assert!(app.pending_persist.is_none());
+    }
+
+    #[test]
+    fn dismissed_request_drains_into_pending_persist() {
+        let mut app = App::new_for_test(AnimPref::Off, true);
+        let ids: HashSet<String> = ["setup.suggest.rust.rust-sccache".to_string()].into();
+        app.dashboard.test_queue_dismissed_request(ids.clone());
+
+        app.drain_dismissed_persist();
+        assert_eq!(
+            app.pending_persist,
+            Some(PersistOp::Dismissed(ids)),
+            "the drained request must become the pending persistence write"
+        );
+        assert!(
+            app.dashboard.take_dismissed_persist().is_none(),
+            "the request is consumed by the drain"
+        );
+
+        // A later drain with nothing queued must not clobber the pending op.
+        app.drain_dismissed_persist();
+        assert!(app.pending_persist.is_some(), "pending write survives");
     }
 
     #[test]

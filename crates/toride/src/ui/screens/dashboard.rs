@@ -1,6 +1,7 @@
 //! The dashboard home screen: sidebar navigation over the read-only content
 //! sections plus live system status panels.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -726,6 +727,22 @@ impl DashboardScreen {
     /// it; unknown tags are ignored.
     pub fn setup_op_finished(&mut self, tag: &str, ok: bool) {
         self.setup_content.set_row_outcome(tag, ok);
+    }
+
+    /// Seed the Setup panel with dismissal ids restored from the persisted
+    /// config (loaded by the app layer); merging never queues a save.
+    pub fn set_dismissed_setup(&mut self, ids: HashSet<String>) {
+        self.setup_content.seed_dismissed(ids);
+    }
+
+    /// Drain the Setup panel's queued dismissal-save request, if any.
+    pub fn take_dismissed_persist(&mut self) -> Option<HashSet<String>> {
+        self.setup_content.take_persist_request()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_queue_dismissed_request(&mut self, ids: HashSet<String>) {
+        self.setup_content.queue_persist_request_for_test(ids);
     }
 
     /// Show the write-op toast on the footer line for 5s.
@@ -3467,6 +3484,55 @@ mod tests {
             s.data.sidebar[idx].badge,
             Some((before - 1).to_string()),
             "badge tracks the session dismissal"
+        );
+    }
+
+    #[test]
+    fn setup_dismissal_queues_a_persist_request_the_dashboard_drains() {
+        let mut s = DashboardScreen::new();
+        s.set_setup_offers(&std::sync::Arc::new(mac_setup_bundle()));
+        let idx = setup_sidebar_idx(&s);
+        s.active = idx;
+        s.handle_key(KeyCode::Tab);
+        assert!(s.handle_key(KeyCode::Char('x')).is_none());
+
+        let taken = s
+            .take_dismissed_persist()
+            .expect("a dismissal must queue a persistence request");
+        assert!(
+            taken.contains("setup.suggest.rust.rust-sccache"),
+            "the dismissed default pick is in the request: {taken:?}"
+        );
+        assert!(
+            s.take_dismissed_persist().is_none(),
+            "the request drains exactly once"
+        );
+    }
+
+    #[test]
+    fn seeded_dismissals_reach_the_setup_panel_without_queueing_a_save() {
+        let mut seeded = DashboardScreen::new();
+        seeded.set_dismissed_setup(HashSet::from([
+            "setup.suggest.rust.rust-sccache".to_string()
+        ]));
+        seeded.set_setup_offers(&std::sync::Arc::new(mac_setup_bundle()));
+
+        let mut unseeded = DashboardScreen::new();
+        unseeded.set_setup_offers(&std::sync::Arc::new(mac_setup_bundle()));
+
+        assert_eq!(
+            seeded.setup_content.suggestion_count(),
+            unseeded.setup_content.suggestion_count() - 1,
+            "the seeded id suppresses exactly its own row"
+        );
+        assert_eq!(
+            seeded.setup_content.findings_count(),
+            unseeded.setup_content.findings_count() - 1,
+            "the seeded id suppresses exactly its own finding"
+        );
+        assert!(
+            seeded.take_dismissed_persist().is_none(),
+            "seeding must never queue a save"
         );
     }
 }

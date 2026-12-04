@@ -104,8 +104,10 @@ pub(crate) fn suggest_id(bundle_id: &str, rec: &Recommendation) -> String {
 
 /// Setup suggestions content rendered inside the dashboard content area.
 ///
-/// Offers arrive via [`SetupContent::set_offers`]; consent verdicts and
-/// dismissals are session-scoped UI state. Approving a row queues a
+/// Offers arrive via [`SetupContent::set_offers`]; consent verdicts are
+/// session-scoped UI state, while dismissals persist across restarts (restored
+/// via [`SetupContent::seed_dismissed`], saved by the app layer through the
+/// [`SetupContent::take_persist_request`] drain). Approving a row queues a
 /// [`crate::write_ops::WriteOp::SetupRow`] that the app loop executes off
 /// the UI thread; outcomes land back via
 /// [`SetupContent::set_row_outcome`].
@@ -120,11 +122,16 @@ pub struct SetupContent {
     offers: Option<SetupOffers>,
     /// Info-level suggestion findings (`setup.suggest.*` ids).
     findings: Vec<FindingEntry>,
-    /// Suggestion ids dismissed this session, keyed by the namespaced
+    /// Suggestion ids dismissed this session or restored from the persisted
+    /// config ([`SetupContent::seed_dismissed`]), keyed by the namespaced
     /// [`suggest_id`] form (`setup.suggest.<bundle>.<rec>`) so the same set
-    /// filters offered rows and the findings feed; they re-enter nothing
-    /// until restart and survive offer refreshes.
+    /// filters offered rows and the findings feed; they survive offer
+    /// refreshes and restarts.
     dismissed: HashSet<String>,
+    /// Full-set snapshot queued by [`SetupContent::dismiss_selected`] and
+    /// drained once via [`SetupContent::take_persist_request`] for the app
+    /// layer's fire-and-forget config save. Seeding never queues one.
+    persist_request: Option<HashSet<String>>,
     /// In-session consent verdict per recommendation id.
     consent: std::collections::HashMap<&'static str, Consent>,
     /// Rows whose install intent passed the consent gate this session.
@@ -168,6 +175,7 @@ impl SetupContent {
             offers: None,
             findings: Vec::new(),
             dismissed: HashSet::new(),
+            persist_request: None,
             consent: std::collections::HashMap::new(),
             approved: Vec::new(),
             pending_ops: Vec::new(),
@@ -227,6 +235,25 @@ impl SetupContent {
     /// Replace the suggestion findings list.
     pub fn set_findings(&mut self, findings: Vec<FindingEntry>) {
         self.findings = findings;
+    }
+
+    /// Merge dismissal ids restored from the persisted config (loaded by the
+    /// app layer) into the session set. Seeding never queues a save request.
+    pub fn seed_dismissed(&mut self, ids: HashSet<String>) {
+        self.dismissed.extend(ids);
+        let rows = self.visible_rows().len();
+        self.sel = self.sel.min(rows.saturating_sub(1));
+    }
+
+    /// Drain the persistence request queued by the last dismissal: the full
+    /// dismissed set, handed to `PersistOp::Dismissed` by the app layer.
+    pub fn take_persist_request(&mut self) -> Option<HashSet<String>> {
+        std::mem::take(&mut self.persist_request)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_persist_request_for_test(&mut self, ids: HashSet<String>) {
+        self.persist_request = Some(ids);
     }
 
     // ── Reads (tests + phase-4 wiring) ───────────────────────────────────────
@@ -456,6 +483,7 @@ impl SetupContent {
         };
         let key = suggest_id(bundle.id, rec);
         self.dismissed.insert(key);
+        self.persist_request = Some(self.dismissed.clone());
         let rows = self.visible_rows().len();
         self.sel = self.sel.min(rows.saturating_sub(1));
     }
@@ -589,7 +617,7 @@ impl SetupContent {
         let dismissed = self.dismissed.len();
         if dismissed > 0 {
             lines.push(Line::from(Span::styled(
-                format!("{dismissed} dismissed this session"),
+                format!("{dismissed} dismissed"),
                 Style::new().fg(p.text_muted),
             )));
         }
@@ -630,7 +658,7 @@ impl SetupContent {
                 )
             }
         } else {
-            "every suggestion is dismissed this session".to_string()
+            "every suggestion is dismissed".to_string()
         }
     }
 
@@ -1109,6 +1137,78 @@ mod tests {
     }
 
     #[test]
+    fn seeded_ids_filter_rows_and_findings_after_seeding() {
+        let mut c = SetupContent::new();
+        c.seed_dismissed(HashSet::from([
+            "setup.suggest.containers.containers-orbstack".to_string(),
+        ]));
+        c.set_available(true);
+        c.set_offers(mac_offers());
+
+        let unseeded = populated();
+        assert_eq!(
+            c.suggestion_count(),
+            unseeded.suggestion_count() - 1,
+            "the seeded id suppresses exactly its own row"
+        );
+        for pos in 0..c.visible_rows().len() {
+            assert_ne!(c.row_at(pos).expect("row").id, "containers-orbstack");
+        }
+
+        c.set_findings(sample_findings());
+        assert_eq!(
+            c.findings_count(),
+            1,
+            "the seeded id's own finding must not count"
+        );
+    }
+
+    #[test]
+    fn seeding_never_queues_a_persist_request() {
+        let mut c = SetupContent::new();
+        c.seed_dismissed(HashSet::from(["setup.suggest.a.b".to_string()]));
+        assert!(
+            c.take_persist_request().is_none(),
+            "a restored set came from the config; saving it back is pointless"
+        );
+    }
+
+    #[test]
+    fn dismiss_selected_queues_the_full_set_drained_once() {
+        let mut c = populated();
+        select(&mut c, "containers-orbstack");
+        assert!(c.handle_key(KeyCode::Char('x')).is_none());
+
+        let request = c
+            .take_persist_request()
+            .expect("a dismissal must queue a persistence request");
+        assert!(
+            request.contains("setup.suggest.containers.containers-orbstack"),
+            "the request carries the namespaced id: {request:?}"
+        );
+        assert!(
+            request.iter().all(|id| id.starts_with("setup.suggest.")),
+            "the request is the full session set, namespaced ids only: {request:?}"
+        );
+        assert!(
+            c.take_persist_request().is_none(),
+            "the request drains exactly once"
+        );
+
+        // A second dismissal queues a fresh request holding both ids.
+        select(&mut c, "rust-sccache");
+        c.handle_key(KeyCode::Char('x'));
+        let request = c
+            .take_persist_request()
+            .expect("the second dismissal queues again");
+        assert!(
+            request.contains("setup.suggest.rust.rust-sccache")
+                && request.contains("setup.suggest.containers.containers-orbstack"),
+            "later dismissals carry the accumulated set: {request:?}"
+        );
+    }
+
+    #[test]
     fn esc_from_list_returns_back() {
         let mut c = populated();
         assert_eq!(c.handle_key(KeyCode::Esc), Some(Action::Back));
@@ -1137,7 +1237,7 @@ mod tests {
         select(&mut c, "containers-orbstack");
         c.handle_key(KeyCode::Char('x'));
         let out = render_to_string(&mut c, 120, 100);
-        assert!(out.contains("dismissed this session"), "marker: {out}");
+        assert!(out.contains("1 dismissed"), "marker: {out}");
         assert!(!out.contains("OrbStack"), "row must vanish: {out}");
     }
 
@@ -1359,7 +1459,7 @@ mod tests {
         }
         let out = render_to_string(&mut all_dismissed, 80, 20);
         assert!(
-            out.contains("every suggestion is dismissed this session"),
+            out.contains("every suggestion is dismissed"),
             "all-dismissed empty state: {out}"
         );
     }
