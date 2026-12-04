@@ -1437,7 +1437,7 @@ mod tests {
         swapped[0].comment = Some("toride:tpl:other:0".into());
         c.set_rules(swapped);
 
-        c.handle_key(KeyCode::Enter);
+        c.handle_key(KeyCode::Char('y'));
         match c.drain_write_ops().first() {
             Some(crate::write_ops::WriteOp::FirewallDeleteRules { comments, .. }) => {
                 assert_eq!(comments, &["toride:tpl:web-base:0".to_string()]);

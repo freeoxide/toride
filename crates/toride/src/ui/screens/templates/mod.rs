@@ -1195,7 +1195,7 @@ mod tests {
         // The collector refresh reverses the list under the open modal.
         c.set_user_templates(vec![ut_entry("beta"), ut_entry("alpha")]);
 
-        c.handle_key(KeyCode::Enter);
+        c.handle_key(KeyCode::Char('y'));
         match c.drain_write_ops().first() {
             Some(crate::write_ops::WriteOp::TemplateApply { template }) => {
                 assert_eq!(template.id, "alpha");
@@ -1215,7 +1215,7 @@ mod tests {
 
         c.set_user_templates(vec![ut_entry("beta")]);
 
-        c.handle_key(KeyCode::Enter);
+        c.handle_key(KeyCode::Char('y'));
         assert!(c.confirm.is_none());
         assert!(c.drain_write_ops().is_empty(), "no target, no op");
     }
