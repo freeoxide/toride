@@ -324,10 +324,14 @@ impl TemplatesContent {
             return;
         };
         let message = match kind {
-            UtKind::Apply => format!(
-                "apply template '{}'? installs packages, changes firewall, writes files",
-                template.id
-            ),
+            UtKind::Apply => {
+                let mut message = format!("apply template '{}'?", template.id);
+                if !template.sshd.is_empty() {
+                    message.push_str(" edits /etc/ssh/sshd_config (privileged)");
+                }
+                message.push_str(", installs packages, changes firewall, writes files");
+                message
+            }
             UtKind::Rollback => {
                 format!(
                     "roll back template '{}'? deletes its rules, undoes services",
@@ -336,7 +340,7 @@ impl TemplatesContent {
             }
         };
         self.confirm = Some((
-            ConfirmModal::new(message),
+            ConfirmModal::new(message.clone()).dimensions(confirm_width(&message), 7),
             UtAction {
                 kind,
                 template_id: template.id.clone(),
@@ -599,6 +603,12 @@ impl TemplatesContent {
                 Style::new().fg(p.text),
             )));
         }
+        for step in &preview.sshd {
+            lines.push(Line::from(Span::styled(
+                truncate_str(&format!("sshd: {step}"), 110),
+                Style::new().fg(p.text),
+            )));
+        }
         for file in &preview.files {
             lines.push(Line::from(Span::styled(
                 format!("write {} (skip if exists)", file.path),
@@ -847,10 +857,19 @@ fn difficulty_style(difficulty: &str, p: Palette) -> (ratatui::style::Color, &st
     }
 }
 
+/// Confirm-modal width fitting the whole message on one line (the widget
+/// renders a single message row and clips the rest); clamped so long ids
+/// cannot exceed the pane. Modal clamps to the terminal at render time.
+fn confirm_width(message: &str) -> u16 {
+    let needed = u16::try_from(message.chars().count()).unwrap_or(u16::MAX);
+    needed.saturating_add(4).clamp(44, 120)
+}
+
 /// Number of populated step groups on a template (for the list column).
 fn count_step_groups(template: &crate::user_templates::UserTemplate) -> usize {
     usize::from(!template.packages.is_empty())
         + usize::from(!(template.rules.is_empty() && template.presets.is_empty()))
+        + usize::from(!template.sshd.is_empty())
         + usize::from(!template.files.is_empty())
         + usize::from(!template.services.is_empty())
         + usize::from(!template.manual.is_empty())
@@ -1199,6 +1218,66 @@ mod tests {
         c.handle_key(KeyCode::Enter);
         assert!(c.confirm.is_none());
         assert!(c.drain_write_ops().is_empty(), "no target, no op");
+    }
+
+    // ── [[sshd]] steps in the user-templates pane ───────────────────────────
+
+    fn ut_entry_with_sshd(id: &str) -> UserTemplateEntry {
+        let text = format!(
+            "template = \"1\"\nid = \"{id}\"\nname = \"n\"\n[[sshd]]\ndirective = \"PasswordAuthentication\"\nvalue = \"no\"\n"
+        );
+        UserTemplateEntry {
+            path: format!("{id}.toml"),
+            result: crate::user_templates::parse_template(std::path::Path::new("t.toml"), &text),
+            preview: None,
+            needs_live_ranges: false,
+        }
+    }
+
+    #[test]
+    fn step_group_count_includes_sshd_steps() {
+        let template = ut_entry_with_sshd("hardened").result.unwrap();
+        assert_eq!(count_step_groups(&template), 1);
+        assert_eq!(count_step_groups(&ut_entry("plain").result.unwrap()), 1);
+    }
+
+    #[test]
+    fn apply_confirm_names_sshd_config_for_sshd_templates() {
+        let mut c = TemplatesContent::new();
+        c.set_available(true);
+        c.pane = TemplatesPane::UserTemplates;
+        c.set_user_templates(vec![ut_entry_with_sshd("hardened")]);
+        c.handle_key(KeyCode::Char('a'));
+        assert!(c.confirm.is_some());
+        let out = render_to_string(&mut c, 140, 30);
+        assert!(
+            out.contains("edits /etc/ssh/sshd_config"),
+            "the apply confirm must disclose the privileged sshd edit: {out}"
+        );
+    }
+
+    #[test]
+    fn user_detail_renders_sshd_preview_lines() {
+        let mut c = TemplatesContent::new();
+        c.set_available(true);
+        c.pane = TemplatesPane::UserTemplates;
+        let mut entry = ut_entry_with_sshd("hardened");
+        entry.preview = Some(crate::user_templates::TemplatePreview {
+            packages: Vec::new(),
+            firewall: Vec::new(),
+            sshd: vec!["set PasswordAuthentication = \"no\"".to_string()],
+            files: Vec::new(),
+            services: Vec::new(),
+            manual: Vec::new(),
+            warnings: Vec::new(),
+        });
+        c.set_user_templates(vec![entry]);
+        c.handle_key(KeyCode::Enter);
+        let out = render_to_string(&mut c, 100, 30);
+        assert!(
+            out.contains("sshd: set PasswordAuthentication = \"no\""),
+            "detail must show the exact directive change: {out}"
+        );
     }
 
     // ── Full-screen insta snapshots ─────────────────────────────────────────

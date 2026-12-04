@@ -39,6 +39,8 @@ pub struct TemplatePreview {
     pub packages: Vec<PackagePreview>,
     /// Full ufw command lines (template rules plus preset rules).
     pub firewall: Vec<String>,
+    /// `sshd_config` directive writes, as `set <Directive> = "<value>"`.
+    pub sshd: Vec<String>,
     /// Files that would be created.
     pub files: Vec<FilePreview>,
     /// Human descriptions of the systemd actions.
@@ -98,6 +100,20 @@ pub fn preview(
         .map(|(_, spec)| format!("ufw {}", render_rule_args(spec).join(" ")))
         .collect();
 
+    if !template.sshd.is_empty() {
+        warnings.push(
+            "edits /etc/ssh/sshd_config: privileged like firewall steps \
+             (installed with sudo -n when not root), validated with sshd -t and \
+             backed up first; a rollback does NOT undo sshd changes"
+                .to_string(),
+        );
+    }
+    let sshd = template
+        .sshd
+        .iter()
+        .map(|step| step.description())
+        .collect();
+
     let files = template
         .files
         .iter()
@@ -123,6 +139,7 @@ pub fn preview(
     Ok(TemplatePreview {
         packages,
         firewall,
+        sshd,
         files,
         services,
         manual: template.manual.clone(),

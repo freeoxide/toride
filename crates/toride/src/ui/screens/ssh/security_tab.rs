@@ -1,16 +1,21 @@
 //! Security Overview sub-tab for the SSH management screen.
 //!
 //! A scrollable dashboard (security grade, server config checks, auth methods,
-//! access summary, known hosts, warnings) plus an **interactive SSH USERS
-//! list**. Each system user can be opened into a detail modal where their login
-//! access can be toggled via `AllowUsers`/`DenyUsers` in `/etc/ssh/sshd_config`.
+//! an SSH HARDENING panel with per-directive toggles, access summary, known
+//! hosts, warnings) plus an **interactive SSH USERS list**. Each system user
+//! can be opened into a detail modal where their login access can be toggled
+//! via `AllowUsers`/`DenyUsers` in `/etc/ssh/sshd_config`.
 //!
 //! Navigation:
 //! - `j/k` or `↑/↓` move the SSH USERS selection (when users exist) and the
 //!   view auto-scrolls to keep the selection visible. When there are no users
 //!   (e.g. no readable `sshd_config`), the same keys scroll the dashboard.
 //! - Mouse wheel scrolls the dashboard freely; clicking a user selects it and
-//!   opens its detail modal.
+//!   opens its detail modal; clicking an SSH HARDENING row opens its confirm.
+//! - `p`/`l`/`u`/`x`/`f`/`m` toggle a hardening directive (confirm): each
+//!   press proposes the next value in that directive's cycle. Writes are
+//!   applied optimistically in memory and forwarded to the app's SSH op
+//!   pipeline; a failed write reverts through the standard SSH data refresh.
 //! - In the detail modal: `a` allow login, `d` deny (confirm), `r` reset
 //!   (confirm), `Esc` close. Writes are applied optimistically in memory and
 //!   forwarded to the app's SSH op pipeline.
@@ -23,10 +28,11 @@ use ratatui::{
     text::{Line, Span},
     widgets::Paragraph,
 };
+use toride_ssh::config::sshd::{PermitRootLogin, YesNo};
 
 use super::DiagnosticEntry;
 use crate::action::Action;
-use crate::ssh_data::{SshOp, SshSecurityData};
+use crate::ssh_data::{SshOp, SshSecurityData, SshdSetting};
 use crate::ui::responsive::truncate_str;
 use crate::ui::theme::Palette;
 use crate::ui::widgets::{
@@ -50,6 +56,220 @@ enum UserAction {
     ResetAccess,
 }
 
+/// One toggleable hardening directive row in the SSH HARDENING panel. Each
+/// press proposes the next value in the directive's cycle (most-permissive →
+/// least-permissive, wrapping).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectiveKey {
+    PasswordAuth,
+    RootLogin,
+    PubkeyAuth,
+    X11Forwarding,
+    TcpForwarding,
+    MaxAuthTries,
+}
+
+impl DirectiveKey {
+    const ALL: [Self; 6] = [
+        Self::PasswordAuth,
+        Self::RootLogin,
+        Self::PubkeyAuth,
+        Self::X11Forwarding,
+        Self::TcpForwarding,
+        Self::MaxAuthTries,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::PasswordAuth => "Password authentication",
+            Self::RootLogin => "Root login",
+            Self::PubkeyAuth => "Public key auth",
+            Self::X11Forwarding => "X11 forwarding",
+            Self::TcpForwarding => "TCP forwarding",
+            Self::MaxAuthTries => "Max auth attempts",
+        }
+    }
+
+    fn hotkey(self) -> char {
+        match self {
+            Self::PasswordAuth => 'p',
+            Self::RootLogin => 'l',
+            Self::PubkeyAuth => 'u',
+            Self::X11Forwarding => 'x',
+            Self::TcpForwarding => 'f',
+            Self::MaxAuthTries => 'm',
+        }
+    }
+
+    fn from_hotkey(c: char) -> Option<Self> {
+        Self::ALL.iter().copied().find(|key| key.hotkey() == c)
+    }
+
+    fn config_key(self) -> &'static str {
+        match self {
+            Self::PasswordAuth => "passwordauthentication",
+            Self::RootLogin => "permitrootlogin",
+            Self::PubkeyAuth => "pubkeyauthentication",
+            Self::X11Forwarding => "x11forwarding",
+            Self::TcpForwarding => "allowtcpforwarding",
+            Self::MaxAuthTries => "maxauthtries",
+        }
+    }
+
+    /// Raw current config value; `None` when unset (the OpenSSH default
+    /// applies).
+    fn current_raw(self, data: &SshSecurityData) -> Option<&str> {
+        data.sshd_config.get(self.config_key()).map(String::as_str)
+    }
+
+    /// Display value, naming the OpenSSH default when unset.
+    fn display_value(self, data: &SshSecurityData) -> String {
+        match self.current_raw(data) {
+            Some(value) => value.to_owned(),
+            None => match self {
+                Self::PasswordAuth | Self::PubkeyAuth | Self::TcpForwarding => "yes (default)",
+                Self::RootLogin => "prohibit-password (default)",
+                Self::X11Forwarding => "no (default)",
+                Self::MaxAuthTries => "6 (default)",
+            }
+            .to_owned(),
+        }
+    }
+
+    /// The value the next toggle press would write (defaults applied when the
+    /// directive is unset or unparsable).
+    fn propose(self, data: &SshSecurityData) -> SshdSetting {
+        match self {
+            Self::PasswordAuth => {
+                let current = self
+                    .current_raw(data)
+                    .and_then(YesNo::from_sshd_value)
+                    .unwrap_or(YesNo::Yes);
+                SshdSetting::PasswordAuthentication(flip(current))
+            }
+            Self::PubkeyAuth => {
+                let current = self
+                    .current_raw(data)
+                    .and_then(YesNo::from_sshd_value)
+                    .unwrap_or(YesNo::Yes);
+                SshdSetting::PubkeyAuthentication(flip(current))
+            }
+            Self::X11Forwarding => {
+                let current = self
+                    .current_raw(data)
+                    .and_then(YesNo::from_sshd_value)
+                    .unwrap_or(YesNo::No);
+                SshdSetting::X11Forwarding(flip(current))
+            }
+            Self::TcpForwarding => {
+                let current = self
+                    .current_raw(data)
+                    .and_then(YesNo::from_sshd_value)
+                    .unwrap_or(YesNo::Yes);
+                SshdSetting::AllowTcpForwarding(flip(current))
+            }
+            Self::RootLogin => {
+                const CYCLE: [PermitRootLogin; 3] = [
+                    PermitRootLogin::Yes,
+                    PermitRootLogin::ProhibitPassword,
+                    PermitRootLogin::No,
+                ];
+                let current = self
+                    .current_raw(data)
+                    .and_then(PermitRootLogin::from_sshd_value)
+                    .unwrap_or(PermitRootLogin::ProhibitPassword);
+                let idx = CYCLE.iter().position(|v| *v == current).unwrap_or(0);
+                SshdSetting::PermitRootLogin(CYCLE[(idx + 1) % CYCLE.len()])
+            }
+            Self::MaxAuthTries => {
+                const CYCLE: [u32; 4] = [1, 3, 6, 10];
+                let current = self
+                    .current_raw(data)
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .unwrap_or(6);
+                let next = CYCLE
+                    .iter()
+                    .find(|&&v| v > current)
+                    .copied()
+                    .unwrap_or(CYCLE[0]);
+                SshdSetting::MaxAuthTries(next)
+            }
+        }
+    }
+
+    /// Hardening posture of the effective value (explicit or OpenSSH default)
+    /// as (glyph, color), mirroring the SERVER CONFIG checks' pass semantics.
+    fn posture(self, data: &SshSecurityData, p: Palette) -> (&'static str, Color) {
+        match self {
+            Self::PasswordAuth | Self::TcpForwarding => yes_no_posture(
+                self.current_raw(data).and_then(YesNo::from_sshd_value),
+                YesNo::Yes,
+                YesNo::No,
+                p,
+            ),
+            Self::PubkeyAuth => yes_no_posture(
+                self.current_raw(data).and_then(YesNo::from_sshd_value),
+                YesNo::Yes,
+                YesNo::Yes,
+                p,
+            ),
+            Self::X11Forwarding => yes_no_posture(
+                self.current_raw(data).and_then(YesNo::from_sshd_value),
+                YesNo::No,
+                YesNo::No,
+                p,
+            ),
+            Self::RootLogin => match self
+                .current_raw(data)
+                .and_then(PermitRootLogin::from_sshd_value)
+            {
+                Some(PermitRootLogin::No) => ("✓", p.ok),
+                Some(PermitRootLogin::ProhibitPassword) => ("~", p.info),
+                _ => ("✗", p.warn),
+            },
+            Self::MaxAuthTries => match self
+                .current_raw(data)
+                .and_then(|v| v.trim().parse::<u32>().ok())
+            {
+                Some(n) if n <= 10 => ("✓", p.ok),
+                Some(_) => ("✗", p.warn),
+                None => ("~", p.info),
+            },
+        }
+    }
+}
+
+/// Posture of a yes/no directive: the effective value (`current` or the
+/// OpenSSH `default`) compared against the `hardened` target.
+fn yes_no_posture(
+    current: Option<YesNo>,
+    default: YesNo,
+    hardened: YesNo,
+    p: Palette,
+) -> (&'static str, Color) {
+    if current.unwrap_or(default) == hardened {
+        ("✓", p.ok)
+    } else {
+        ("✗", p.warn)
+    }
+}
+
+fn flip(value: YesNo) -> YesNo {
+    match value {
+        YesNo::Yes => YesNo::No,
+        YesNo::No => YesNo::Yes,
+    }
+}
+
+/// The action awaiting confirmation in the confirm modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingAction {
+    /// A user access action from the detail modal.
+    User(UserAction),
+    /// A hardening directive write from the SSH HARDENING panel.
+    Directive(SshdSetting),
+}
+
 // ── SecurityTab ────────────────────────────────────────────────────────────────
 
 /// State for the Security Overview sub-tab.
@@ -66,6 +286,9 @@ pub struct SecurityTab {
     user_row_line_indices: Vec<usize>,
     /// Hitbox rects for SSH USERS rows (rebuilt each frame).
     row_hitboxes: Vec<Rect>,
+    /// Hitbox rects for SSH HARDENING rows with their directive (rebuilt
+    /// each frame).
+    directive_hitboxes: Vec<(Rect, DirectiveKey)>,
     /// Index of the currently selected SSH user (into `data.system_users`).
     selected_user: usize,
     /// Which row is hovered by the mouse (user-list index).
@@ -79,10 +302,11 @@ pub struct SecurityTab {
     /// Interactive detail modal (display-only; action keys are intercepted in
     /// `handle_key` so `a`/`d`/`r`/`Esc` get direct handling).
     detail_modal: InteractiveModal<UserAction>,
-    /// Confirm modal for destructive actions (deny / reset).
+    /// Confirm modal for destructive actions (deny / reset) and hardening
+    /// directive writes.
     confirm: ConfirmModal,
-    /// Which destructive action is awaiting confirmation, if any.
-    pending_confirm: Option<UserAction>,
+    /// Which action is awaiting confirmation, if any.
+    pending_confirm: Option<PendingAction>,
     /// Pending write operations to forward to `SshContent`.
     pending_ops: Vec<SshOp>,
 }
@@ -97,6 +321,7 @@ impl SecurityTab {
             content_height: 0,
             user_row_line_indices: Vec::new(),
             row_hitboxes: Vec::new(),
+            directive_hitboxes: Vec::new(),
             selected_user: 0,
             hovered_row: None,
             detail_user: None,
@@ -297,8 +522,68 @@ impl SecurityTab {
                 self.confirm = ConfirmModal::new(format!(
                     "{verb} \"{username}\"?\nThis edits /etc/ssh/sshd_config."
                 ));
-                self.pending_confirm = Some(action);
+                self.pending_confirm = Some(PendingAction::User(action));
             }
+        }
+    }
+
+    /// Open the confirm modal for a hardening directive toggle, proposing the
+    /// next value in the directive's cycle. No-op without usable
+    /// `sshd_config` data.
+    fn trigger_directive(&mut self, key: DirectiveKey) {
+        let Some(setting) = self.data.as_ref().map(|d| key.propose(d)) else {
+            return;
+        };
+        self.confirm = ConfirmModal::new(format!(
+            "Set {} to \"{}\"?\nThis edits /etc/ssh/sshd_config.",
+            setting.sshd_name(),
+            setting.sshd_value_text()
+        ));
+        self.pending_confirm = Some(PendingAction::Directive(setting));
+    }
+
+    /// Apply a (confirmed) hardening toggle: mirror `SshdSetDirective`'s
+    /// edit optimistically and queue the op; a failed write reverts through
+    /// the standard SSH data refresh.
+    fn apply_directive(&mut self, setting: SshdSetting) {
+        let Some(data) = self.data.as_mut() else {
+            return;
+        };
+        let value = setting.sshd_value_text();
+        let access = &mut data.access_info;
+        match setting {
+            SshdSetting::PasswordAuthentication(v) => {
+                access.password_auth = v == YesNo::Yes;
+                data.sshd_config
+                    .insert("passwordauthentication".into(), value);
+            }
+            SshdSetting::PermitRootLogin(v) => {
+                v.as_sshd_value().clone_into(&mut access.permit_root_login);
+                data.sshd_config.insert("permitrootlogin".into(), value);
+            }
+            SshdSetting::PubkeyAuthentication(v) => {
+                access.pubkey_auth = v == YesNo::Yes;
+                data.sshd_config
+                    .insert("pubkeyauthentication".into(), value);
+            }
+            SshdSetting::X11Forwarding(_) => {
+                data.sshd_config.insert("x11forwarding".into(), value);
+            }
+            SshdSetting::AllowTcpForwarding(_) => {
+                data.sshd_config.insert("allowtcpforwarding".into(), value);
+            }
+            SshdSetting::MaxAuthTries(_) => {
+                data.sshd_config.insert("maxauthtries".into(), value);
+            }
+        }
+        self.pending_ops.push(SshOp::SshdSetDirective { setting });
+    }
+
+    /// Run the action the confirm modal approved.
+    fn dispatch_confirmed(&mut self, action: PendingAction) {
+        match action {
+            PendingAction::User(user_action) => self.apply_action(user_action),
+            PendingAction::Directive(setting) => self.apply_directive(setting),
         }
     }
 }
@@ -325,7 +610,7 @@ impl SshTab for SecurityTab {
                 match result {
                     ConfirmResult::Confirmed => {
                         if let Some(action) = self.pending_confirm.take() {
-                            self.apply_action(action);
+                            self.dispatch_confirmed(action);
                         }
                     }
                     ConfirmResult::Cancelled => {
@@ -385,6 +670,14 @@ impl SshTab for SecurityTab {
                 self.open_detail();
                 None
             }
+            KeyCode::Char(c) => {
+                if let Some(key) = DirectiveKey::from_hotkey(c)
+                    && self.data.as_ref().is_some_and(|d| d.access_info.available)
+                {
+                    self.trigger_directive(key);
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -398,7 +691,7 @@ impl SshTab for SecurityTab {
                 match result {
                     ConfirmResult::Confirmed => {
                         if let Some(action) = self.pending_confirm.take() {
-                            self.apply_action(action);
+                            self.dispatch_confirmed(action);
                         }
                     }
                     ConfirmResult::Cancelled => {
@@ -422,6 +715,20 @@ impl SshTab for SecurityTab {
                 self.hovered_row = self.row_at(mouse.column, mouse.row);
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                let directive_hit = self
+                    .directive_hitboxes
+                    .iter()
+                    .find(|(rect, _)| {
+                        mouse.column >= rect.x
+                            && mouse.column < rect.right()
+                            && mouse.row >= rect.y
+                            && mouse.row < rect.bottom()
+                    })
+                    .map(|(_, key)| *key);
+                if let Some(key) = directive_hit {
+                    self.trigger_directive(key);
+                    return None;
+                }
                 if let Some(idx) = self.row_at(mouse.column, mouse.row) {
                     self.selected_user = idx;
                     if let Some(user) = self.data.as_ref().and_then(|d| d.system_users.get(idx)) {
@@ -467,9 +774,10 @@ impl SshTab for SecurityTab {
             return;
         }
 
-        // Build lines + the absolute line indices of SSH USERS rows.
+        // Build lines + the absolute line indices of SSH USERS and SSH
+        // HARDENING rows.
         let data_ref = self.data.as_ref().unwrap();
-        let (lines, user_indices) = Self::build_lines(data_ref, p, inner.width);
+        let (lines, user_indices, directive_indices) = Self::build_lines(data_ref, p, inner.width);
         self.content_height = lines.len();
         self.user_row_line_indices = user_indices;
 
@@ -484,6 +792,7 @@ impl SshTab for SecurityTab {
         let selected = self.selected_user;
         let hovered = self.hovered_row;
         let mut new_hitboxes: Vec<Rect> = Vec::new();
+        let mut new_directive_hitboxes: Vec<(Rect, DirectiveKey)> = Vec::new();
 
         for (row, line) in lines.into_iter().enumerate() {
             if row < skip {
@@ -497,6 +806,11 @@ impl SshTab for SecurityTab {
                 break;
             }
             let row_area = Rect::new(inner.x, y, inner.width, 1);
+
+            // SSH HARDENING row: track its hitbox (click opens the confirm).
+            if let Some((_, key)) = directive_indices.iter().find(|(r, _)| *r == row) {
+                new_directive_hitboxes.push((row_area, *key));
+            }
 
             // SSH USERS row: track hitbox + apply selection/hover highlight.
             if let Some(u) = self.user_row_line_indices.iter().position(|&r| r == row) {
@@ -517,6 +831,7 @@ impl SshTab for SecurityTab {
         }
 
         self.row_hitboxes = new_hitboxes;
+        self.directive_hitboxes = new_directive_hitboxes;
 
         // Render the detail modal on top. Re-resolve the tracked username to
         // its current index; if the user disappeared (handled in set_data, but
@@ -568,9 +883,10 @@ impl SecurityTab {
         data: &SshSecurityData,
         p: Palette,
         inner_width: u16,
-    ) -> (Vec<Line<'static>>, Vec<usize>) {
+    ) -> (Vec<Line<'static>>, Vec<usize>, Vec<(usize, DirectiveKey)>) {
         let mut lines = Vec::new();
         let mut user_indices: Vec<usize> = Vec::new();
+        let mut directive_indices: Vec<(usize, DirectiveKey)> = Vec::new();
         let checks = data.checks();
         let grade = data.grade();
 
@@ -684,6 +1000,28 @@ impl SecurityTab {
                         data.access_info.auth_methods.join(", "),
                         Style::new().fg(p.text_dim),
                     ),
+                ]));
+            }
+
+            // Spacer
+            lines.push(Line::raw(""));
+
+            // ── SSH HARDENING section: one toggle row per directive ───────
+            lines.push(Line::from(Span::styled(
+                "SSH HARDENING",
+                Style::new().fg(p.accent).add_modifier(Modifier::BOLD),
+            )));
+            for key in DirectiveKey::ALL {
+                let (glyph, color) = key.posture(data, p);
+                directive_indices.push((lines.len(), key));
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  [{}] ", key.hotkey()), p.key_style()),
+                    Span::styled(format!("{:<24}", key.label()), Style::new().fg(p.text)),
+                    Span::styled(
+                        format!("{:<26}", key.display_value(data)),
+                        Style::new().fg(p.text_dim),
+                    ),
+                    Span::styled(glyph, Style::new().fg(color)),
                 ]));
             }
 
@@ -924,7 +1262,7 @@ impl SecurityTab {
 
         // 12. Footer: context-aware key hints.
         lines.push(Line::raw(""));
-        let footer_spans = if data.system_users.is_empty() {
+        let mut footer_spans = if data.system_users.is_empty() {
             vec![
                 Span::styled("  j/k ", p.key_style()),
                 Span::styled("scroll", p.label_style()),
@@ -939,9 +1277,13 @@ impl SecurityTab {
                 Span::styled("scroll", p.label_style()),
             ]
         };
+        if data.access_info.available {
+            footer_spans.push(Span::styled("  [p/l/u/x/f/m] ", p.key_style()));
+            footer_spans.push(Span::styled("harden", p.label_style()));
+        }
         lines.push(Line::from(footer_spans));
 
-        (lines, user_indices)
+        (lines, user_indices, directive_indices)
     }
 }
 
@@ -1199,7 +1541,7 @@ mod tests {
 
         let mut tab = SecurityTab::new();
         tab.set_data(sample_data());
-        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 50)).unwrap();
         terminal.draw(|f| tab.view(f, f.area(), CHARM)).unwrap();
         let output = terminal.backend().to_string();
         assert!(output.contains("Grade"), "grade banner: {output}");
@@ -1219,7 +1561,7 @@ mod tests {
 
         let mut tab = SecurityTab::new();
         tab.set_data(sample_data_with_warnings());
-        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 50)).unwrap();
         terminal.draw(|f| tab.view(f, f.area(), CHARM)).unwrap();
         let output = terminal.backend().to_string();
         assert!(
@@ -2077,5 +2419,232 @@ mod tests {
             "modal closes when the tracked user is gone"
         );
         assert!(tab.detail_user.is_none());
+    }
+
+    // ── SSH HARDENING panel ──────────────────────────────────────────────
+
+    #[test]
+    fn hardening_panel_renders_rows_hotkeys_and_values() {
+        use crate::ui::theme::CHARM;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut tab = SecurityTab::new();
+        tab.set_data(sample_data());
+        let mut terminal = Terminal::new(TestBackend::new(120, 50)).unwrap();
+        terminal.draw(|f| tab.view(f, f.area(), CHARM)).unwrap();
+        let output = terminal.backend().to_string();
+        assert!(
+            output.contains("SSH HARDENING"),
+            "hardening header: {output}"
+        );
+        for key in DirectiveKey::ALL {
+            assert!(
+                output.contains(&format!("[{}]", key.hotkey())),
+                "hotkey badge for {key:?}: {output}"
+            );
+            assert!(
+                output.contains(key.label()),
+                "row label for {key:?}: {output}"
+            );
+            assert!(
+                output.contains(&key.display_value(tab.data.as_ref().unwrap())),
+                "current value for {key:?}: {output}"
+            );
+        }
+        assert_eq!(
+            tab.directive_hitboxes.len(),
+            DirectiveKey::ALL.len(),
+            "every directive row records a hitbox"
+        );
+    }
+
+    #[test]
+    fn hardening_panel_hidden_without_sshd_config() {
+        use crate::ui::theme::CHARM;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut tab = SecurityTab::new();
+        let mut data = sample_data();
+        data.access_info = SshAccessInfo::default();
+        data.system_users = vec![];
+        tab.set_data(data);
+        let mut terminal = Terminal::new(TestBackend::new(120, 50)).unwrap();
+        terminal.draw(|f| tab.view(f, f.area(), CHARM)).unwrap();
+        let output = terminal.backend().to_string();
+        assert!(
+            !output.contains("SSH HARDENING"),
+            "no sshd_config → no toggles: {output}"
+        );
+        assert_eq!(
+            tab.directive_hitboxes,
+            [] as [(Rect, DirectiveKey); 0],
+            "no sshd_config → no toggle hitboxes"
+        );
+    }
+
+    #[test]
+    fn hotkeys_do_nothing_without_data_or_without_sshd_config() {
+        let mut tab = SecurityTab::new();
+        tab.handle_key(KeyCode::Char('p'));
+        assert!(!tab.has_modal(), "no data → no confirm");
+
+        let mut data = sample_data();
+        data.access_info = SshAccessInfo::default();
+        data.system_users = vec![];
+        tab.set_data(data);
+        tab.handle_key(KeyCode::Char('p'));
+        assert!(
+            !tab.has_modal(),
+            "unavailable sshd_config must not offer toggles"
+        );
+        assert!(tab.drain_ops().is_empty());
+    }
+
+    #[test]
+    fn password_hotkey_proposes_flip_and_confirm_queues_op() {
+        use crate::ui::theme::CHARM;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        // sample_data has passwordauthentication = no → the toggle proposes yes.
+        let mut tab = SecurityTab::new();
+        tab.set_data(sample_data());
+        let mut terminal = Terminal::new(TestBackend::new(120, 50)).unwrap();
+        terminal.draw(|f| tab.view(f, f.area(), CHARM)).unwrap();
+
+        tab.handle_key(KeyCode::Char('p'));
+        assert!(tab.pending_confirm.is_some(), "'p' requests confirm");
+        assert!(tab.drain_ops().is_empty(), "no op before confirm");
+        terminal.draw(|f| tab.view(f, f.area(), CHARM)).unwrap();
+        let output = terminal.backend().to_string();
+        assert!(
+            output.contains("PasswordAuthentication"),
+            "confirm names the directive: {output}"
+        );
+        assert!(
+            output.contains("\"yes\""),
+            "confirm names the proposed value: {output}"
+        );
+
+        tab.handle_key(KeyCode::Char('y'));
+        let ops = tab.drain_ops();
+        assert_eq!(ops.len(), 1);
+        match &ops[0] {
+            SshOp::SshdSetDirective {
+                setting: SshdSetting::PasswordAuthentication(value),
+            } => assert_eq!(*value, YesNo::Yes),
+            other => panic!("expected SshdSetDirective, got {other:?}"),
+        }
+        let data = tab.data.as_ref().unwrap();
+        assert!(data.access_info.password_auth, "optimistic flip applied");
+        assert_eq!(
+            data.sshd_config
+                .get("passwordauthentication")
+                .map(String::as_str),
+            Some("yes"),
+            "optimistic config mirror"
+        );
+    }
+
+    #[test]
+    fn root_login_hotkey_cycles_all_three_values() {
+        use crate::ui::theme::CHARM;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let cycle: &[(&str, PermitRootLogin)] = &[
+            ("yes", PermitRootLogin::ProhibitPassword),
+            ("prohibit-password", PermitRootLogin::No),
+            ("no", PermitRootLogin::Yes),
+        ];
+        for (current, expected) in cycle {
+            let mut tab = SecurityTab::new();
+            let mut data = sample_data();
+            data.access_info.permit_root_login = (*current).into();
+            data.sshd_config
+                .insert("permitrootlogin".into(), (*current).into());
+            tab.set_data(data);
+            let mut terminal = Terminal::new(TestBackend::new(120, 50)).unwrap();
+            terminal.draw(|f| tab.view(f, f.area(), CHARM)).unwrap();
+
+            tab.handle_key(KeyCode::Char('l'));
+            let Some(PendingAction::Directive(setting)) = tab.pending_confirm else {
+                panic!("'l' must propose a directive write for {current:?}");
+            };
+            assert_eq!(
+                setting,
+                SshdSetting::PermitRootLogin(*expected),
+                "cycle from {current:?}"
+            );
+            tab.handle_key(KeyCode::Char('n'));
+            assert!(tab.pending_confirm.is_none(), "cancel clears the proposal");
+            assert!(tab.drain_ops().is_empty());
+        }
+    }
+
+    #[test]
+    fn max_auth_tries_hotkey_steps_the_cycle() {
+        let proposals = |current: Option<&str>| {
+            let mut tab = SecurityTab::new();
+            let mut data = sample_data();
+            match current {
+                Some(v) => data.sshd_config.insert("maxauthtries".into(), v.into()),
+                None => data.sshd_config.remove("maxauthtries"),
+            };
+            tab.set_data(data);
+            tab.handle_key(KeyCode::Char('m'));
+            match tab.pending_confirm {
+                Some(PendingAction::Directive(SshdSetting::MaxAuthTries(n))) => Some(n),
+                other => panic!("expected a MaxAuthTries proposal, got {other:?}"),
+            }
+        };
+        assert_eq!(proposals(Some("3")), Some(6), "cycle 1→3→6→10 wraps");
+        assert_eq!(proposals(Some("10")), Some(1));
+        assert_eq!(
+            proposals(Some("25")),
+            Some(1),
+            "outside the cycle wraps to 1"
+        );
+        assert_eq!(proposals(None), Some(10), "unset cycles from the default 6");
+    }
+
+    #[test]
+    fn cancel_keeps_optimistic_state_untouched() {
+        let mut tab = SecurityTab::new();
+        tab.set_data(sample_data());
+        tab.handle_key(KeyCode::Char('p'));
+        tab.handle_key(KeyCode::Char('n'));
+        assert!(tab.pending_confirm.is_none());
+        assert!(tab.drain_ops().is_empty());
+        let data = tab.data.as_ref().unwrap();
+        assert!(
+            !data.access_info.password_auth,
+            "cancel must not flip the optimistic mirror"
+        );
+    }
+
+    #[test]
+    fn click_on_hardening_row_opens_confirm() {
+        use crate::ui::theme::CHARM;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut tab = SecurityTab::new();
+        tab.set_data(sample_data());
+        let mut terminal = Terminal::new(TestBackend::new(120, 50)).unwrap();
+        terminal.draw(|f| tab.view(f, f.area(), CHARM)).unwrap();
+
+        let &(rect, key) = tab.directive_hitboxes.first().expect("hitbox recorded");
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x + 1,
+            row: rect.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        tab.handle_mouse(click);
+        assert_eq!(
+            tab.pending_confirm,
+            Some(PendingAction::Directive(
+                key.propose(tab.data.as_ref().unwrap())
+            )),
+            "clicking a hardening row confirms its proposed write"
+        );
     }
 }

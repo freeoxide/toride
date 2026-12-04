@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use ratatui::style::Color;
 use tokio::sync::oneshot;
+use toride_ssh::config::ast::ConfigAst;
+use toride_ssh::config::sshd::{self, MAX_AUTH_TRIES_LIMIT, PermitRootLogin, YesNo};
 
 use crate::ssh_convert;
 #[cfg(test)]
@@ -242,6 +244,149 @@ impl Default for SshDataCollector {
     }
 }
 
+/// One validated `sshd_config` hardening write: the directive keyword and its
+/// allowlisted value as a single typed pair. Every value payload is the exact
+/// argument type of the matching `toride_ssh::config::sshd::set_*` setter, so
+/// an out-of-allowlist spelling is unrepresentable. `Port` is intentionally
+/// absent: its setter requires a caller-verified active listener, which
+/// neither a UI toggle nor template text can assert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SshdSetting {
+    /// `PasswordAuthentication`
+    PasswordAuthentication(YesNo),
+    /// `PermitRootLogin`
+    PermitRootLogin(PermitRootLogin),
+    /// `PubkeyAuthentication`
+    PubkeyAuthentication(YesNo),
+    /// `X11Forwarding`
+    X11Forwarding(YesNo),
+    /// `AllowTcpForwarding`
+    AllowTcpForwarding(YesNo),
+    /// `MaxAuthTries`, `1..=[MAX_AUTH_TRIES_LIMIT]`
+    MaxAuthTries(u32),
+}
+
+impl SshdSetting {
+    /// Canonical directive keyword as written in `sshd_config`.
+    #[must_use]
+    pub fn sshd_name(self) -> &'static str {
+        match self {
+            Self::PasswordAuthentication(_) => "PasswordAuthentication",
+            Self::PermitRootLogin(_) => "PermitRootLogin",
+            Self::PubkeyAuthentication(_) => "PubkeyAuthentication",
+            Self::X11Forwarding(_) => "X11Forwarding",
+            Self::AllowTcpForwarding(_) => "AllowTcpForwarding",
+            Self::MaxAuthTries(_) => "MaxAuthTries",
+        }
+    }
+
+    /// Canonical value spelling as it will be written to `sshd_config`.
+    #[must_use]
+    pub fn sshd_value_text(self) -> String {
+        match self {
+            Self::PasswordAuthentication(v)
+            | Self::PubkeyAuthentication(v)
+            | Self::X11Forwarding(v)
+            | Self::AllowTcpForwarding(v) => v.as_sshd_value().to_owned(),
+            Self::PermitRootLogin(v) => v.as_sshd_value().to_owned(),
+            Self::MaxAuthTries(n) => n.to_string(),
+        }
+    }
+
+    /// One-line description for previews and op toasts.
+    #[must_use]
+    pub fn description(self) -> String {
+        format!("set {} = \"{}\"", self.sshd_name(), self.sshd_value_text())
+    }
+}
+
+/// Parse a `directive`/`value` pair against the sshd-core allowlists
+/// (case-insensitive keyword, allowlisted value). The single parse shared by
+/// the Security tab's toggles and the user-template `[[sshd]]` schema.
+#[must_use]
+pub fn sshd_setting_from_fields(directive: &str, value: &str) -> Option<SshdSetting> {
+    let matches = |name: &str| directive.eq_ignore_ascii_case(name);
+    if matches("PasswordAuthentication") {
+        Some(SshdSetting::PasswordAuthentication(YesNo::from_sshd_value(
+            value,
+        )?))
+    } else if matches("PermitRootLogin") {
+        Some(SshdSetting::PermitRootLogin(
+            PermitRootLogin::from_sshd_value(value)?,
+        ))
+    } else if matches("PubkeyAuthentication") {
+        Some(SshdSetting::PubkeyAuthentication(YesNo::from_sshd_value(
+            value,
+        )?))
+    } else if matches("X11Forwarding") {
+        Some(SshdSetting::X11Forwarding(YesNo::from_sshd_value(value)?))
+    } else if matches("AllowTcpForwarding") {
+        Some(SshdSetting::AllowTcpForwarding(YesNo::from_sshd_value(
+            value,
+        )?))
+    } else if matches("MaxAuthTries") {
+        let tries: u32 = value.trim().parse().ok()?;
+        (1..=MAX_AUTH_TRIES_LIMIT)
+            .contains(&tries)
+            .then_some(SshdSetting::MaxAuthTries(tries))
+    } else {
+        None
+    }
+}
+
+/// Apply `setting` to the AST through the matching sshd-core setter.
+///
+/// # Errors
+///
+/// The setter's own refusal (`toride_ssh::Error::SshdConfigInvalid`); the AST
+/// is untouched on every error path.
+pub fn apply_sshd_setting(
+    ast: &mut ConfigAst,
+    setting: SshdSetting,
+) -> Result<(), toride_ssh::Error> {
+    match setting {
+        SshdSetting::PasswordAuthentication(v) => sshd::set_password_authentication(ast, v),
+        SshdSetting::PermitRootLogin(v) => sshd::set_permit_root_login(ast, v),
+        SshdSetting::PubkeyAuthentication(v) => sshd::set_pubkey_authentication(ast, v),
+        SshdSetting::X11Forwarding(v) => sshd::set_x11_forwarding(ast, v),
+        SshdSetting::AllowTcpForwarding(v) => sshd::set_allow_tcp_forwarding(ast, v),
+        SshdSetting::MaxAuthTries(n) => sshd::set_max_auth_tries(ast, n),
+    }
+}
+
+/// Refuse a directive write that would disable the last enabled SSH
+/// authentication method (the UI-layer lockout discipline for directive
+/// toggles, mirroring [`would_lock_out`]): turning one auth method off while
+/// the other is already off would lock out every remote login. Values unset
+/// in the config count as enabled (both methods default to `yes`).
+///
+/// # Errors
+///
+/// `toride_ssh::Error::SshdConfigInvalid` describing the refused pair; the
+/// AST is untouched.
+pub fn guard_sshd_auth_lockout(
+    ast: &ConfigAst,
+    setting: SshdSetting,
+) -> Result<(), toride_ssh::Error> {
+    let other_key = match setting {
+        SshdSetting::PasswordAuthentication(YesNo::No) => "PubkeyAuthentication",
+        SshdSetting::PubkeyAuthentication(YesNo::No) => "PasswordAuthentication",
+        _ => return Ok(()),
+    };
+    let other_off = sshd::get_global_directive(ast, other_key).and_then(YesNo::from_sshd_value)
+        == Some(YesNo::No);
+    if other_off {
+        Err(toride_ssh::Error::SshdConfigInvalid(format!(
+            "refusing to set {} no: {} is already no and at least one enabled \
+             authentication method must remain",
+            setting.sshd_name(),
+            other_key
+        )))
+    } else {
+        Ok(())
+    }
+}
+
 /// A pending write operation to be executed asynchronously via `SshManager`.
 #[derive(Debug)]
 pub enum SshOp {
@@ -395,6 +540,14 @@ pub enum SshOp {
     SshdResetUserAccess {
         /// Username to reset to default policy.
         username: String,
+    },
+    /// Set one global hardening directive in `/etc/ssh/sshd_config` through
+    /// the sshd-core setters (`sshd -t` validated, backed up, `sudo -n`
+    /// install when not root). Refused with a reverting error when the write
+    /// would disable the last enabled authentication method.
+    SshdSetDirective {
+        /// The directive keyword and its allowlisted value.
+        setting: SshdSetting,
     },
 }
 
@@ -1237,6 +1390,22 @@ pub async fn execute_op(op: SshOp) -> Result<String, SshOpError> {
                     Ok(format!("reset access for '{username}'"))
                 }
                 Err(e) => Err(map_sshd_error("reset", &username, &e)),
+            }
+        }
+        SshOp::SshdSetDirective { setting } => {
+            let is_root = toride_ssh::is_root();
+            let result = toride_ssh::config::sshd::edit(is_root, |ast| {
+                guard_sshd_auth_lockout(ast, setting)?;
+                apply_sshd_setting(ast, setting)
+            })
+            .await;
+            match result {
+                Ok(()) => {
+                    let description = setting.description();
+                    tracing::info!("sshd: {description}");
+                    Ok(description)
+                }
+                Err(e) => Err(map_sshd_error("set", setting.sshd_name(), &e)),
             }
         }
     }
@@ -4611,6 +4780,191 @@ jS17uJqeK1rdQxFmtieIPp+gBl1QAAAAkPTsdRb/dX+52v+LSgi2fzPxv2q2iJd8uKr2Ee
             err.message.contains("chmod"),
             "message must still surface the underlying chmod step: {}",
             err.message
+        );
+    }
+
+    #[test]
+    fn sshd_setting_from_fields_parses_allowlisted_pairs() {
+        for (directive, value, expected) in [
+            (
+                "PasswordAuthentication",
+                "no",
+                SshdSetting::PasswordAuthentication(YesNo::No),
+            ),
+            (
+                "passwordauthentication",
+                "YES",
+                SshdSetting::PasswordAuthentication(YesNo::Yes),
+            ),
+            ("PermitRootLogin", "prohibit-password", {
+                SshdSetting::PermitRootLogin(PermitRootLogin::ProhibitPassword)
+            }),
+            (
+                "permitrootlogin",
+                "No",
+                SshdSetting::PermitRootLogin(PermitRootLogin::No),
+            ),
+            (
+                "PubkeyAuthentication",
+                "no",
+                SshdSetting::PubkeyAuthentication(YesNo::No),
+            ),
+            (
+                "X11Forwarding",
+                "yes",
+                SshdSetting::X11Forwarding(YesNo::Yes),
+            ),
+            (
+                "allowtcpforwarding",
+                "No",
+                SshdSetting::AllowTcpForwarding(YesNo::No),
+            ),
+            ("MaxAuthTries", "6", SshdSetting::MaxAuthTries(6)),
+        ] {
+            assert_eq!(
+                sshd_setting_from_fields(directive, value),
+                Some(expected),
+                "{directive} = {value} must parse"
+            );
+        }
+    }
+
+    #[test]
+    fn sshd_setting_from_fields_rejects_unknown_directives_and_values() {
+        for (directive, value) in [
+            ("Port", "2222"),
+            ("PermitRootLogin", "forced-commands-only"),
+            ("PermitRootLogin", "without-password"),
+            ("PasswordAuthentication", "maybe"),
+            ("PasswordAuthentication", ""),
+            ("MaxAuthTries", "0"),
+            ("MaxAuthTries", "101"),
+            ("MaxAuthTries", "junk"),
+            ("Ciphers", "aes"),
+            ("", "yes"),
+        ] {
+            assert!(
+                sshd_setting_from_fields(directive, value).is_none(),
+                "{directive} = {value:?} must be rejected"
+            );
+        }
+        assert_eq!(
+            sshd_setting_from_fields("MaxAuthTries", "100"),
+            Some(SshdSetting::MaxAuthTries(100)),
+            "the inclusive limit itself is allowed"
+        );
+    }
+
+    fn sshd_ast(contents: &str) -> ConfigAst {
+        toride_ssh::config::ast::parse(contents)
+    }
+
+    #[test]
+    fn apply_sshd_setting_replaces_the_first_global_occurrence_only() {
+        let mut ast = sshd_ast(
+            "Port 22\nPasswordAuthentication yes\nMatch User x\n  PasswordAuthentication no\n",
+        );
+        apply_sshd_setting(&mut ast, SshdSetting::PasswordAuthentication(YesNo::No)).unwrap();
+        let out = ast.to_string_lossless();
+        assert!(
+            out.contains("PasswordAuthentication no\nMatch User x"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn apply_sshd_setting_inserts_absent_directive_before_match() {
+        let mut ast = sshd_ast("# stock config\nPort 22\nMatch User x\n  X11Forwarding no\n");
+        apply_sshd_setting(&mut ast, SshdSetting::MaxAuthTries(3)).unwrap();
+        let out = ast.to_string_lossless();
+        assert!(
+            out.contains("MaxAuthTries 3\nMatch User x"),
+            "insertion must precede the Match block: {out}"
+        );
+    }
+
+    #[test]
+    fn apply_sshd_setting_refusal_leaves_the_ast_byte_identical() {
+        let original = "PasswordAuthentication yes\n";
+        for tries in [0, 101] {
+            let mut ast = sshd_ast(original);
+            let err = apply_sshd_setting(&mut ast, SshdSetting::MaxAuthTries(tries))
+                .expect_err("out-of-range MaxAuthTries must refuse");
+            assert!(matches!(err, toride_ssh::Error::SshdConfigInvalid(_)));
+            assert_eq!(
+                ast.to_string_lossless(),
+                original,
+                "a refused setter must not touch the AST"
+            );
+        }
+    }
+
+    #[test]
+    fn guard_sshd_auth_lockout_refuses_disabling_the_last_auth_method() {
+        // Both methods already off: disabling either is refused, AST untouched.
+        let both_off = "PasswordAuthentication no\nPubkeyAuthentication no\n";
+        for setting in [
+            SshdSetting::PubkeyAuthentication(YesNo::No),
+            SshdSetting::PasswordAuthentication(YesNo::No),
+        ] {
+            let ast = sshd_ast(both_off);
+            let err = guard_sshd_auth_lockout(&ast, setting)
+                .expect_err("disabling the last auth method must refuse");
+            assert!(
+                matches!(&err, toride_ssh::Error::SshdConfigInvalid(m) if m.contains("already no")),
+                "{setting:?}: {err:?}"
+            );
+            assert_eq!(
+                ast.to_string_lossless(),
+                both_off,
+                "the guard must not touch the AST"
+            );
+        }
+
+        // The other method still on (explicit or default): allowed.
+        let ast = sshd_ast("");
+        guard_sshd_auth_lockout(&ast, SshdSetting::PubkeyAuthentication(YesNo::No))
+            .expect("default-enabled password auth keeps one method on");
+        let ast = sshd_ast("PasswordAuthentication no\nPubkeyAuthentication yes\n");
+        guard_sshd_auth_lockout(&ast, SshdSetting::PasswordAuthentication(YesNo::Yes))
+            .expect("widening writes are never a lockout");
+        let ast = sshd_ast("PasswordAuthentication yes\n");
+        guard_sshd_auth_lockout(&ast, SshdSetting::PubkeyAuthentication(YesNo::No))
+            .expect("an explicit yes on the other method keeps one method on");
+
+        // Non-auth directives bypass the guard entirely.
+        let ast = sshd_ast("");
+        for setting in [
+            SshdSetting::X11Forwarding(YesNo::Yes),
+            SshdSetting::MaxAuthTries(1),
+            SshdSetting::PermitRootLogin(PermitRootLogin::No),
+        ] {
+            guard_sshd_auth_lockout(&ast, setting)
+                .expect("non-authentication directives cannot lock out auth");
+        }
+    }
+
+    /// `execute_op` drives `sshd::edit` and the setter refusal must surface as
+    /// a reverting error carrying the setter's own range text: a sudo/sshd
+    /// failure would arrive as a different error variant, so this pins that
+    /// the edit closure short-circuits BEFORE the privileged save ran and the
+    /// live config was untouched. (`MaxAuthTries` 0 is constructed directly
+    /// because the shared field parser rejects it earlier.)
+    #[tokio::test]
+    async fn execute_op_sshd_set_directive_refusal_is_reverting() {
+        let op = SshOp::SshdSetDirective {
+            setting: SshdSetting::MaxAuthTries(0),
+        };
+        let err = execute_op(op)
+            .await
+            .expect_err("MaxAuthTries 0 must refuse");
+        assert!(
+            err.revert_optimistic,
+            "setter refusals must revert: {err:?}"
+        );
+        assert!(
+            err.message.contains("allowed range"),
+            "the setter's own refusal must surface: {err:?}"
         );
     }
 

@@ -12,6 +12,8 @@ use ufw_kit::cloudflare::{CF_PROXY_COMMENT_PREFIX, CF_SSH_COMMENT_PREFIX, Cloudf
 use ufw_kit::presets::PRESET_CF_COMMENT_PREFIX;
 use ufw_kit::{Action, Address, Direction, Protocol, ProtocolFilter, RuleSpec};
 
+use crate::ssh_data::{SshdSetting, sshd_setting_from_fields};
+
 /// Schema version this module parses; templates declare `template = "1"`.
 pub const TEMPLATE_SCHEMA_VERSION: &str = "1";
 
@@ -66,6 +68,10 @@ pub enum TemplateError {
     /// A systemd operation failed.
     #[error(transparent)]
     Service(#[from] toride_service::Error),
+    /// The `sshd_config` edit path failed (setter refusal, `sshd -t`
+    /// validation, or the privileged install).
+    #[error(transparent)]
+    Sshd(#[from] toride_ssh::Error),
 }
 
 fn invalid(id: &str, detail: impl Into<String>) -> TemplateError {
@@ -88,6 +94,10 @@ pub struct UserTemplate {
     pub packages: Vec<TemplatePackage>,
     /// Firewall rules to ensure; `$cloudflare` sources expand per range.
     pub rules: Vec<TemplateRule>,
+    /// `sshd_config` directive writes, applied through the sshd-core setters
+    /// (`sshd -t` validated, backed up, `sudo -n` when not root). Not
+    /// rollbackable: a rollback reports them left in place.
+    pub sshd: Vec<SshdSetting>,
     /// Config files to create (skip-if-exists, never overwrite).
     pub files: Vec<TemplateFile>,
     /// Systemd units to deploy or manage.
@@ -194,6 +204,8 @@ struct RawTemplate {
     #[serde(default)]
     firewall: Vec<RawRule>,
     #[serde(default)]
+    sshd: Vec<RawSshd>,
+    #[serde(default)]
     files: Vec<RawFile>,
     #[serde(default)]
     services: Vec<RawService>,
@@ -238,6 +250,13 @@ fn default_rule_proto() -> String {
 
 fn default_rule_direction() -> String {
     "in".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSshd {
+    directive: String,
+    value: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -301,6 +320,7 @@ fn validate(raw: RawTemplate) -> Result<UserTemplate, TemplateError> {
     }
     let step_count = raw.packages.len()
         + raw.firewall.len()
+        + raw.sshd.len()
         + raw.files.len()
         + raw.services.len()
         + raw.manual.len()
@@ -325,6 +345,7 @@ fn validate(raw: RawTemplate) -> Result<UserTemplate, TemplateError> {
         .enumerate()
         .map(|(idx, rule)| parse_rule(rule, &id, idx))
         .collect::<Result<Vec<_>, _>>()?;
+    let sshd = parse_sshd_steps(&raw.sshd, &id)?;
     let services = validate_services(&raw.services, &id)?;
     validate_files(&raw.files, &id)?;
     validate_manual(&raw.manual, &id)?;
@@ -338,6 +359,7 @@ fn validate(raw: RawTemplate) -> Result<UserTemplate, TemplateError> {
         description: raw.description,
         packages,
         rules,
+        sshd,
         files: raw
             .files
             .into_iter()
@@ -628,6 +650,31 @@ fn parse_rule(rule: &RawRule, id: &str, idx: usize) -> Result<TemplateRule, Temp
         interface: rule.interface.clone(),
         comment: rule.comment.clone(),
     })
+}
+
+/// Validate `[[sshd]]` steps against the sshd-core allowlists through the
+/// single shared field parser, so the template schema can never express a
+/// directive/value pair the SSH screen cannot write.
+fn parse_sshd_steps(steps: &[RawSshd], id: &str) -> Result<Vec<SshdSetting>, TemplateError> {
+    steps
+        .iter()
+        .enumerate()
+        .map(|(idx, step)| {
+            sshd_setting_from_fields(&step.directive, &step.value).ok_or_else(|| {
+                invalid(
+                    id,
+                    format!(
+                        "sshd step {idx}: cannot apply {} = {} (allowed: \
+                         PasswordAuthentication, PermitRootLogin, \
+                         PubkeyAuthentication, X11Forwarding, AllowTcpForwarding, \
+                         MaxAuthTries with 1..=100; Port is not writable from a \
+                         template because no active listener can be verified)",
+                        step.directive, step.value
+                    ),
+                )
+            })
+        })
+        .collect()
 }
 
 fn parse_address(from: &str) -> Result<TemplateAddress, String> {

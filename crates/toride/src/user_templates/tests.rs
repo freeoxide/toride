@@ -13,6 +13,8 @@ use super::model::{
     template_wipe_prefix, write_file_step,
 };
 use super::plan::preview;
+use crate::ssh_data::SshdSetting;
+use toride_ssh::config::sshd::{PermitRootLogin, YesNo};
 
 const VALID_TOML: &str = r#"
 template = "1"
@@ -714,4 +716,165 @@ fn setup_row_executes_hints_manual_and_firewall() {
         vec!["toride:setup:test-row:2:".to_string()]
     );
     assert!(state.backup_dir.is_some());
+}
+
+// ── [[sshd]] steps ────────────────────────────────────────────────────────
+
+const SSHD_TOML: &str = r#"
+template = "1"
+id = "sshd-hard"
+name = "n"
+
+[[sshd]]
+directive = "PasswordAuthentication"
+value = "no"
+
+[[sshd]]
+directive = "permitrootlogin"
+value = "prohibit-password"
+
+[[sshd]]
+directive = "MaxAuthTries"
+value = "3"
+"#;
+
+/// The template schema must parse exactly what the SSH screen can write: the
+/// shared field parser is the single allowlist (typed sshd-core values).
+#[test]
+fn sshd_steps_parse_against_the_shared_allowlist() {
+    let template = parse_str(SSHD_TOML).unwrap();
+    assert_eq!(
+        template.sshd,
+        vec![
+            SshdSetting::PasswordAuthentication(YesNo::No),
+            SshdSetting::PermitRootLogin(PermitRootLogin::ProhibitPassword),
+            SshdSetting::MaxAuthTries(3),
+        ]
+    );
+}
+
+#[test]
+fn sshd_step_rejects_port_and_unknown_directives() {
+    for directive in ["Port", "Ciphers", "ListenAddress"] {
+        let text = format!(
+            "template = \"1\"\nid = \"a\"\nname = \"n\"\n[[sshd]]\ndirective = \"{directive}\"\nvalue = \"2222\"\n"
+        );
+        let err = parse_str(&text).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("cannot apply"),
+            "{directive} must be rejected with the allowed set: {message}"
+        );
+        if directive == "Port" {
+            assert!(
+                message.contains("not writable from a template"),
+                "the Port refusal must explain the listener guard: {message}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sshd_step_rejects_out_of_allowlist_values() {
+    for (directive, value) in [
+        ("PasswordAuthentication", "maybe"),
+        ("PasswordAuthentication", ""),
+        ("PermitRootLogin", "without-password"),
+        ("PermitRootLogin", "forced-commands-only"),
+        ("MaxAuthTries", "0"),
+        ("MaxAuthTries", "101"),
+        ("MaxAuthTries", "junk"),
+    ] {
+        let text = format!(
+            "template = \"1\"\nid = \"a\"\nname = \"n\"\n[[sshd]]\ndirective = \"{directive}\"\nvalue = \"{value}\"\n"
+        );
+        let err = parse_str(&text).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot apply"),
+            "{directive} = {value:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn sshd_step_rejects_unknown_fields() {
+    let err = parse_str(
+        "template = \"1\"\nid = \"a\"\nname = \"n\"\n[[sshd]]\ndirective = \"X11Forwarding\"\nvalue = \"no\"\ncomment = \"x\"\n",
+    )
+    .unwrap_err();
+    assert!(matches!(err, TemplateError::Parse { .. }));
+}
+
+#[test]
+fn preview_renders_sshd_lines_and_privilege_warning() {
+    let template = parse_str(SSHD_TOML).unwrap();
+    let ranges = ufw_kit::cloudflare::embedded_fallback();
+    let shown = preview(&template, &ranges, &toride_apps::Target::host()).unwrap();
+
+    assert_eq!(shown.sshd.len(), 3);
+    assert!(
+        shown
+            .sshd
+            .iter()
+            .any(|line| line.contains("PasswordAuthentication") && line.contains("\"no\""))
+    );
+    assert!(
+        shown
+            .sshd
+            .iter()
+            .any(|line| line.contains("PermitRootLogin") && line.contains("\"prohibit-password\""))
+    );
+    assert!(
+        shown
+            .warnings
+            .iter()
+            .any(|w| w.contains("/etc/ssh/sshd_config") && w.contains("sudo -n"))
+    );
+    assert!(
+        shown.warnings.iter().any(|w| w.contains("does NOT undo")),
+        "the warning must disclose that rollback leaves sshd changes in place"
+    );
+}
+
+/// A `[[sshd]]` step executes through `sshd::edit` on the calling thread.
+/// The save path targets the live `/etc/ssh/sshd_config` and cannot be
+/// redirected in tests, so the exec wiring is pinned with a setter REFUSAL:
+/// `MaxAuthTries` 0 (inserted directly, the shared parser rejects it earlier)
+/// is refused by the setter before any privileged action, and the refusal
+/// text — not a SudoFailed/SshdNotFound variant — proves the edit closure
+/// short-circuited before the save. The mutation itself is covered by the
+/// pure `apply_sshd_setting` tests in `ssh_data`.
+#[test]
+fn failed_sshd_step_aborts_the_apply_with_the_setter_refusal() {
+    let world = fake_world();
+    let mut template = parse_str(
+        "template = \"1\"\nid = \"sshd-refusal\"\nname = \"n\"\n[[sshd]]\ndirective = \"X11Forwarding\"\nvalue = \"no\"\n",
+    )
+    .unwrap();
+    template.sshd.insert(0, SshdSetting::MaxAuthTries(0));
+
+    let ranges = ufw_kit::cloudflare::embedded_fallback();
+    let err = apply_template(&template, &ranges, &world.deps, &world.paths).unwrap_err();
+    assert!(
+        matches!(err, TemplateError::Exec(ref id, _) if id == "sshd-refusal"),
+        "an sshd failure aborts the apply: {err:?}"
+    );
+    assert!(
+        err.to_string().contains("allowed range"),
+        "the setter's own refusal must surface: {err}"
+    );
+    assert!(
+        !world.paths.state_dir.join("sshd-refusal.json").exists(),
+        "an aborted sshd-only apply records no state"
+    );
+}
+
+/// Pre-`[[sshd]]` apply-state records must still deserialize: the new field
+/// is informational and defaults to empty.
+#[test]
+fn legacy_apply_state_without_sshd_field_still_loads() {
+    let legacy = r#"{"template_id":"old","applied_at":1,"rule_comments":["toride:tpl:old:0:"],"backup_dir":null,"packages_installed":[],"services_deployed":[],"services_enabled":[],"services_started":[]}"#;
+    let state: super::exec::TemplateApplyState = serde_json::from_str(legacy).unwrap();
+    assert_eq!(state.template_id, "old");
+    assert_eq!(state.sshd_applied, [] as [String; 0]);
 }

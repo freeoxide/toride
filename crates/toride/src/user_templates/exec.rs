@@ -21,6 +21,7 @@ use super::model::{
     template_wipe_prefix, write_file_step,
 };
 use crate::setup_bundles::{ConfigHint, InstallAction, registry_app};
+use crate::ssh_data::{SshdSetting, apply_sshd_setting, guard_sshd_auth_lockout};
 
 /// Injected execution seams: the real constructors live in
 /// [`ExecDeps::system`]; tests substitute runners and the manifest path.
@@ -150,6 +151,8 @@ pub struct ApplyOutcome {
     pub firewall_backup_dir: Option<PathBuf>,
     /// Rules deleted because a re-apply superseded them.
     pub rules_deleted_on_reapply: u32,
+    /// `sshd_config` directive writes, as `set <Directive> = "<value>"`.
+    pub sshd_actions: Vec<String>,
     /// Config files written.
     pub files_written: Vec<PathBuf>,
     /// Config files skipped because they already existed.
@@ -173,6 +176,11 @@ pub struct TemplateApplyState {
     pub applied_at: u64,
     /// Exact firewall comments the apply owns, in apply order.
     pub rule_comments: Vec<String>,
+    /// `sshd_config` directives the apply wrote, as `set <Directive> =
+    /// "<value>"`. Informational only: a rollback reports these left in
+    /// place (no undo exists for `sshd_config` edits).
+    #[serde(default)]
+    pub sshd_applied: Vec<String>,
     /// The pre-apply backup directory, when one was made.
     pub backup_dir: Option<String>,
     /// Packages the facade installed (rollback reports them left-installed).
@@ -196,6 +204,8 @@ pub struct RollbackOutcome {
     pub service_failures: Vec<String>,
     /// Packages reported left-installed.
     pub packages_left: Vec<String>,
+    /// `sshd_config` directives the apply wrote, reported left in place.
+    pub sshd_left: Vec<String>,
     /// The backup directory from the apply, if recorded.
     pub backup_dir: Option<String>,
 }
@@ -227,6 +237,7 @@ pub fn apply_template(
         template_id: template.id.clone(),
         applied_at: unix_now(),
         rule_comments: Vec::new(),
+        sshd_applied: Vec::new(),
         backup_dir: None,
         packages_installed: Vec::new(),
         services_deployed: Vec::new(),
@@ -262,6 +273,15 @@ pub fn apply_template(
             &mut outcome,
             &mut state,
         )?;
+    }
+
+    for step in &template.sshd {
+        sshd_edit_blocking(*step).map_err(|e| {
+            TemplateError::Exec(template.id.clone(), Box::new(TemplateError::Sshd(e)))
+        })?;
+        let description = step.description();
+        state.sshd_applied.push(description.clone());
+        outcome.sshd_actions.push(description);
     }
 
     for file in &template.files {
@@ -378,6 +398,7 @@ pub fn apply_setup_row(
             template_id: row_id.to_string(),
             applied_at: unix_now(),
             rule_comments: Vec::new(),
+            sshd_applied: Vec::new(),
             backup_dir: None,
             packages_installed: Vec::new(),
             services_deployed: Vec::new(),
@@ -611,7 +632,8 @@ fn state_path(paths: &ExecPaths, template_id: &str) -> PathBuf {
 
 /// Roll back a previously applied template: delete its firewall comments,
 /// undo enabled/started/deployed services, and remove the apply record.
-/// Packages stay installed; the record names them instead.
+/// Packages stay installed and `sshd_config` edits stay in place; the record
+/// names both instead.
 ///
 /// # Errors
 ///
@@ -636,6 +658,7 @@ pub fn rollback_template(
     let mut outcome = RollbackOutcome {
         backup_dir: state.backup_dir.clone(),
         packages_left: state.packages_installed.clone(),
+        sshd_left: state.sshd_applied.clone(),
         ..RollbackOutcome::default()
     };
 
@@ -711,6 +734,37 @@ fn build_setup_firewall_spec(
 #[must_use]
 pub fn process_is_root() -> bool {
     toride_ssh::is_root()
+}
+
+/// Run one `sshd::edit` (flock → load → mutate → `sshd -t` install) to
+/// completion on the calling thread, with the auth-lockout guard ahead of the
+/// setter. Template applies run on the runtime's blocking pool, where the
+/// entered handle drives the future; tests call this without a runtime, so a
+/// dedicated current-thread runtime is built there.
+///
+/// # Errors
+///
+/// The edit path's own errors: lockout-guard/setter refusals
+/// (`SshdConfigInvalid`), lock, load, `sshd -t`, or privileged-install
+/// failures. The AST (and thus the live config) is untouched on refusals.
+fn sshd_edit_blocking(setting: SshdSetting) -> Result<(), toride_ssh::Error> {
+    let is_root = process_is_root();
+    let edit = toride_ssh::config::sshd::edit(is_root, move |ast| {
+        guard_sshd_auth_lockout(ast, setting)?;
+        apply_sshd_setting(ast, setting)
+    });
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle.block_on(edit),
+        Err(_) => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| {
+                toride_ssh::Error::Io(std::io::Error::other(format!(
+                    "tokio runtime for the sshd_config edit unavailable: {e}"
+                )))
+            })?
+            .block_on(edit),
+    }
 }
 
 fn unix_now() -> u64 {
