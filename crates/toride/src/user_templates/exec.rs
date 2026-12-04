@@ -9,8 +9,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use toride_apps::{
-    AppInstallOptions, Apps, AppsBlocking, AppsError, EnsureAppOutcome, Error as AppsFacadeError,
-    InstallMethod, InstallOptions, Target, plan_install,
+    AppInstallOptions, AppUninstallOptions, Apps, AppsBlocking, AppsError, BackendId,
+    EnsureAppOutcome, Error as AppsFacadeError, InstallMethod, InstallOptions, Target, TorideId,
+    UninstallAppOutcome, backends::DirectBackend, plan_install,
 };
 use ufw_kit::cloudflare::CloudflareRanges;
 use ufw_kit::paths::UfwPaths;
@@ -18,7 +19,7 @@ use ufw_kit::{Action, Address, Direction, Protocol, RuleSpec};
 
 use super::model::{
     ServiceState, TemplateError, TemplatePackage, UserTemplate, cf_preset_wipe_prefixes,
-    template_wipe_prefix, write_file_step,
+    package_app, template_wipe_prefix, write_file_step,
 };
 use crate::setup_bundles::{ConfigHint, InstallAction, registry_app};
 use crate::ssh_data::{SshdSetting, apply_sshd_setting, guard_sshd_auth_lockout};
@@ -39,6 +40,9 @@ pub struct ExecDeps {
     pub units_root: Option<PathBuf>,
     /// Manifest store override for tests (`None` = the platform default).
     pub manifest_path: Option<String>,
+    /// Direct-download install dir override for tests (`None` = the
+    /// detected default `~/.local/bin`, which tests must not write to).
+    pub direct_install_dir: Option<PathBuf>,
 }
 
 /// Where the systemd runner comes from.
@@ -64,6 +68,7 @@ impl ExecDeps {
             service_runner: ServiceRunner::System,
             units_root: None,
             manifest_path: None,
+            direct_install_dir: None,
         }
     }
 
@@ -72,11 +77,14 @@ impl ExecDeps {
         if let Some(path) = &self.manifest_path {
             builder = builder.manifest_path(path.clone());
         }
-        let apps = builder
-            .detect_backends()
-            .map_err(TemplateError::from)?
-            .build()
-            .map_err(TemplateError::from)?;
+        let mut builder = builder.detect_backends().map_err(TemplateError::from)?;
+        if let Some(dir) = &self.direct_install_dir {
+            let utf8 = dir
+                .to_str()
+                .ok_or_else(|| TemplateError::Io("direct install dir is not UTF-8".into()))?;
+            builder = builder.direct(DirectBackend::at(utf8));
+        }
+        let apps = builder.build().map_err(TemplateError::from)?;
         Ok(AppsBlocking::new(apps))
     }
 
@@ -183,8 +191,15 @@ pub struct TemplateApplyState {
     pub sshd_applied: Vec<String>,
     /// The pre-apply backup directory, when one was made.
     pub backup_dir: Option<String>,
-    /// Packages the facade installed (rollback reports them left-installed).
+    /// Packages the facade installed (rollback reports them left-installed,
+    /// or uninstalls them in uninstall mode).
     pub packages_installed: Vec<String>,
+    /// Registry manifest keys of `packages_installed`, in the same order:
+    /// the ids an uninstall-mode rollback replays through the facade.
+    /// `#[serde(default)]` keeps records written before uninstall mode
+    /// existed loadable (their ids re-derive from the package names).
+    #[serde(default)]
+    pub packages_installed_ids: Vec<String>,
     /// Units `deploy_unit` wrote (rollback stops and disables these).
     pub services_deployed: Vec<String>,
     /// Units the apply enabled (rollback disables these).
@@ -202,12 +217,31 @@ pub struct RollbackOutcome {
     pub service_actions: Vec<String>,
     /// Undo actions that failed, with reasons.
     pub service_failures: Vec<String>,
-    /// Packages reported left-installed.
+    /// Packages reported left-installed (default mode).
     pub packages_left: Vec<String>,
+    /// Packages an uninstall-mode rollback removed, as `<name>: <detail>`
+    /// lines.
+    pub packages_uninstalled: Vec<String>,
+    /// Package uninstalls that failed, as `<name>: <reason>` lines
+    /// (uninstall mode): a foreign or vanished install degrades here
+    /// instead of aborting the rule/service undo.
+    pub packages_failed: Vec<String>,
     /// `sshd_config` directives the apply wrote, reported left in place.
     pub sshd_left: Vec<String>,
     /// The backup directory from the apply, if recorded.
     pub backup_dir: Option<String>,
+}
+
+/// Which parts of an apply a rollback undoes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RollbackOptions {
+    /// Also uninstall the packages the apply installed, through the
+    /// toride-apps facade. Each uninstall replays the install manifest's
+    /// own record (never re-planned); a failure — record gone, foreign
+    /// install, elevation missing — degrades to a per-package failure
+    /// line and never aborts the rule/service undo. Distro packages need
+    /// root, same as the install path.
+    pub uninstall_packages: bool,
 }
 
 /// Apply a validated template end to end: backup, wipe the template's
@@ -240,6 +274,7 @@ pub fn apply_template(
         sshd_applied: Vec::new(),
         backup_dir: None,
         packages_installed: Vec::new(),
+        packages_installed_ids: Vec::new(),
         services_deployed: Vec::new(),
         services_enabled: Vec::new(),
         services_started: Vec::new(),
@@ -251,6 +286,9 @@ pub fn apply_template(
             match install_package(package, &mut apps) {
                 PackageResult::Installed(line) => {
                     state.packages_installed.push(package.name.clone());
+                    state
+                        .packages_installed_ids
+                        .push(TorideId::slugify(&package.name).as_str().to_owned());
                     outcome.packages_installed.push(line);
                 }
                 PackageResult::Present(line) => outcome.packages_present.push(line),
@@ -401,6 +439,7 @@ pub fn apply_setup_row(
             sshd_applied: Vec::new(),
             backup_dir: None,
             packages_installed: Vec::new(),
+            packages_installed_ids: Vec::new(),
             services_deployed: Vec::new(),
             services_enabled: Vec::new(),
             services_started: Vec::new(),
@@ -451,14 +490,17 @@ enum PackageResult {
 }
 
 fn install_package(package: &TemplatePackage, apps: &mut AppsBlocking) -> PackageResult {
-    install_inner(&package.name, &package.method, apps)
+    install_app(&package_app(package, &Target::host()), &package.name, apps)
 }
 
 fn install_inner(name: &str, method: &InstallMethod, apps: &mut AppsBlocking) -> PackageResult {
-    let app = registry_app(name, method);
-    let elevated = match plan_install(&app, &Target::host(), &InstallOptions::new()) {
+    install_app(&registry_app(name, method), name, apps)
+}
+
+fn install_app(app: &toride_registry::App, name: &str, apps: &mut AppsBlocking) -> PackageResult {
+    let elevated = match plan_install(app, &Target::host(), &InstallOptions::new()) {
         Ok(plan) => plan.requires_elevation,
-        Err(_) => matches!(method, InstallMethod::Distro { .. }),
+        Err(_) => matches!(app.install, InstallMethod::Distro { .. }),
     };
     if elevated && !process_is_root() {
         return PackageResult::Failed(format!(
@@ -466,7 +508,7 @@ fn install_inner(name: &str, method: &InstallMethod, apps: &mut AppsBlocking) ->
         ));
     }
     let options = AppInstallOptions::new().elevated(elevated);
-    match apps.ensure_installed(&app, options) {
+    match apps.ensure_installed(app, options) {
         Ok(EnsureAppOutcome::Installed { backend, .. }) => {
             PackageResult::Installed(format!("{name}: installed via {backend}"))
         }
@@ -633,7 +675,10 @@ fn state_path(paths: &ExecPaths, template_id: &str) -> PathBuf {
 /// Roll back a previously applied template: delete its firewall comments,
 /// undo enabled/started/deployed services, and remove the apply record.
 /// Packages stay installed and `sshd_config` edits stay in place; the record
-/// names both instead.
+/// names both instead. With [`RollbackOptions::uninstall_packages`] the
+/// recorded packages are additionally uninstalled through the facade —
+/// each failure degrades to [`RollbackOutcome::packages_failed`], never
+/// aborting the rule/service undo.
 ///
 /// # Errors
 ///
@@ -643,6 +688,7 @@ pub fn rollback_template(
     template_id: &str,
     deps: &ExecDeps,
     paths: &ExecPaths,
+    options: RollbackOptions,
 ) -> Result<RollbackOutcome, TemplateError> {
     let path = state_path(paths, template_id);
     let body = std::fs::read_to_string(&path).map_err(|e| {
@@ -657,7 +703,11 @@ pub fn rollback_template(
 
     let mut outcome = RollbackOutcome {
         backup_dir: state.backup_dir.clone(),
-        packages_left: state.packages_installed.clone(),
+        packages_left: if options.uninstall_packages {
+            Vec::new()
+        } else {
+            state.packages_installed.clone()
+        },
         sshd_left: state.sshd_applied.clone(),
         ..RollbackOutcome::default()
     };
@@ -681,8 +731,67 @@ pub fn rollback_template(
         undo_service(&manager, unit, true, false, &mut outcome);
     }
 
+    if options.uninstall_packages {
+        uninstall_recorded_packages(&state, deps, &mut outcome);
+    }
+
     std::fs::remove_file(&path).map_err(|e| TemplateError::Io(e.to_string()))?;
     Ok(outcome)
+}
+
+/// Uninstall every recorded package through the facade's record-replay
+/// arm: the plan comes from the install manifest's own record, never
+/// re-planned, and nothing toride did not record is ever touched (no
+/// `force`, so a foreign install is refused, not removed). Every failure —
+/// including the facade failing to build — lands as a per-package line in
+/// [`RollbackOutcome::packages_failed`].
+fn uninstall_recorded_packages(
+    state: &TemplateApplyState,
+    deps: &ExecDeps,
+    outcome: &mut RollbackOutcome,
+) {
+    if state.packages_installed.is_empty() {
+        return;
+    }
+    let Ok(mut apps) = deps.apps() else {
+        for name in &state.packages_installed {
+            outcome
+                .packages_failed
+                .push(format!("{name}: the toride-apps facade failed to build"));
+        }
+        return;
+    };
+    let distro_backed: std::collections::HashSet<String> = apps
+        .records()
+        .into_iter()
+        .filter(|(_, record)| matches!(record.backend, BackendId::Distro(_)))
+        .map(|(id, _)| id.as_str().to_owned())
+        .collect();
+    for (idx, name) in state.packages_installed.iter().enumerate() {
+        let id = match state.packages_installed_ids.get(idx) {
+            Some(id) => TorideId::parse(id)
+                .unwrap_or_else(|_| TorideId::slugify(&state.packages_installed[idx])),
+            None => TorideId::slugify(name),
+        };
+        let elevated = distro_backed.contains(id.as_str());
+        if elevated && !process_is_root() {
+            outcome.packages_failed.push(format!(
+                "{name}: requires root; run toride under sudo to uninstall distro packages"
+            ));
+            continue;
+        }
+        match apps.uninstall(&id, AppUninstallOptions::new().elevated(elevated)) {
+            Ok(UninstallAppOutcome::Removed { backend, .. }) => {
+                outcome
+                    .packages_uninstalled
+                    .push(format!("{name}: removed via {backend}"));
+            }
+            Ok(UninstallAppOutcome::AlreadyAbsent) => {
+                outcome.packages_uninstalled.push(name.clone());
+            }
+            Err(error) => outcome.packages_failed.push(format!("{name}: {error}")),
+        }
+    }
 }
 
 fn undo_service(

@@ -7,11 +7,13 @@ use std::path::PathBuf;
 
 use ipnet::IpNet;
 use serde::Deserialize;
-use toride_apps::{DistroFamily, InstallMethod};
+use toride_apps::{DistroFamily, InstallMethod, Target};
+use toride_registry::{App, Artifact, ArtifactKind, Checksum, ChecksumAlgo, Platform};
 use ufw_kit::cloudflare::{CF_PROXY_COMMENT_PREFIX, CF_SSH_COMMENT_PREFIX, CloudflareRanges};
 use ufw_kit::presets::PRESET_CF_COMMENT_PREFIX;
 use ufw_kit::{Action, Address, Direction, Protocol, ProtocolFilter, RuleSpec};
 
+use crate::setup_bundles::registry_app;
 use crate::ssh_data::{SshdSetting, sshd_setting_from_fields};
 
 /// Schema version this module parses; templates declare `template = "1"`.
@@ -226,6 +228,10 @@ struct RawPackage {
     method: String,
     #[serde(default)]
     version: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -502,6 +508,16 @@ fn parse_package_method(pkg: &RawPackage, id: &str) -> Result<InstallMethod, Tem
             ),
         )
     };
+    if pkg.method != "direct" && (pkg.url.is_some() || pkg.sha256.is_some()) {
+        return Err(invalid(
+            id,
+            format!(
+                "package {:?}: url and sha256 belong to method \"direct\"; method \
+                 {:?} installs through its own manager",
+                pkg.name, pkg.method
+            ),
+        ));
+    }
 
     match pkg.method.as_str() {
         "brew" => {
@@ -562,14 +578,102 @@ fn parse_package_method(pkg: &RawPackage, id: &str) -> Result<InstallMethod, Tem
             tool: pkg.name.clone(),
             version: pkg.version.clone(),
         }),
+        "direct" => parse_direct_method(pkg, id),
         other => Err(invalid(
             id,
             format!(
                 "unknown package method {other:?} (known: brew, cask, debian, \
-                 ubuntu, fedora, arch, alpine, npm, cargo, pipx, uv, mise)"
+                 ubuntu, fedora, arch, alpine, npm, cargo, pipx, uv, mise, direct)"
             ),
         )),
     }
+}
+
+fn parse_direct_method(pkg: &RawPackage, id: &str) -> Result<InstallMethod, TemplateError> {
+    if pkg.version.is_some() {
+        return Err(invalid(
+            id,
+            format!(
+                "package {:?}: method \"direct\" takes no version pin (the URL \
+                 already names the exact artifact)",
+                pkg.name
+            ),
+        ));
+    }
+    let Some(url) = pkg.url.as_deref() else {
+        return Err(invalid(
+            id,
+            format!(
+                "package {:?}: method \"direct\" requires url (the artifact's \
+                 download address)",
+                pkg.name
+            ),
+        ));
+    };
+    let Some(sha256) = pkg.sha256.as_deref() else {
+        return Err(invalid(
+            id,
+            format!(
+                "package {:?}: method \"direct\" requires sha256 (the artifact's \
+                 64-hex digest, verified before install)",
+                pkg.name
+            ),
+        ));
+    };
+    if url.trim().is_empty() {
+        return Err(invalid(
+            id,
+            format!("package {:?}: url must not be empty", pkg.name),
+        ));
+    }
+    if !ChecksumAlgo::Sha256.is_valid_digest(sha256) {
+        return Err(invalid(
+            id,
+            format!(
+                "package {:?}: sha256 must be exactly 64 hex characters",
+                pkg.name
+            ),
+        ));
+    }
+    Ok(InstallMethod::Direct {
+        url: url.to_string(),
+        checksum: Some(Checksum {
+            algo: ChecksumAlgo::Sha256,
+            digest: sha256.to_ascii_lowercase(),
+        }),
+        arch: None,
+    })
+}
+
+/// The registry `App` a template package plans and executes through: the
+/// shared [`registry_app`] shape, with a `direct` package's claims made
+/// honest against `target` — the method and artifact carry the target's
+/// os/arch, so the direct pipeline cannot install a foreign-arch artifact,
+/// and the artifact entry mirrors the declared url + sha256.
+#[must_use]
+pub fn package_app(package: &TemplatePackage, target: &Target) -> App {
+    let mut app = registry_app(&package.name, &package.method);
+    let InstallMethod::Direct { url, checksum, .. } = &package.method else {
+        return app;
+    };
+    app.install = InstallMethod::Direct {
+        url: url.clone(),
+        checksum: checksum.clone(),
+        arch: Some(target.arch),
+    };
+    app.platforms = vec![Platform {
+        os: target.os,
+        arch: Some(target.arch),
+        min_release: None,
+    }];
+    app.artifacts = vec![Artifact {
+        url: url.clone(),
+        checksum: checksum.clone(),
+        os: Some(target.os),
+        arch: Some(target.arch),
+        kind: ArtifactKind::Bottle,
+    }];
+    app
 }
 
 fn parse_rule(rule: &RawRule, id: &str, idx: usize) -> Result<TemplateRule, TemplateError> {

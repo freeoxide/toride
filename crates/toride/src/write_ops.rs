@@ -11,8 +11,9 @@ use ufw_kit::cloudflare::{
 
 use crate::setup_bundles::InstallAction;
 use crate::user_templates::{
-    ExecDeps, ExecPaths, TemplateError, UserTemplate, apply_managed_firewall_rules,
-    apply_setup_row, apply_template, rollback_template, uses_cloudflare,
+    ExecDeps, ExecPaths, RollbackOptions, TemplateError, UserTemplate,
+    apply_managed_firewall_rules, apply_setup_row, apply_template, rollback_template,
+    uses_cloudflare,
 };
 
 /// One system mutation requested by a TUI section.
@@ -31,10 +32,14 @@ pub enum WriteOp {
         /// The parsed template.
         template: UserTemplate,
     },
-    /// Roll a previously applied template back (rules + services).
+    /// Roll a previously applied template back (rules + services, plus the
+    /// recorded packages when `uninstall_packages` is set — a destructive
+    /// opt-in the confirm dialog must disclose).
     TemplateRollback {
         /// The template id whose apply state to replay.
         template_id: String,
+        /// Also uninstall the packages the apply installed.
+        uninstall_packages: bool,
     },
     /// Ensure a prebuilt managed rule set (label names it for the toast).
     FirewallRules {
@@ -102,7 +107,7 @@ impl WriteOp {
         match self {
             Self::SetupRow { row_id, .. } => row_id.clone(),
             Self::TemplateApply { template } => format!("template:{}", template.id),
-            Self::TemplateRollback { template_id } => {
+            Self::TemplateRollback { template_id, .. } => {
                 format!("template-rollback:{template_id}")
             }
             Self::FirewallRules { label, .. }
@@ -164,16 +169,18 @@ fn execute_blocking(op: WriteOp, ranges: &CloudflareRanges) -> Result<WriteOutco
                 .map_err(write_error(&tag, &template.id))?;
             summarize_template_apply(&template.id, &outcome)
         }
-        WriteOp::TemplateRollback { template_id } => {
-            let outcome = rollback_template(&template_id, &deps, &paths)
-                .map_err(write_error(&tag, &template_id))?;
-            WriteOutcome {
-                summary: format!(
-                    "rolled back {template_id}: {} rule(s) deleted, {} service action(s)",
-                    outcome.rules_deleted.len(),
-                    outcome.service_actions.len()
-                ),
-            }
+        WriteOp::TemplateRollback {
+            template_id,
+            uninstall_packages,
+        } => {
+            let outcome = rollback_template(
+                &template_id,
+                &deps,
+                &paths,
+                RollbackOptions { uninstall_packages },
+            )
+            .map_err(write_error(&tag, &template_id))?;
+            summarize_template_rollback(&template_id, &outcome, uninstall_packages)
         }
         WriteOp::FirewallRules {
             rules,
@@ -316,6 +323,37 @@ fn summarize_template_apply(
     if let Some(first) = outcome.packages_failed.first() {
         summary.push_str(", package FAILED: ");
         summary.push_str(first);
+    }
+    WriteOutcome { summary }
+}
+
+fn summarize_template_rollback(
+    id: &str,
+    outcome: &crate::user_templates::RollbackOutcome,
+    uninstall_packages: bool,
+) -> WriteOutcome {
+    use std::fmt::Write as _;
+    let mut summary = format!(
+        "rolled back {id}: {} rule(s) deleted, {} service action(s)",
+        outcome.rules_deleted.len(),
+        outcome.service_actions.len()
+    );
+    if uninstall_packages {
+        let _ = write!(
+            summary,
+            ", {} package(s) uninstalled",
+            outcome.packages_uninstalled.len()
+        );
+        if let Some(first) = outcome.packages_failed.first() {
+            summary.push_str(", uninstall FAILED: ");
+            summary.push_str(first);
+        }
+    } else {
+        let _ = write!(
+            summary,
+            ", {} package(s) left installed",
+            outcome.packages_left.len()
+        );
     }
     WriteOutcome { summary }
 }

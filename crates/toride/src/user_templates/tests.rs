@@ -5,7 +5,8 @@ use ipnet::IpNet;
 use tempfile::TempDir;
 
 use super::exec::{
-    ExecDeps, ExecPaths, ServiceRunner, apply_setup_row, apply_template, rollback_template,
+    ExecDeps, ExecPaths, RollbackOptions, ServiceRunner, apply_setup_row, apply_template,
+    rollback_template,
 };
 use super::loader::load_user_templates;
 use super::model::{
@@ -425,6 +426,7 @@ struct FakeWorld {
     _units: TempDir,
     _apps_fake: Arc<toride_runner::FakeRunner>,
     _service_fake: Arc<toride_runner::FakeRunner>,
+    direct_dir: Option<TempDir>,
 }
 
 fn ufw_status_fake() -> ufw_kit::command::FakeRunner {
@@ -451,6 +453,24 @@ fn fake_world_with(
     ufw_fake: ufw_kit::command::FakeRunner,
     service_fake: Arc<toride_runner::FakeRunner>,
 ) -> FakeWorld {
+    fake_world_in(ufw_fake, service_fake, None)
+}
+
+/// A world whose direct downloads install into a test-owned directory, so a
+/// direct package never writes the host's `~/.local/bin`.
+fn fake_world_with_direct_dir(
+    ufw_fake: ufw_kit::command::FakeRunner,
+    service_fake: Arc<toride_runner::FakeRunner>,
+    direct_dir: TempDir,
+) -> FakeWorld {
+    fake_world_in(ufw_fake, service_fake, Some(direct_dir))
+}
+
+fn fake_world_in(
+    ufw_fake: ufw_kit::command::FakeRunner,
+    service_fake: Arc<toride_runner::FakeRunner>,
+    direct_dir: Option<TempDir>,
+) -> FakeWorld {
     let data = TempDir::new().unwrap();
     let units = TempDir::new().unwrap();
     let apps_fake = Arc::new(toride_runner::FakeRunner::new());
@@ -461,6 +481,7 @@ fn fake_world_with(
         service_runner: ServiceRunner::Shared(service_fake.clone()),
         units_root: Some(units.path().to_path_buf()),
         manifest_path: Some(data.path().join("manifest.json").display().to_string()),
+        direct_install_dir: direct_dir.as_ref().map(|dir| dir.path().to_path_buf()),
     };
     let paths = ExecPaths::under(data.path());
     FakeWorld {
@@ -470,6 +491,7 @@ fn fake_world_with(
         _units: units,
         _apps_fake: apps_fake,
         _service_fake: service_fake,
+        direct_dir,
     }
 }
 
@@ -517,7 +539,13 @@ fn rollback_removes_state_and_reports_deleted_rules() {
     let ranges = ufw_kit::cloudflare::embedded_fallback();
 
     apply_template(&template, &ranges, &world.deps, &world.paths).unwrap();
-    let rolled = rollback_template("fw-rollback", &world.deps, &world.paths).unwrap();
+    let rolled = rollback_template(
+        "fw-rollback",
+        &world.deps,
+        &world.paths,
+        RollbackOptions::default(),
+    )
+    .unwrap();
     assert_eq!(rolled.rules_deleted.len(), 1);
     assert!(
         rolled.rules_deleted[0]
@@ -526,7 +554,12 @@ fn rollback_removes_state_and_reports_deleted_rules() {
     );
     assert!(!world.paths.state_dir.join("fw-rollback.json").exists());
 
-    let again = rollback_template("fw-rollback", &world.deps, &world.paths);
+    let again = rollback_template(
+        "fw-rollback",
+        &world.deps,
+        &world.paths,
+        RollbackOptions::default(),
+    );
     assert!(matches!(
         again,
         Err(TemplateError::NoApplyState(ref id)) if id == "fw-rollback"
@@ -553,7 +586,13 @@ fn failed_file_step_after_firewall_still_records_apply_state() {
     assert_eq!(state.rule_comments.len(), 1);
     assert!(state.backup_dir.is_some());
 
-    let rolled = rollback_template("partial", &world.deps, &world.paths).unwrap();
+    let rolled = rollback_template(
+        "partial",
+        &world.deps,
+        &world.paths,
+        RollbackOptions::default(),
+    )
+    .unwrap();
     assert_eq!(rolled.rules_deleted.len(), 1);
     assert!(!world.paths.state_dir.join("partial.json").exists());
 }
@@ -587,7 +626,13 @@ fn failed_rule_ensure_still_records_the_rules_ensured_so_far() {
     assert_eq!(state.rule_comments, vec![rules[0].0.clone()]);
     assert!(state.backup_dir.is_some());
 
-    let rolled = rollback_template("partial-fw", &world.deps, &world.paths).unwrap();
+    let rolled = rollback_template(
+        "partial-fw",
+        &world.deps,
+        &world.paths,
+        RollbackOptions::default(),
+    )
+    .unwrap();
     assert_eq!(rolled.rules_deleted.len(), 1);
     assert!(!world.paths.state_dir.join("partial-fw.json").exists());
 }
@@ -617,7 +662,13 @@ fn failed_service_state_after_deploy_still_records_the_deployed_unit() {
     let state: super::exec::TemplateApplyState = serde_json::from_str(&body).unwrap();
     assert_eq!(state.services_deployed, vec!["fake.service".to_string()]);
 
-    let rolled = rollback_template("svc-boundary", &world.deps, &world.paths).unwrap();
+    let rolled = rollback_template(
+        "svc-boundary",
+        &world.deps,
+        &world.paths,
+        RollbackOptions::default(),
+    )
+    .unwrap();
     assert!(
         rolled
             .service_actions
@@ -877,4 +928,435 @@ fn legacy_apply_state_without_sshd_field_still_loads() {
     let state: super::exec::TemplateApplyState = serde_json::from_str(legacy).unwrap();
     assert_eq!(state.template_id, "old");
     assert_eq!(state.sshd_applied, [] as [String; 0]);
+}
+
+/// Records written before uninstall mode existed must still load: the
+/// manifest-key list defaults to empty and rollback re-derives the ids.
+#[test]
+fn legacy_apply_state_without_package_ids_still_loads() {
+    let legacy = r#"{"template_id":"old","applied_at":1,"rule_comments":[],"backup_dir":null,"packages_installed":["some-pkg"],"services_deployed":[],"services_enabled":[],"services_started":[]}"#;
+    let state: super::exec::TemplateApplyState = serde_json::from_str(legacy).unwrap();
+    assert_eq!(state.packages_installed, vec!["some-pkg".to_string()]);
+    assert_eq!(state.packages_installed_ids, Vec::<String>::new());
+}
+
+// ── [[packages]] method = "direct" ────────────────────────────────────────
+
+use toride_apps::{InstallMethod, Os, Target};
+use toride_registry::{ArtifactKind, Checksum, ChecksumAlgo, Platform};
+
+use super::model::package_app;
+
+/// sha256 of the bytes the test server serves (`b"hello"`).
+const HELLO_SHA256: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+const HELLO_BYTES: &[u8] = b"hello";
+
+fn direct_toml(name: &str, url: &str, sha256: &str) -> String {
+    format!(
+        "template = \"1\"\nid = \"d\"\nname = \"n\"\n[[packages]]\nname = \"{name}\"\nmethod = \"direct\"\nurl = \"{url}\"\nsha256 = \"{sha256}\"\n"
+    )
+}
+
+#[test]
+fn direct_package_parses_with_url_and_sha256() {
+    let template = parse_str(&direct_toml(
+        "hello-tool",
+        "https://example.test/hello-tool",
+        "2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824",
+    ))
+    .unwrap();
+    assert_eq!(
+        template.packages[0].method,
+        InstallMethod::Direct {
+            url: "https://example.test/hello-tool".to_string(),
+            checksum: Some(Checksum {
+                algo: ChecksumAlgo::Sha256,
+                digest: HELLO_SHA256.to_string(),
+            }),
+            arch: None,
+        }
+    );
+}
+
+#[test]
+fn direct_package_requires_both_url_and_sha256() {
+    let head = "template = \"1\"\nid = \"d\"\nname = \"n\"\n[[packages]]\nname = \"hello-tool\"\nmethod = \"direct\"\n";
+    let no_url = parse_str(&format!("{head}sha256 = \"{HELLO_SHA256}\"\n")).unwrap_err();
+    assert!(
+        no_url.to_string().contains("requires url"),
+        "missing url must be refused: {no_url}"
+    );
+    let no_sha = parse_str(&format!(
+        "{head}url = \"https://example.test/hello-tool\"\n"
+    ))
+    .unwrap_err();
+    assert!(
+        no_sha.to_string().contains("requires sha256"),
+        "missing sha256 must be refused: {no_sha}"
+    );
+}
+
+#[test]
+fn direct_package_rejects_a_malformed_sha256() {
+    for sha256 in [
+        "abc",
+        &"a".repeat(63),
+        &"a".repeat(65),
+        &format!("{}g", "a".repeat(63)),
+    ] {
+        let text = direct_toml("hello-tool", "https://example.test/hello-tool", sha256);
+        let err = parse_str(&text).unwrap_err();
+        assert!(
+            err.to_string().contains("64 hex characters"),
+            "sha256 {sha256:?} must be refused: {err}"
+        );
+    }
+}
+
+#[test]
+fn direct_package_takes_no_version_pin() {
+    let text = format!(
+        "template = \"1\"\nid = \"d\"\nname = \"n\"\n[[packages]]\nname = \"hello-tool\"\nmethod = \"direct\"\nurl = \"https://example.test/hello-tool\"\nsha256 = \"{HELLO_SHA256}\"\nversion = \"1.0\"\n"
+    );
+    let err = parse_str(&text).unwrap_err();
+    assert!(
+        err.to_string().contains("takes no version pin"),
+        "the URL already names the artifact: {err}"
+    );
+}
+
+#[test]
+fn url_and_sha256_are_rejected_on_manager_methods() {
+    for (method, extra) in [
+        ("cargo", "url = \"https://example.test/hello-tool\"\n"),
+        ("brew", "sha256 = \"a\"\n"),
+        (
+            "mise",
+            "url = \"https://example.test/hello-tool\"\nsha256 = \"b\"\n",
+        ),
+    ] {
+        let text = format!(
+            "template = \"1\"\nid = \"d\"\nname = \"n\"\n[[packages]]\nname = \"hello-tool\"\nmethod = \"{method}\"\n{extra}"
+        );
+        let err = parse_str(&text).unwrap_err();
+        assert!(
+            err.to_string().contains("belong to method \"direct\""),
+            "method {method:?} must refuse direct-only fields: {err}"
+        );
+    }
+}
+
+#[test]
+fn package_app_claims_only_the_planning_target_for_direct() {
+    let template = parse_str(&direct_toml(
+        "hello-tool",
+        "https://example.test/hello-tool",
+        HELLO_SHA256,
+    ))
+    .unwrap();
+    let target = Target::new(Os::Linux, toride_registry::Arch::X86_64);
+    let app = package_app(&template.packages[0], &target);
+    assert_eq!(
+        app.install,
+        InstallMethod::Direct {
+            url: "https://example.test/hello-tool".to_string(),
+            checksum: Some(Checksum {
+                algo: ChecksumAlgo::Sha256,
+                digest: HELLO_SHA256.to_string(),
+            }),
+            arch: Some(toride_registry::Arch::X86_64),
+        }
+    );
+    assert_eq!(
+        app.platforms,
+        vec![Platform {
+            os: Os::Linux,
+            arch: Some(toride_registry::Arch::X86_64),
+            min_release: None,
+        }]
+    );
+    assert_eq!(app.artifacts.len(), 1);
+    assert_eq!(app.artifacts[0].url, "https://example.test/hello-tool");
+    assert_eq!(app.artifacts[0].os, Some(Os::Linux));
+    assert_eq!(app.artifacts[0].kind, ArtifactKind::Bottle);
+    assert_eq!(
+        app.artifacts[0].checksum.as_ref().unwrap().digest,
+        HELLO_SHA256
+    );
+
+    let managed = parse_str(
+        "template = \"1\"\nid = \"d\"\nname = \"n\"\n[[packages]]\nname = \"rg\"\nmethod = \"cargo\"\n",
+    )
+    .unwrap();
+    let app = package_app(&managed.packages[0], &target);
+    assert!(app.platforms.is_empty(), "manager methods claim nothing");
+    assert!(
+        app.artifacts.is_empty(),
+        "manager methods carry no artifact"
+    );
+}
+
+#[test]
+fn preview_shows_the_direct_url_and_checksum() {
+    let template = parse_str(&direct_toml(
+        "hello-tool",
+        "https://example.test/hello-tool",
+        HELLO_SHA256,
+    ))
+    .unwrap();
+    let shown = preview(
+        &template,
+        &ufw_kit::cloudflare::embedded_fallback(),
+        &Target::host(),
+    )
+    .unwrap();
+    assert_eq!(shown.packages.len(), 1);
+    let summary = shown.packages[0].plan.as_ref().unwrap();
+    assert!(
+        summary.contains("https://example.test/hello-tool"),
+        "the plan must name the download: {summary}"
+    );
+    assert!(
+        summary.contains(HELLO_SHA256),
+        "the plan must show the checksum verification: {summary}"
+    );
+    assert!(
+        shown
+            .warnings
+            .iter()
+            .any(|w| w.contains("sha256") && w.contains("refused")),
+        "the preview must disclose the checksum gate: {:?}",
+        shown.warnings
+    );
+}
+
+#[test]
+fn preview_reports_an_unsupported_direct_archive() {
+    let template = parse_str(&direct_toml(
+        "hello-tool",
+        "https://example.test/hello-tool.zip",
+        HELLO_SHA256,
+    ))
+    .unwrap();
+    let shown = preview(
+        &template,
+        &ufw_kit::cloudflare::embedded_fallback(),
+        &Target::host(),
+    )
+    .unwrap();
+    let reason = shown.packages[0].plan.as_ref().unwrap_err();
+    assert!(
+        reason.contains("cannot extract"),
+        "a .zip artifact is refused at plan time: {reason}"
+    );
+}
+
+// ── rollback package uninstall ───────────────────────────────────────────
+
+fn serve_bytes_once(body: &'static [u8], name: &str) -> String {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}/{name}");
+    std::thread::spawn(move || {
+        if let Ok((mut sock, _)) = listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf);
+            let header = format!(
+                "HTTP/1.0 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(header.as_bytes());
+            let _ = sock.write_all(body);
+            let _ = sock.flush();
+        }
+    });
+    url
+}
+
+fn direct_exec_template(id: &str, url: &str) -> UserTemplate {
+    parse_str(&format!(
+        "template = \"1\"\nid = \"{id}\"\nname = \"n\"\n[[packages]]\nname = \"hello-tool\"\nmethod = \"direct\"\nurl = \"{url}\"\nsha256 = \"{HELLO_SHA256}\"\n"
+    ))
+    .unwrap()
+}
+
+/// The full direct pipeline through `apply_template`: the download comes
+/// from a loopback server, the binary lands in the test-owned install dir,
+/// and the apply state records the manifest key for the uninstall rollback.
+#[test]
+fn apply_template_installs_a_direct_package_into_the_test_dir() {
+    let dir = TempDir::new().unwrap();
+    let url = serve_bytes_once(HELLO_BYTES, "hello-tool");
+    let world = fake_world_with_direct_dir(ufw_status_fake(), Arc::new(service_active_fake()), dir);
+    let template = direct_exec_template("direct-exec", &url);
+    let ranges = ufw_kit::cloudflare::embedded_fallback();
+
+    let outcome = apply_template(&template, &ranges, &world.deps, &world.paths).unwrap();
+    assert!(outcome.packages_failed.is_empty(), "{outcome:?}");
+    assert_eq!(outcome.packages_installed.len(), 1, "{outcome:?}");
+    let state = outcome.state.unwrap();
+    assert_eq!(state.packages_installed, vec!["hello-tool".to_string()]);
+    assert_eq!(state.packages_installed_ids, vec!["hello-tool".to_string()]);
+    let binary = world.direct_dir.as_ref().unwrap().path().join("hello-tool");
+    assert_eq!(std::fs::read(&binary).unwrap(), HELLO_BYTES);
+}
+
+/// Uninstall-mode rollback removes exactly the recorded packages and
+/// nothing else: the manifest record replays, the binary goes, the state
+/// file goes.
+#[test]
+fn rollback_with_uninstall_removes_the_recorded_packages() {
+    let dir = TempDir::new().unwrap();
+    let url = serve_bytes_once(HELLO_BYTES, "hello-tool");
+    let world = fake_world_with_direct_dir(ufw_status_fake(), Arc::new(service_active_fake()), dir);
+    let template = direct_exec_template("direct-uninstall", &url);
+    let ranges = ufw_kit::cloudflare::embedded_fallback();
+    apply_template(&template, &ranges, &world.deps, &world.paths).unwrap();
+
+    let rolled = rollback_template(
+        "direct-uninstall",
+        &world.deps,
+        &world.paths,
+        RollbackOptions {
+            uninstall_packages: true,
+        },
+    )
+    .unwrap();
+    assert!(rolled.packages_failed.is_empty(), "{rolled:?}");
+    assert_eq!(rolled.packages_uninstalled.len(), 1, "{rolled:?}");
+    assert!(
+        rolled.packages_uninstalled[0].contains("hello-tool"),
+        "{rolled:?}"
+    );
+    assert!(
+        rolled.packages_left.is_empty(),
+        "uninstall mode reports nothing left: {rolled:?}"
+    );
+    assert!(
+        !world
+            .direct_dir
+            .as_ref()
+            .unwrap()
+            .path()
+            .join("hello-tool")
+            .exists(),
+        "the installed binary must be gone"
+    );
+    assert!(
+        !world.paths.state_dir.join("direct-uninstall.json").exists(),
+        "the apply record must be removed"
+    );
+}
+
+/// Default rollback keeps the packages and reports them left-installed.
+#[test]
+fn rollback_without_uninstall_reports_packages_left() {
+    let world = fake_world();
+    let template = parse_str(
+        "template = \"1\"\nid = \"pkg-left\"\nname = \"n\"\n[[packages]]\nname = \"hello-fake\"\nmethod = \"cargo\"\n",
+    )
+    .unwrap();
+    let ranges = ufw_kit::cloudflare::embedded_fallback();
+    apply_template(&template, &ranges, &world.deps, &world.paths).unwrap();
+
+    let rolled = rollback_template(
+        "pkg-left",
+        &world.deps,
+        &world.paths,
+        RollbackOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(rolled.packages_left, vec!["hello-fake".to_string()]);
+    assert!(
+        rolled.packages_uninstalled.is_empty(),
+        "default mode uninstalls nothing: {rolled:?}"
+    );
+    assert!(rolled.packages_failed.is_empty(), "{rolled:?}");
+}
+
+/// A recorded package the facade knows nothing about (record gone, or a
+/// legacy record without manifest keys) degrades to a per-package failure
+/// line: the rule and service undo still run and the state file is still
+/// removed.
+#[test]
+fn rollback_uninstall_degrades_to_failure_lines_without_blocking_the_undo() {
+    let world = fake_world();
+    let state = serde_json::json!({
+        "template_id": "ghost",
+        "applied_at": 1,
+        "rule_comments": ["toride:tpl:ghost:0:"],
+        "backup_dir": null,
+        "packages_installed": ["ghost-pkg"],
+        "services_started": ["ghost.service"],
+        "services_deployed": [],
+        "services_enabled": []
+    });
+    std::fs::create_dir_all(&world.paths.state_dir).unwrap();
+    std::fs::write(
+        world.paths.state_dir.join("ghost.json"),
+        serde_json::to_string_pretty(&state).unwrap(),
+    )
+    .unwrap();
+
+    let rolled = rollback_template(
+        "ghost",
+        &world.deps,
+        &world.paths,
+        RollbackOptions {
+            uninstall_packages: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(rolled.rules_deleted.len(), 1, "{rolled:?}");
+    assert!(
+        rolled
+            .service_actions
+            .iter()
+            .any(|a| a.contains("ghost.service")),
+        "the service undo must still run: {rolled:?}"
+    );
+    assert_eq!(rolled.packages_failed.len(), 1, "{rolled:?}");
+    assert!(
+        rolled.packages_failed[0].contains("ghost-pkg"),
+        "the unrecorded package must degrade to a failure line: {rolled:?}"
+    );
+    assert!(
+        rolled.packages_uninstalled.is_empty(),
+        "the unrecorded package cannot uninstall: {rolled:?}"
+    );
+    assert!(
+        !world.paths.state_dir.join("ghost.json").exists(),
+        "the apply record must still be removed"
+    );
+}
+
+/// A direct package whose plan refuses (an archive the pipeline cannot
+/// extract) degrades to a package failure line at exec time, without any
+/// network activity.
+#[test]
+fn failed_direct_plan_degrades_to_a_package_failure_line() {
+    let world = fake_world();
+    let template = direct_exec_template(
+        "direct-refused",
+        "https://never-contacted.invalid/hello-tool.zip",
+    );
+    let ranges = ufw_kit::cloudflare::embedded_fallback();
+
+    let outcome = apply_template(&template, &ranges, &world.deps, &world.paths).unwrap();
+    assert!(
+        outcome.packages_installed.is_empty(),
+        "a refused plan installs nothing: {outcome:?}"
+    );
+    assert_eq!(outcome.packages_failed.len(), 1, "{outcome:?}");
+    assert!(
+        outcome.packages_failed[0].contains("cannot extract"),
+        "{outcome:?}"
+    );
+    let body = std::fs::read_to_string(world.paths.state_dir.join("direct-refused.json")).unwrap();
+    let state: super::exec::TemplateApplyState = serde_json::from_str(&body).unwrap();
+    assert!(
+        state.packages_installed.is_empty(),
+        "the refused package must not be recorded as installed"
+    );
 }

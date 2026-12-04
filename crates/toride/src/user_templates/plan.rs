@@ -5,8 +5,7 @@ use toride_apps::{InstallOptions, Target, plan_install};
 use ufw_kit::cloudflare::{CloudflareRanges, RangeSource};
 use ufw_kit::rule::render_rule_args;
 
-use super::model::{TemplateError, UserTemplate, uses_cloudflare};
-use crate::setup_bundles::registry_app;
+use super::model::{TemplateError, UserTemplate, package_app, uses_cloudflare};
 
 /// The host target previews plan against (compile-time OS/arch).
 #[must_use]
@@ -80,11 +79,24 @@ pub fn preview(
         }
     }
 
+    if template
+        .packages
+        .iter()
+        .any(|pkg| matches!(pkg.method, toride_apps::InstallMethod::Direct { .. }))
+    {
+        warnings.push(
+            "installs a direct download: the file is fetched over the network \
+             and refused unless its sha256 matches the digest declared in the \
+             template"
+                .to_string(),
+        );
+    }
+
     let packages = template
         .packages
         .iter()
         .map(|pkg| {
-            let app = registry_app(&pkg.name, &pkg.method);
+            let app = package_app(pkg, target);
             PackagePreview {
                 name: pkg.name.clone(),
                 plan: plan_install(&app, target, &InstallOptions::new())

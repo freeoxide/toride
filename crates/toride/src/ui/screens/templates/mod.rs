@@ -100,8 +100,11 @@ pub enum TemplatesPane {
 enum UtKind {
     /// Apply the captured template end to end.
     Apply,
-    /// Roll the captured template's last apply back.
+    /// Roll the captured template's last apply back; recorded packages
+    /// stay installed.
     Rollback,
+    /// Roll back AND uninstall the packages the apply installed.
+    RollbackAndUninstall,
 }
 
 /// The user-template action awaiting confirmation, bound to the template id
@@ -118,7 +121,8 @@ struct UtAction {
 /// area.
 ///
 /// The catalogue pane is read-only. `Tab` switches to the user-templates
-/// pane, where `a` applies and `r` rolls back a template through
+/// pane, where `a` applies and `r` rolls back a template (`R` adds the
+/// destructive package uninstall) through
 /// [`crate::write_ops::WriteOp`]s the app loop executes off the UI thread.
 pub struct TemplatesContent {
     /// Whether the catalogue could be collected at all. `false` means the
@@ -291,6 +295,9 @@ impl TemplatesContent {
                 KeyCode::Char('r') => {
                     self.open_confirm(UtKind::Rollback);
                 }
+                KeyCode::Char('R') => {
+                    self.open_confirm(UtKind::RollbackAndUninstall);
+                }
                 KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('h') => self.ut_detail = false,
                 _ => {}
             }
@@ -310,6 +317,7 @@ impl TemplatesContent {
             }
             KeyCode::Char('a') => self.open_confirm(UtKind::Apply),
             KeyCode::Char('r') => self.open_confirm(UtKind::Rollback),
+            KeyCode::Char('R') => self.open_confirm(UtKind::RollbackAndUninstall),
             KeyCode::Esc => return Some(Action::Back),
             _ => {}
         }
@@ -332,10 +340,17 @@ impl TemplatesContent {
                 message.push_str(", installs packages, changes firewall, writes files");
                 message
             }
-            UtKind::Rollback => {
+            UtKind::Rollback => format!(
+                "roll back template '{}'? deletes its rules, undoes services; \
+                 packages stay installed",
+                template.id
+            ),
+            UtKind::RollbackAndUninstall => {
+                let count = template.packages.len();
                 format!(
-                    "roll back template '{}'? deletes its rules, undoes services",
-                    template.id
+                    "roll back template '{}' AND uninstall its {} package(s)? \
+                     deletes its rules, undoes services, uninstalls the packages",
+                    template.id, count
                 )
             }
         };
@@ -366,6 +381,11 @@ impl TemplatesContent {
             },
             UtKind::Rollback => crate::write_ops::WriteOp::TemplateRollback {
                 template_id: template_id.clone(),
+                uninstall_packages: false,
+            },
+            UtKind::RollbackAndUninstall => crate::write_ops::WriteOp::TemplateRollback {
+                template_id: template_id.clone(),
+                uninstall_packages: true,
             },
         };
         self.pending_ops.push(op);
@@ -505,7 +525,7 @@ impl TemplatesContent {
 
     fn build_user_list_lines(&self, p: Palette) -> Vec<Line<'static>> {
         let mut lines = vec![Line::from(Span::styled(
-            "enter: detail   a: apply   r: rollback",
+            "enter: detail   a: apply   r: rollback   R: rollback + uninstall packages",
             Style::new().fg(p.text_muted),
         ))];
         if self.user_templates.is_empty() {
@@ -629,7 +649,7 @@ impl TemplatesContent {
         }
         lines.push(Line::raw(""));
         lines.push(Line::from(Span::styled(
-            "a: apply   r: rollback last apply   esc: back",
+            "a: apply   r: rollback last apply   R: rollback + uninstall packages   esc: back",
             Style::new().fg(p.text_muted),
         )));
         lines
@@ -1277,6 +1297,106 @@ mod tests {
         assert!(
             out.contains("sshd: set PasswordAuthentication = \"no\""),
             "detail must show the exact directive change: {out}"
+        );
+    }
+
+    // ── rollback package uninstall (shift-R) ─────────────────────────────
+
+    fn ut_entry_with_package(id: &str) -> UserTemplateEntry {
+        let text = format!(
+            "template = \"1\"\nid = \"{id}\"\nname = \"n\"\n[[packages]]\nname = \"hello-fake\"\nmethod = \"cargo\"\n"
+        );
+        UserTemplateEntry {
+            path: format!("{id}.toml"),
+            result: crate::user_templates::parse_template(std::path::Path::new("t.toml"), &text),
+            preview: None,
+            needs_live_ranges: false,
+        }
+    }
+
+    #[test]
+    fn rollback_confirm_states_packages_stay_installed() {
+        let mut c = TemplatesContent::new();
+        c.set_available(true);
+        c.pane = TemplatesPane::UserTemplates;
+        c.set_user_templates(vec![ut_entry_with_package("keep")]);
+        c.handle_key(KeyCode::Char('r'));
+        assert!(c.confirm.is_some());
+        let out = render_to_string(&mut c, 140, 30);
+        assert!(
+            out.contains("packages stay installed"),
+            "the plain rollback confirm must state the package fate: {out}"
+        );
+        c.handle_key(KeyCode::Char('y'));
+        match c.drain_write_ops().first() {
+            Some(crate::write_ops::WriteOp::TemplateRollback {
+                template_id,
+                uninstall_packages,
+            }) => {
+                assert_eq!(template_id, "keep");
+                assert!(!uninstall_packages);
+            }
+            other => panic!("expected the plain rollback op, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rollback_uninstall_confirm_discloses_packages_and_captures_id_at_open() {
+        let mut c = TemplatesContent::new();
+        c.set_available(true);
+        c.pane = TemplatesPane::UserTemplates;
+        c.set_user_templates(vec![
+            ut_entry_with_package("keep"),
+            ut_entry_with_package("beta"),
+        ]);
+        c.handle_key(KeyCode::Char('R'));
+        assert!(c.confirm.is_some());
+        let out = render_to_string(&mut c, 140, 30);
+        assert!(
+            out.contains("uninstall"),
+            "the uninstall confirm must state packages will be removed: {out}"
+        );
+
+        // The collector refresh reverses the list under the open modal: the
+        // confirmed op must still target the id captured at open (F5).
+        c.set_user_templates(vec![
+            ut_entry_with_package("beta"),
+            ut_entry_with_package("keep"),
+        ]);
+        c.handle_key(KeyCode::Char('y'));
+        match c.drain_write_ops().first() {
+            Some(crate::write_ops::WriteOp::TemplateRollback {
+                template_id,
+                uninstall_packages,
+            }) => {
+                assert_eq!(template_id, "keep");
+                assert!(uninstall_packages);
+            }
+            other => panic!("expected the uninstall rollback op, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn user_detail_advertises_the_uninstall_hotkey() {
+        let mut c = TemplatesContent::new();
+        c.set_available(true);
+        c.pane = TemplatesPane::UserTemplates;
+        let mut entry = ut_entry_with_package("keep");
+        entry.preview = Some(crate::user_templates::TemplatePreview {
+            packages: Vec::new(),
+            firewall: Vec::new(),
+            sshd: Vec::new(),
+            files: Vec::new(),
+            services: Vec::new(),
+            manual: Vec::new(),
+            warnings: Vec::new(),
+        });
+        c.set_user_templates(vec![entry]);
+        c.handle_key(KeyCode::Enter);
+        let out = render_to_string(&mut c, 120, 30);
+        assert!(
+            out.contains("R: rollback + uninstall packages"),
+            "the detail footer must advertise shift-R: {out}"
         );
     }
 
