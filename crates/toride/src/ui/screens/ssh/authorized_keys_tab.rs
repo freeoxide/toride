@@ -228,8 +228,7 @@ impl SshTab for AuthorizedKeysTab {
                             let key_string = self
                                 .form
                                 .text_value(0)
-                                .map(std::string::ToString::to_string)
-                                .unwrap_or_default();
+                                .map_or_default(std::string::ToString::to_string);
                             if key_string.is_empty() {
                                 self.action_modal = None;
                                 return None;
@@ -247,8 +246,9 @@ impl SshTab for AuthorizedKeysTab {
                             };
                             let fingerprint = ssh_key::PublicKey::from_openssh(&openssh_line)
                                 .ok()
-                                .map(|pk| pk.fingerprint(ssh_key::HashAlg::Sha256).to_string())
-                                .unwrap_or_default();
+                                .map_or_default(|pk| {
+                                    pk.fingerprint(ssh_key::HashAlg::Sha256).to_string()
+                                });
                             // Persist to disk
                             self.pending_ops.push(SshOp::AuthorizedKeyAdd {
                                 public_key: key_string.clone(),

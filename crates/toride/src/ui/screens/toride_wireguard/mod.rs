@@ -498,8 +498,7 @@ impl WireguardContent {
             let allowed = truncate_str(&allowed, 24);
             let keepalive = peer
                 .persistent_keepalive
-                .map(|s| format!("  ka {s}s"))
-                .unwrap_or_default();
+                .map_or_default(|s| format!("  ka {s}s"));
             lines.push(Line::from(vec![
                 Span::styled("  · ", Style::new().fg(p.text_dim)),
                 Span::styled(format!("{key:<20}"), Style::new().fg(p.text)),

@@ -215,6 +215,34 @@ fn cloudflare_allowlist_has_ssh_and_http_per_cf_range() {
     assert!(matches!(p.rules[0].action, Action::Limit));
 }
 
+/// The index segment of every per-range comment is terminated with a
+/// delimiter, so a contains-based delete of one range's rule cannot also
+/// match a wider index's rule (`preset:cf:http:1` must not sit inside
+/// `preset:cf:http:10`). Fails on the pre-termination comments.
+#[test]
+fn cloudflare_allowlist_comments_do_not_collide_across_indices() {
+    let p = cloudflare_allowlist();
+    let comments: Vec<String> = p.rules.iter().filter_map(|r| r.comment.clone()).collect();
+    assert_eq!(comments.len(), p.rules.len());
+
+    assert_eq!(comments[0], "preset:cf:ssh");
+    assert_eq!(comments[1], "preset:cf:http:0:");
+    assert_eq!(comments[2], "preset:cf:https:0:");
+
+    for a in &comments {
+        assert!(
+            a.starts_with(PRESET_CF_COMMENT_PREFIX),
+            "{a:?} must sit inside the wipe prefix"
+        );
+        for b in &comments {
+            assert!(
+                a == b || !b.contains(a.as_str()),
+                "{a:?} must not match inside {b:?}"
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // traefik_dokploy preset
 // ---------------------------------------------------------------------------

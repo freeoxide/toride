@@ -1,0 +1,20 @@
+# Lock SSH down to Cloudflare's ranges.
+#
+# WARNING: applying this without an escape hatch locks you out. This
+# template declares ONE admin CIDR as the escape hatch — replace
+# 203.0.113.7/32 with a network you can actually reach the server from
+# before applying. If your SSH traffic arrives through Cloudflare (tunnel
+# or Spectrum) instead, delete admin_cidrs and set ssh_via_cloudflare = true.
+#
+# Copy to ~/.config/toride/templates/cf-ssh-lockdown.toml, then in the TUI:
+# Templates -> Tab (Your templates) -> enter (preview) -> a (apply).
+# A ufw config backup is taken first; `r` rolls the rules back.
+
+template = "1"
+id = "cf-ssh-lockdown"
+name = "Cloudflare SSH lockdown"
+description = "port 22 allowed only from Cloudflare ranges + one admin CIDR"
+
+presets = ["cloudflare-ssh"]
+admin_cidrs = ["203.0.113.7/32"]
+# ssh_via_cloudflare = true

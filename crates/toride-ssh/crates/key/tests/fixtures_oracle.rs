@@ -29,8 +29,7 @@ fn rsa_fixture_parses_as_unencrypted_2048_bit_rsa() {
         .public_key()
         .key_data()
         .rsa()
-        .map(ssh_key::public::RsaPublicKey::key_size)
-        .unwrap_or_default();
+        .map_or_default(ssh_key::public::RsaPublicKey::key_size);
     assert_eq!(bits, 2048, "expected a 2048-bit RSA bench fixture");
 }
 

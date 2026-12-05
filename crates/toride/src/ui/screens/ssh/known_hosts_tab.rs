@@ -245,8 +245,7 @@ impl SshTab for KnownHostsTab {
                             let hostname = self
                                 .form
                                 .text_value(0)
-                                .map(std::string::ToString::to_string)
-                                .unwrap_or_default();
+                                .map_or_default(std::string::ToString::to_string);
                             let display_host = if hostname.is_empty() {
                                 "example.com".to_string()
                             } else {

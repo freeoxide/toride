@@ -35,13 +35,17 @@ impl Default for QuitModal {
 }
 
 impl QuitModal {
-    /// Construct a new quit confirmation modal with yes/no buttons.
+    /// Construct a new quit confirmation modal with no/yes buttons.
+    ///
+    /// Buttons are built no-first so the safe "stay" side holds default focus
+    /// (house rule, mirroring the setup consent modal): a bare Enter never
+    /// quits; `y` is the explicit quit shortcut.
     #[must_use]
     pub fn new() -> Self {
         let buttons = ButtonRow::new(
             vec![
-                InteractiveButton::new("yes", "y", Action::Quit),
                 InteractiveButton::new("no", "n", Action::DismissQuit),
+                InteractiveButton::new("yes", "y", Action::Quit),
             ],
             vec![BTN_GAP, 0],
         );
@@ -138,18 +142,18 @@ mod tests {
     }
 
     #[test]
-    fn handle_key_enter_on_focused_yes() {
+    fn handle_key_enter_defaults_to_no() {
         let mut modal = QuitModal::new();
-        // Yes (index 0) is focused by default
-        assert_eq!(modal.handle_key(KeyCode::Enter), Some(Action::Quit));
+        // The safe "stay" side holds default focus: a bare Enter never quits.
+        assert_eq!(modal.handle_key(KeyCode::Enter), Some(Action::DismissQuit));
     }
 
     #[test]
-    fn handle_key_enter_on_focused_no() {
+    fn handle_key_enter_quits_after_tab() {
         let mut modal = QuitModal::new();
-        // Tab to No
+        // Tab to Yes
         modal.handle_key(KeyCode::Tab);
-        assert_eq!(modal.handle_key(KeyCode::Enter), Some(Action::DismissQuit));
+        assert_eq!(modal.handle_key(KeyCode::Enter), Some(Action::Quit));
     }
 
     #[test]
@@ -163,11 +167,13 @@ mod tests {
     #[test]
     fn tab_cycles_focus() {
         let mut modal = QuitModal::new();
-        // Tab to No
-        assert_eq!(modal.handle_key(KeyCode::Tab), None);
+        // Default focus is the "stay" side.
         assert_eq!(modal.handle_key(KeyCode::Enter), Some(Action::DismissQuit));
-        // Tab back to Yes
+        // Tab to Yes
         assert_eq!(modal.handle_key(KeyCode::Tab), None);
         assert_eq!(modal.handle_key(KeyCode::Enter), Some(Action::Quit));
+        // Tab back to No
+        assert_eq!(modal.handle_key(KeyCode::Tab), None);
+        assert_eq!(modal.handle_key(KeyCode::Enter), Some(Action::DismissQuit));
     }
 }

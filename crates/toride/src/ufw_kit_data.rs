@@ -1,5 +1,7 @@
-//! Async read-only UFW firewall collection: a missing `ufw` binary still
-//! counts as `available` via a doctor finding; `false` means the task panicked.
+//! Async UFW firewall collection (read-only collector; rule, preset, and
+//! Cloudflare writes bypass it through the firewall screen's write ops): a
+//! missing `ufw` binary still counts as `available` via a doctor finding;
+//! `false` means the task panicked.
 
 use std::sync::Arc;
 

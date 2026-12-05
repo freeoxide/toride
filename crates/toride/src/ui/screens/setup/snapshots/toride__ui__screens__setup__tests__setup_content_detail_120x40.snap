@@ -1,5 +1,6 @@
 ---
 source: crates/toride/src/ui/screens/setup/mod.rs
+assertion_line: 1312
 expression: out
 ---
 "╭ SETUP · 38 suggestions · 9 bundles ──────────────────────────────────────────────────────────────────────────────────╮"
@@ -14,8 +15,8 @@ expression: out
 "│ actions                                                                                                              │"
 "│   1. install orbstack (brew cask)                                                                                    │"
 "│                                                                                                                      │"
-"│   install  not approved yet                                                                                          │"
-"│ enter: approve for install   esc: back                                                                               │"
+"│   install  not installed yet                                                                                         │"
+"│ enter: install   esc: back                                                                                           │"
 "│                                                                                                                      │"
 "│                                                                                                                      │"
 "│                                                                                                                      │"

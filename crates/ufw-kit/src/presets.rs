@@ -9,6 +9,10 @@
 use crate::error::{Error, Result};
 use crate::spec::{Action, Address, Direction, Protocol, RuleSpec};
 
+/// Comment prefix of every rule [`cloudflare_allowlist`] writes; also the
+/// wipe prefix a re-apply uses so old-format or stale rules cannot orphan.
+pub const PRESET_CF_COMMENT_PREFIX: &str = "preset:cf:";
+
 /// A named preset with a description and list of rules.
 #[derive(Debug, Clone)]
 pub struct Preset {
@@ -295,6 +299,11 @@ pub fn wireguard_interface() -> Preset {
 /// are allowed on ports 80/443, and SSH is allowed with rate limiting.
 /// This protects the origin server by only accepting traffic from Cloudflare.
 ///
+/// Every rule shares the [`PRESET_CF_COMMENT_PREFIX`] namespace and the
+/// per-range comments are terminated (`preset:cf:http:<idx>:` / `https`),
+/// keeping contains-based deletes and the re-apply wipe scoped to one
+/// index.
+///
 /// The range list below is a frozen snapshot dated 2024 and covers IPv4
 /// only: on a dual-stack origin with default-deny incoming, IPv6 edge
 /// traffic is not opened by this preset. Refresh the constants (from
@@ -327,7 +336,7 @@ pub fn cloudflare_allowlist() -> Preset {
             .direction(Direction::In)
             .proto(Protocol::Tcp)
             .to_port(22)
-            .comment("preset:cf:ssh")
+            .comment(format!("{PRESET_CF_COMMENT_PREFIX}ssh"))
             .build()
             .expect("preset rule should validate"),
     );
@@ -341,7 +350,7 @@ pub fn cloudflare_allowlist() -> Preset {
                 .from(Address::Net(net))
                 .proto(Protocol::Tcp)
                 .to_port(80)
-                .comment(format!("preset:cf:http:{idx}"))
+                .comment(format!("{PRESET_CF_COMMENT_PREFIX}http:{idx}:"))
                 .build()
                 .expect("preset rule should validate"),
         );
@@ -353,7 +362,7 @@ pub fn cloudflare_allowlist() -> Preset {
                 ))
                 .proto(Protocol::Tcp)
                 .to_port(443)
-                .comment(format!("preset:cf:https:{idx}"))
+                .comment(format!("{PRESET_CF_COMMENT_PREFIX}https:{idx}:"))
                 .build()
                 .expect("preset rule should validate"),
         );

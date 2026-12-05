@@ -229,14 +229,12 @@ impl SshTab for KeysTab {
                         let name = self
                             .form
                             .text_value(0)
-                            .map(std::string::ToString::to_string)
-                            .unwrap_or_default();
+                            .map_or_default(std::string::ToString::to_string);
                         let key_type = self.form.select_value(1).unwrap_or("Ed25519");
                         let comment = self
                             .form
                             .text_value(2)
-                            .map(std::string::ToString::to_string)
-                            .unwrap_or_default();
+                            .map_or_default(std::string::ToString::to_string);
                         let passphrase = self.form.text_value(3).and_then(|s| {
                             if s.is_empty() {
                                 None
@@ -300,8 +298,7 @@ impl SshTab for KeysTab {
                             let raw_name = self
                                 .form
                                 .text_value(0)
-                                .map(std::string::ToString::to_string)
-                                .unwrap_or_default();
+                                .map_or_default(std::string::ToString::to_string);
                             let new_name = if raw_name.starts_with("id_") {
                                 raw_name
                             } else {
@@ -327,8 +324,7 @@ impl SshTab for KeysTab {
                         let passphrase = self
                             .form
                             .text_value(0)
-                            .map(std::string::ToString::to_string)
-                            .unwrap_or_default();
+                            .map_or_default(std::string::ToString::to_string);
                         if let Some(name) = self.test_passphrase_key.take() {
                             self.pending_ops.push(SshOp::KeyTestPassphrase {
                                 name: name.clone(),
@@ -350,8 +346,7 @@ impl SshTab for KeysTab {
                         let dest = self
                             .form
                             .text_value(1)
-                            .map(std::string::ToString::to_string)
-                            .unwrap_or_default();
+                            .map_or_default(std::string::ToString::to_string);
                         if !key_name.is_empty() && !dest.is_empty() {
                             self.pending_ops
                                 .push(SshOp::KeyInstallToRemote { key_name, dest });

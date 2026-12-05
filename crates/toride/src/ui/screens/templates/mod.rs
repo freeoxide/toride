@@ -1,10 +1,10 @@
-//! Hardening-recipes catalogue content area (live READ-ONLY).
+//! Hardening-recipes catalogue + user-template content area.
 //!
 //! Renders inside the dashboard's content region when
 //! [`Section::Templates`](crate::data::Section) is the active sidebar section.
-//! This integration mirrors the harden / fail2ban / ufw-kit templates
-//! (`HardenContent` / `Fail2banContent` / `FirewallContent`) WITHOUT any write
-//! path: every line is read-only.
+//! The catalogue pane is read-only; `Tab` reaches the user-templates pane,
+//! where apply / rollback (optionally uninstalling recorded packages) run as
+//! write ops.
 //!
 //! ## What is "live" here
 //!
@@ -16,7 +16,7 @@
 //! legitimate static data (not fake user data) and only the readiness column
 //! is live.
 //!
-//! Layout (single scrollable pane, no sub-tab bar):
+//! Layout (Catalogue pane; `Tab` switches to the user-templates pane):
 //! 1. Header: `ready/total recipes ready` summary.
 //! 2. Recipe cards grouped by category (Hardening / Network / Monitoring /
 //!    Backup / Identity / Runtimes): name, status glyph + label, target tool,
@@ -32,9 +32,11 @@ use ratatui::{
 };
 
 use crate::action::Action;
+use crate::templates_data::UserTemplateEntry;
 use crate::ui::responsive::truncate_str;
 use crate::ui::theme::Palette;
 use crate::ui::widgets::render_titled_panel;
+use crate::ui::widgets::{ConfirmModal, ConfirmResult};
 
 // ── Presentation types ──────────────────────────────────────────────────────
 
@@ -83,13 +85,45 @@ pub struct FindingEntry {
 
 // ── TemplatesContent ────────────────────────────────────────────────────────
 
+/// Which pane the Templates section shows: the compiled-in recipe catalogue
+/// or the user's TOML templates from `config_dir/toride/templates/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemplatesPane {
+    /// The compiled-in readiness catalogue.
+    Catalogue,
+    /// User-authored templates with apply/rollback.
+    UserTemplates,
+}
+
+/// Which user-template action the confirm modal will run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UtKind {
+    /// Apply the captured template end to end.
+    Apply,
+    /// Roll the captured template's last apply back; recorded packages
+    /// stay installed.
+    Rollback,
+    /// Roll back AND uninstall the packages the apply installed.
+    RollbackAndUninstall,
+}
+
+/// The user-template action awaiting confirmation, bound to the template id
+/// captured when the modal opened: a collector refresh replacing the list
+/// between open and confirm must not redirect the action to a different
+/// template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UtAction {
+    kind: UtKind,
+    template_id: String,
+}
+
 /// Hardening-recipes catalogue content rendered inside the dashboard content
 /// area.
 ///
-/// READ-ONLY: there are no write operations, no optimistic updates, no loading
-/// spinner, no cooldown. Data arrives via `TemplatesContent::set_*` setters
-/// driven by
-/// [`TemplatesCollector`](crate::templates_data::TemplatesCollector).
+/// The catalogue pane is read-only. `Tab` switches to the user-templates
+/// pane, where `a` applies and `r` rolls back a template (`R` adds the
+/// destructive package uninstall) through
+/// [`crate::write_ops::WriteOp`]s the app loop executes off the UI thread.
 pub struct TemplatesContent {
     /// Whether the catalogue could be collected at all. `false` means the
     /// section renders a degraded "unavailable" panel instead of the catalogue.
@@ -110,6 +144,18 @@ pub struct TemplatesContent {
     unavailable_reason: Option<String>,
     /// Vertical scroll offset over the whole pane.
     scroll: usize,
+    /// Which pane is showing.
+    pane: TemplatesPane,
+    /// User templates from the toride templates directory.
+    user_templates: Vec<UserTemplateEntry>,
+    /// Selected row over the user-template list.
+    ut_sel: usize,
+    /// Whether the user-template detail (preview) view is open.
+    ut_detail: bool,
+    /// Write ops queued by apply/rollback, drained by the app loop.
+    pending_ops: Vec<crate::write_ops::WriteOp>,
+    /// Open confirm dialog and the action it would perform.
+    confirm: Option<(ConfirmModal, UtAction)>,
 }
 
 impl Default for TemplatesContent {
@@ -130,13 +176,19 @@ impl TemplatesContent {
             findings: Vec::new(),
             unavailable_reason: None,
             scroll: 0,
+            pane: TemplatesPane::Catalogue,
+            user_templates: Vec::new(),
+            ut_sel: 0,
+            ut_detail: false,
+            pending_ops: Vec::new(),
+            confirm: None,
         }
     }
 
-    /// Whether the section has a modal open. Read-only section → never.
+    /// Whether the section has a modal open (the apply/rollback confirm).
     #[must_use]
     pub fn has_modal(&self) -> bool {
-        false
+        self.confirm.is_some()
     }
 
     // ── Data setters ─────────────────────────────────────────────────────────
@@ -167,12 +219,50 @@ impl TemplatesContent {
         self.unavailable_reason = if self.available { None } else { reason };
     }
 
+    /// Replace the user-template entries and clamp the selection.
+    pub fn set_user_templates(&mut self, entries: Vec<UserTemplateEntry>) {
+        self.ut_sel = self.ut_sel.min(entries.len().saturating_sub(1));
+        self.user_templates = entries;
+    }
+
+    /// Drain the write ops queued by apply/rollback.
+    pub fn drain_write_ops(&mut self) -> Vec<crate::write_ops::WriteOp> {
+        std::mem::take(&mut self.pending_ops)
+    }
+
+    /// Re-queue write ops ahead of anything still pending.
+    pub fn queue_write_ops_front(&mut self, mut ops: Vec<crate::write_ops::WriteOp>) {
+        ops.append(&mut self.pending_ops);
+        self.pending_ops = ops;
+    }
+
     // ── Input ────────────────────────────────────────────────────────────────
 
-    /// Handle a key press. Returns `Some(Action)` only for Esc → Back; scroll
-    /// keys are consumed here. The Templates section has no sub-selector, so
-    /// Left/Right are not bound.
+    /// Handle a key press. Returns `Some(Action)` only for Esc → Back at the
+    /// top level; everything else is consumed here.
     pub fn handle_key(&mut self, code: KeyCode) -> Option<Action> {
+        if let Some((modal, _)) = self.confirm.as_mut() {
+            match modal.handle_key(code) {
+                Some(ConfirmResult::Confirmed) => {
+                    if let Some((_, action)) = self.confirm.take() {
+                        self.run_ut_action(action);
+                    }
+                }
+                Some(ConfirmResult::Cancelled) | None => self.confirm = None,
+            }
+            return None;
+        }
+        if code == KeyCode::Tab {
+            self.pane = match self.pane {
+                TemplatesPane::Catalogue => TemplatesPane::UserTemplates,
+                TemplatesPane::UserTemplates => TemplatesPane::Catalogue,
+            };
+            self.ut_detail = false;
+            return None;
+        }
+        if self.pane == TemplatesPane::UserTemplates {
+            return self.handle_user_templates_key(code);
+        }
         match code {
             KeyCode::Down | KeyCode::Char('j') => {
                 self.scroll = self.scroll.saturating_add(1);
@@ -193,6 +283,112 @@ impl TemplatesContent {
             KeyCode::Esc => Some(Action::Back),
             _ => None,
         }
+    }
+
+    fn handle_user_templates_key(&mut self, code: KeyCode) -> Option<Action> {
+        let rows = self.user_templates.len();
+        if self.ut_detail {
+            match code {
+                KeyCode::Char('a') => {
+                    self.open_confirm(UtKind::Apply);
+                }
+                KeyCode::Char('r') => {
+                    self.open_confirm(UtKind::Rollback);
+                }
+                KeyCode::Char('R') => {
+                    self.open_confirm(UtKind::RollbackAndUninstall);
+                }
+                KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('h') => self.ut_detail = false,
+                _ => {}
+            }
+            return None;
+        }
+        match code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.ut_sel = (self.ut_sel + 1).min(rows.saturating_sub(1));
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.ut_sel = self.ut_sel.saturating_sub(1);
+            }
+            KeyCode::Enter => {
+                if rows > 0 {
+                    self.ut_detail = true;
+                }
+            }
+            KeyCode::Char('a') => self.open_confirm(UtKind::Apply),
+            KeyCode::Char('r') => self.open_confirm(UtKind::Rollback),
+            KeyCode::Char('R') => self.open_confirm(UtKind::RollbackAndUninstall),
+            KeyCode::Esc => return Some(Action::Back),
+            _ => {}
+        }
+        None
+    }
+
+    fn open_confirm(&mut self, kind: UtKind) {
+        let Some(entry) = self.user_templates.get(self.ut_sel) else {
+            return;
+        };
+        let Ok(template) = &entry.result else {
+            return;
+        };
+        let message = match kind {
+            UtKind::Apply => {
+                let mut message = format!("apply template '{}'?", template.id);
+                if !template.sshd.is_empty() {
+                    message.push_str(" edits /etc/ssh/sshd_config (privileged)");
+                }
+                message.push_str(", installs packages, changes firewall, writes files");
+                message
+            }
+            UtKind::Rollback => format!(
+                "roll back template '{}'? deletes its rules, undoes services; \
+                 packages stay installed",
+                template.id
+            ),
+            UtKind::RollbackAndUninstall => {
+                let count = template.packages.len();
+                format!(
+                    "roll back template '{}' AND uninstall its {} package(s)? \
+                     deletes its rules, undoes services, uninstalls the packages",
+                    template.id, count
+                )
+            }
+        };
+        self.confirm = Some((
+            ConfirmModal::new(message.clone()).dimensions(confirm_width(&message), 7),
+            UtAction {
+                kind,
+                template_id: template.id.clone(),
+            },
+        ));
+    }
+
+    fn run_ut_action(&mut self, action: UtAction) {
+        let UtAction { kind, template_id } = action;
+        let Some(entry) = self
+            .user_templates
+            .iter()
+            .find(|e| e.result.as_ref().is_ok_and(|t| t.id == template_id))
+        else {
+            return;
+        };
+        let Ok(template) = &entry.result else {
+            return;
+        };
+        let op = match kind {
+            UtKind::Apply => crate::write_ops::WriteOp::TemplateApply {
+                template: template.clone(),
+            },
+            UtKind::Rollback => crate::write_ops::WriteOp::TemplateRollback {
+                template_id: template_id.clone(),
+                uninstall_packages: false,
+            },
+            UtKind::RollbackAndUninstall => crate::write_ops::WriteOp::TemplateRollback {
+                template_id: template_id.clone(),
+                uninstall_packages: true,
+            },
+        };
+        self.pending_ops.push(op);
     }
 
     /// Handle a mouse event (scroll wheel only: no click targets).
@@ -239,12 +435,17 @@ impl TemplatesContent {
             return;
         }
 
+        if self.pane == TemplatesPane::UserTemplates {
+            self.view_user_templates(frame, area, p);
+            return;
+        }
+
         let inner = render_titled_panel(
             frame,
             area,
             p,
             &format!(
-                " HARDENING RECIPES · {}/{} recipes ready · {} finding(s) ",
+                " HARDENING RECIPES · {}/{} recipes ready · {} finding(s) · tab: your templates ",
                 self.ready_count,
                 self.total_count,
                 self.findings.len(),
@@ -274,6 +475,184 @@ impl TemplatesContent {
             let row_area = Rect::new(inner.x, y, inner.width, 1);
             frame.render_widget(Paragraph::new(line.clone()), row_area);
         }
+    }
+
+    /// Render the user-templates pane: list or detail, confirm modal last.
+    fn view_user_templates(&mut self, frame: &mut Frame, area: Rect, p: Palette) {
+        let valid = self
+            .user_templates
+            .iter()
+            .filter(|e| e.result.is_ok())
+            .count();
+        let inner = render_titled_panel(
+            frame,
+            area,
+            p,
+            &format!(
+                " YOUR TEMPLATES · {valid}/{} valid · tab: recipes ",
+                self.user_templates.len(),
+            ),
+            p.accent,
+            true,
+        );
+        if inner.height == 0 {
+            return;
+        }
+
+        let lines = if self.ut_detail {
+            self.build_user_detail_lines(p)
+        } else {
+            self.build_user_list_lines(p)
+        };
+        let visible = inner.height as usize;
+        let max_scroll = lines.len().saturating_sub(visible);
+        self.clamp_scroll_to(max_scroll);
+        let start = self.scroll.min(max_scroll);
+
+        for (row, line) in lines.iter().skip(start).take(visible).enumerate() {
+            let y = inner.y + u16::try_from(row).unwrap_or(u16::MAX);
+            if y >= inner.bottom() {
+                break;
+            }
+            let row_area = Rect::new(inner.x, y, inner.width, 1);
+            frame.render_widget(Paragraph::new(line.clone()), row_area);
+        }
+
+        if let Some((modal, _)) = self.confirm.as_mut() {
+            modal.render(frame, p, "Confirm");
+        }
+    }
+
+    fn build_user_list_lines(&self, p: Palette) -> Vec<Line<'static>> {
+        let mut lines = vec![Line::from(Span::styled(
+            "enter: detail   a: apply   r: rollback   R: rollback + uninstall packages",
+            Style::new().fg(p.text_muted),
+        ))];
+        if self.user_templates.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  no templates found — drop *.toml files into ~/.config/toride/templates/",
+                Style::new().fg(p.text_dim),
+            )));
+            return lines;
+        }
+        for (idx, entry) in self.user_templates.iter().enumerate() {
+            let selected = idx == self.ut_sel;
+            let prefix = if selected { "▸ " } else { "  " };
+            let line = match &entry.result {
+                Ok(template) => Line::from(vec![
+                    Span::styled(prefix.to_string(), Style::new().fg(p.accent)),
+                    Span::styled(
+                        format!("{:<20}", truncate_str(&template.id, 20)),
+                        Style::new().fg(p.text).add_modifier(if selected {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                    ),
+                    Span::styled(
+                        truncate_str(&template.name, 28),
+                        Style::new().fg(p.text_dim),
+                    ),
+                    Span::styled(
+                        format!(" {} step group(s)", count_step_groups(template)),
+                        Style::new().fg(p.text_muted),
+                    ),
+                ]),
+                Err(error) => Line::from(vec![
+                    Span::styled(prefix.to_string(), Style::new().fg(p.accent)),
+                    Span::styled(
+                        format!("{:<20}", truncate_str(&entry.path, 20)),
+                        Style::new().fg(p.err),
+                    ),
+                    Span::styled(truncate_str(&error.to_string(), 60), Style::new().fg(p.err)),
+                ]),
+            };
+            lines.push(line);
+        }
+        lines
+    }
+
+    fn build_user_detail_lines(&self, p: Palette) -> Vec<Line<'static>> {
+        let Some(entry) = self.user_templates.get(self.ut_sel) else {
+            return Vec::new();
+        };
+        let Ok(template) = &entry.result else {
+            return vec![Line::from(Span::styled(
+                "template is invalid — fix the file and it reloads on the next sweep",
+                Style::new().fg(p.err),
+            ))];
+        };
+        let mut lines = Vec::new();
+        lines.push(Line::from(Span::styled(
+            format!("{} — {}", template.name, template.id),
+            Style::new().fg(p.text).add_modifier(Modifier::BOLD),
+        )));
+        if !template.description.is_empty() {
+            lines.push(Line::from(Span::styled(
+                template.description.clone(),
+                Style::new().fg(p.text_dim),
+            )));
+        }
+        lines.push(Line::raw(""));
+        let Some(preview) = &entry.preview else {
+            lines.push(Line::from(Span::styled(
+                "preview unavailable",
+                Style::new().fg(p.warn),
+            )));
+            return lines;
+        };
+        for warning in &preview.warnings {
+            lines.push(Line::from(Span::styled(
+                format!("! {warning}"),
+                Style::new().fg(p.warn),
+            )));
+        }
+        for package in &preview.packages {
+            let text = match &package.plan {
+                Ok(summary) => format!("install {} — {summary}", package.name),
+                Err(reason) => format!("install {} — REFUSED: {reason}", package.name),
+            };
+            lines.push(Line::from(Span::styled(
+                truncate_str(&text, 110),
+                Style::new().fg(p.text),
+            )));
+        }
+        for rule in &preview.firewall {
+            lines.push(Line::from(Span::styled(
+                truncate_str(rule, 110),
+                Style::new().fg(p.text),
+            )));
+        }
+        for step in &preview.sshd {
+            lines.push(Line::from(Span::styled(
+                truncate_str(&format!("sshd: {step}"), 110),
+                Style::new().fg(p.text),
+            )));
+        }
+        for file in &preview.files {
+            lines.push(Line::from(Span::styled(
+                format!("write {} (skip if exists)", file.path),
+                Style::new().fg(p.text),
+            )));
+        }
+        for service in &preview.services {
+            lines.push(Line::from(Span::styled(
+                format!("service: {service}"),
+                Style::new().fg(p.text),
+            )));
+        }
+        for step in &preview.manual {
+            lines.push(Line::from(Span::styled(
+                format!("manual: {step}"),
+                Style::new().fg(p.text_dim),
+            )));
+        }
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            "a: apply   r: rollback last apply   R: rollback + uninstall packages   esc: back",
+            Style::new().fg(p.text_muted),
+        )));
+        lines
     }
 
     /// Render the degraded state when the catalogue could not be collected.
@@ -496,6 +875,24 @@ fn difficulty_style(difficulty: &str, p: Palette) -> (ratatui::style::Color, &st
         "Hard" => (p.err, "Hard"),
         _ => (p.text_dim, "—"),
     }
+}
+
+/// Confirm-modal width fitting the whole message on one line (the widget
+/// renders a single message row and clips the rest); clamped so long ids
+/// cannot exceed the pane. Modal clamps to the terminal at render time.
+fn confirm_width(message: &str) -> u16 {
+    let needed = u16::try_from(message.chars().count()).unwrap_or(u16::MAX);
+    needed.saturating_add(4).clamp(44, 120)
+}
+
+/// Number of populated step groups on a template (for the list column).
+fn count_step_groups(template: &crate::user_templates::UserTemplate) -> usize {
+    usize::from(!template.packages.is_empty())
+        + usize::from(!(template.rules.is_empty() && template.presets.is_empty()))
+        + usize::from(!template.sshd.is_empty())
+        + usize::from(!template.files.is_empty())
+        + usize::from(!template.services.is_empty())
+        + usize::from(!template.manual.is_empty())
 }
 
 #[cfg(test)]
@@ -786,6 +1183,221 @@ mod tests {
         c.set_unavailable_reason(Some("stale".into()));
         // Cleared because available is true.
         assert!(c.unavailable_reason.is_none());
+    }
+
+    // ── Confirm-modal targeting (F5 contract) ───────────────────────────────
+    //
+    // Apply/rollback confirms capture the TEMPLATE ID at modal-open: a
+    // collector refresh replacing the list must not redirect the confirmed
+    // action to whatever now sits at the selection index.
+
+    fn ut_entry(id: &str) -> UserTemplateEntry {
+        let text = format!(
+            "template = \"1\"\nid = \"{id}\"\nname = \"n\"\n[[manual]]\ninstructions = \"x\"\n"
+        );
+        UserTemplateEntry {
+            path: format!("{id}.toml"),
+            result: crate::user_templates::parse_template(std::path::Path::new("t.toml"), &text),
+            preview: None,
+            needs_live_ranges: false,
+        }
+    }
+
+    #[test]
+    fn template_apply_confirm_targets_id_captured_at_open() {
+        let mut c = TemplatesContent::new();
+        c.set_available(true);
+        c.pane = TemplatesPane::UserTemplates;
+        c.set_user_templates(vec![ut_entry("alpha"), ut_entry("beta")]);
+        c.handle_key(KeyCode::Char('a'));
+        assert!(c.confirm.is_some());
+
+        // The collector refresh reverses the list under the open modal.
+        c.set_user_templates(vec![ut_entry("beta"), ut_entry("alpha")]);
+
+        c.handle_key(KeyCode::Char('y'));
+        match c.drain_write_ops().first() {
+            Some(crate::write_ops::WriteOp::TemplateApply { template }) => {
+                assert_eq!(template.id, "alpha");
+            }
+            other => panic!("expected the captured apply op, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn template_confirm_drops_when_template_vanished() {
+        let mut c = TemplatesContent::new();
+        c.set_available(true);
+        c.pane = TemplatesPane::UserTemplates;
+        c.set_user_templates(vec![ut_entry("alpha"), ut_entry("beta")]);
+        c.handle_key(KeyCode::Char('r'));
+        assert!(c.confirm.is_some());
+
+        c.set_user_templates(vec![ut_entry("beta")]);
+
+        c.handle_key(KeyCode::Char('y'));
+        assert!(c.confirm.is_none());
+        assert!(c.drain_write_ops().is_empty(), "no target, no op");
+    }
+
+    // ── [[sshd]] steps in the user-templates pane ───────────────────────────
+
+    fn ut_entry_with_sshd(id: &str) -> UserTemplateEntry {
+        let text = format!(
+            "template = \"1\"\nid = \"{id}\"\nname = \"n\"\n[[sshd]]\ndirective = \"PasswordAuthentication\"\nvalue = \"no\"\n"
+        );
+        UserTemplateEntry {
+            path: format!("{id}.toml"),
+            result: crate::user_templates::parse_template(std::path::Path::new("t.toml"), &text),
+            preview: None,
+            needs_live_ranges: false,
+        }
+    }
+
+    #[test]
+    fn step_group_count_includes_sshd_steps() {
+        let template = ut_entry_with_sshd("hardened").result.unwrap();
+        assert_eq!(count_step_groups(&template), 1);
+        assert_eq!(count_step_groups(&ut_entry("plain").result.unwrap()), 1);
+    }
+
+    #[test]
+    fn apply_confirm_names_sshd_config_for_sshd_templates() {
+        let mut c = TemplatesContent::new();
+        c.set_available(true);
+        c.pane = TemplatesPane::UserTemplates;
+        c.set_user_templates(vec![ut_entry_with_sshd("hardened")]);
+        c.handle_key(KeyCode::Char('a'));
+        assert!(c.confirm.is_some());
+        let out = render_to_string(&mut c, 140, 30);
+        assert!(
+            out.contains("edits /etc/ssh/sshd_config"),
+            "the apply confirm must disclose the privileged sshd edit: {out}"
+        );
+    }
+
+    #[test]
+    fn user_detail_renders_sshd_preview_lines() {
+        let mut c = TemplatesContent::new();
+        c.set_available(true);
+        c.pane = TemplatesPane::UserTemplates;
+        let mut entry = ut_entry_with_sshd("hardened");
+        entry.preview = Some(crate::user_templates::TemplatePreview {
+            packages: Vec::new(),
+            firewall: Vec::new(),
+            sshd: vec!["set PasswordAuthentication = \"no\"".to_string()],
+            files: Vec::new(),
+            services: Vec::new(),
+            manual: Vec::new(),
+            warnings: Vec::new(),
+        });
+        c.set_user_templates(vec![entry]);
+        c.handle_key(KeyCode::Enter);
+        let out = render_to_string(&mut c, 100, 30);
+        assert!(
+            out.contains("sshd: set PasswordAuthentication = \"no\""),
+            "detail must show the exact directive change: {out}"
+        );
+    }
+
+    // ── rollback package uninstall (shift-R) ─────────────────────────────
+
+    fn ut_entry_with_package(id: &str) -> UserTemplateEntry {
+        let text = format!(
+            "template = \"1\"\nid = \"{id}\"\nname = \"n\"\n[[packages]]\nname = \"hello-fake\"\nmethod = \"cargo\"\n"
+        );
+        UserTemplateEntry {
+            path: format!("{id}.toml"),
+            result: crate::user_templates::parse_template(std::path::Path::new("t.toml"), &text),
+            preview: None,
+            needs_live_ranges: false,
+        }
+    }
+
+    #[test]
+    fn rollback_confirm_states_packages_stay_installed() {
+        let mut c = TemplatesContent::new();
+        c.set_available(true);
+        c.pane = TemplatesPane::UserTemplates;
+        c.set_user_templates(vec![ut_entry_with_package("keep")]);
+        c.handle_key(KeyCode::Char('r'));
+        assert!(c.confirm.is_some());
+        let out = render_to_string(&mut c, 140, 30);
+        assert!(
+            out.contains("packages stay installed"),
+            "the plain rollback confirm must state the package fate: {out}"
+        );
+        c.handle_key(KeyCode::Char('y'));
+        match c.drain_write_ops().first() {
+            Some(crate::write_ops::WriteOp::TemplateRollback {
+                template_id,
+                uninstall_packages,
+            }) => {
+                assert_eq!(template_id, "keep");
+                assert!(!uninstall_packages);
+            }
+            other => panic!("expected the plain rollback op, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rollback_uninstall_confirm_discloses_packages_and_captures_id_at_open() {
+        let mut c = TemplatesContent::new();
+        c.set_available(true);
+        c.pane = TemplatesPane::UserTemplates;
+        c.set_user_templates(vec![
+            ut_entry_with_package("keep"),
+            ut_entry_with_package("beta"),
+        ]);
+        c.handle_key(KeyCode::Char('R'));
+        assert!(c.confirm.is_some());
+        let out = render_to_string(&mut c, 140, 30);
+        assert!(
+            out.contains("uninstall"),
+            "the uninstall confirm must state packages will be removed: {out}"
+        );
+
+        // The collector refresh reverses the list under the open modal: the
+        // confirmed op must still target the id captured at open (F5).
+        c.set_user_templates(vec![
+            ut_entry_with_package("beta"),
+            ut_entry_with_package("keep"),
+        ]);
+        c.handle_key(KeyCode::Char('y'));
+        match c.drain_write_ops().first() {
+            Some(crate::write_ops::WriteOp::TemplateRollback {
+                template_id,
+                uninstall_packages,
+            }) => {
+                assert_eq!(template_id, "keep");
+                assert!(uninstall_packages);
+            }
+            other => panic!("expected the uninstall rollback op, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn user_detail_advertises_the_uninstall_hotkey() {
+        let mut c = TemplatesContent::new();
+        c.set_available(true);
+        c.pane = TemplatesPane::UserTemplates;
+        let mut entry = ut_entry_with_package("keep");
+        entry.preview = Some(crate::user_templates::TemplatePreview {
+            packages: Vec::new(),
+            firewall: Vec::new(),
+            sshd: Vec::new(),
+            files: Vec::new(),
+            services: Vec::new(),
+            manual: Vec::new(),
+            warnings: Vec::new(),
+        });
+        c.set_user_templates(vec![entry]);
+        c.handle_key(KeyCode::Enter);
+        let out = render_to_string(&mut c, 120, 30);
+        assert!(
+            out.contains("R: rollback + uninstall packages"),
+            "the detail footer must advertise shift-R: {out}"
+        );
     }
 
     // ── Full-screen insta snapshots ─────────────────────────────────────────

@@ -1,5 +1,6 @@
 ---
 source: crates/toride/src/ui/screens/setup/mod.rs
+assertion_line: 1322
 expression: out
 ---
 "╭ SETUP · 38 suggestions · 9 bundles ──────────────────────────────────────────────────────────────────────────────────╮"
@@ -14,8 +15,8 @@ expression: out
 "│ actions                                                                                                              │"
 "│   1. install orbstack (brew cask)                                                                                    │"
 "│                                                                                                                      │"
-"│   install  not approved yet   ┌─────────────────── License terms ────────────────────┐                               │"
-"│ enter: approve for install   e│OrbStack   paid for commercial use                    │                               │"
+"│   install  not installed yet  ┌─────────────────── License terms ────────────────────┐                               │"
+"│ enter: install   esc: back    │OrbStack   paid for commercial use                    │                               │"
 "│                               │                                                      │                               │"
 "│                               │Proprietary freemium: personal and non-commercial use │                               │"
 "│                               │free; commercial use requires Pro at $8/user/mo       │                               │"

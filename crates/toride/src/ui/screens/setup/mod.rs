@@ -1,9 +1,11 @@
-//! Setup suggestions content area (read-only).
+//! Setup suggestions content area.
 //!
 //! Renders inside the dashboard content region when
 //! [`Section::Setup`](crate::data::Section) is the active sidebar section,
 //! mirroring `ToolsContent`: `set_*` setters fed by
-//! [`SetupCollector`](crate::setup_data::SetupCollector), no host writes.
+//! [`SetupCollector`](crate::setup_data::SetupCollector). Approving a row
+//! executes its install through the write-op pipeline; dismissals persist
+//! across restarts.
 //!
 //! Layout (single scrollable pane, no sub-tab bar):
 //! 1. List view: one heading per offered bundle, one row per recommendation:
@@ -104,9 +106,13 @@ pub(crate) fn suggest_id(bundle_id: &str, rec: &Recommendation) -> String {
 
 /// Setup suggestions content rendered inside the dashboard content area.
 ///
-/// READ-ONLY: nothing here touches the host. Offers arrive via
-/// [`SetupContent::set_offers`]; consent verdicts and dismissals are
-/// session-scoped UI state.
+/// Offers arrive via [`SetupContent::set_offers`]; consent verdicts are
+/// session-scoped UI state, while dismissals persist across restarts (restored
+/// via [`SetupContent::seed_dismissed`], saved by the app layer through the
+/// [`SetupContent::take_persist_request`] drain). Approving a row queues a
+/// [`crate::write_ops::WriteOp::SetupRow`] that the app loop executes off
+/// the UI thread; outcomes land back via
+/// [`SetupContent::set_row_outcome`].
 pub struct SetupContent {
     /// Whether the presence walk ran. `false` means the section renders a
     /// degraded "unavailable" panel instead of live data.
@@ -118,15 +124,29 @@ pub struct SetupContent {
     offers: Option<SetupOffers>,
     /// Info-level suggestion findings (`setup.suggest.*` ids).
     findings: Vec<FindingEntry>,
-    /// Suggestion ids dismissed this session, keyed by the namespaced
+    /// Suggestion ids dismissed this session or restored from the persisted
+    /// config ([`SetupContent::seed_dismissed`]), keyed by the namespaced
     /// [`suggest_id`] form (`setup.suggest.<bundle>.<rec>`) so the same set
-    /// filters offered rows and the findings feed; they re-enter nothing
-    /// until restart and survive offer refreshes.
+    /// filters offered rows and the findings feed; they survive offer
+    /// refreshes and restarts. The saved set stays verbatim — stale ids
+    /// (row since satisfied or gone from the catalogue) are never pruned so
+    /// a returning row stays dismissed — while display counts use only
+    /// [`SetupContent::live_dismissed_count`].
     dismissed: HashSet<String>,
+    /// Full-set snapshot queued by [`SetupContent::dismiss_selected`] and
+    /// drained once via [`SetupContent::take_persist_request`] for the app
+    /// layer's fire-and-forget config save. Seeding never queues one.
+    persist_request: Option<HashSet<String>>,
     /// In-session consent verdict per recommendation id.
     consent: std::collections::HashMap<&'static str, Consent>,
     /// Rows whose install intent passed the consent gate this session.
     approved: Vec<&'static str>,
+    /// Write ops queued by approval, drained by the app loop.
+    pending_ops: Vec<crate::write_ops::WriteOp>,
+    /// Row ids whose execution succeeded this session.
+    installed: HashSet<&'static str>,
+    /// Row ids whose execution failed this session.
+    failed: HashSet<&'static str>,
     /// Selected row position over the undismissed rows.
     sel: usize,
     /// Whether the detail view replaces the list.
@@ -160,8 +180,12 @@ impl SetupContent {
             offers: None,
             findings: Vec::new(),
             dismissed: HashSet::new(),
+            persist_request: None,
             consent: std::collections::HashMap::new(),
             approved: Vec::new(),
+            pending_ops: Vec::new(),
+            installed: HashSet::new(),
+            failed: HashSet::new(),
             sel: 0,
             detail_open: false,
             pending_consent: None,
@@ -218,6 +242,25 @@ impl SetupContent {
         self.findings = findings;
     }
 
+    /// Merge dismissal ids restored from the persisted config (loaded by the
+    /// app layer) into the session set. Seeding never queues a save request.
+    pub fn seed_dismissed(&mut self, ids: HashSet<String>) {
+        self.dismissed.extend(ids);
+        let rows = self.visible_rows().len();
+        self.sel = self.sel.min(rows.saturating_sub(1));
+    }
+
+    /// Drain the persistence request queued by the last dismissal: the full
+    /// dismissed set, handed to `PersistOp::Dismissed` by the app layer.
+    pub fn take_persist_request(&mut self) -> Option<HashSet<String>> {
+        std::mem::take(&mut self.persist_request)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_persist_request_for_test(&mut self, ids: HashSet<String>) {
+        self.persist_request = Some(ids);
+    }
+
     // ── Reads (tests + phase-4 wiring) ───────────────────────────────────────
 
     /// Undismissed offered rows, in bundle display order.
@@ -239,6 +282,32 @@ impl SetupContent {
     #[must_use]
     pub fn approved(&self) -> &[&'static str] {
         &self.approved
+    }
+
+    /// Drain the write ops queued by approvals; the app loop executes these.
+    pub fn drain_write_ops(&mut self) -> Vec<crate::write_ops::WriteOp> {
+        std::mem::take(&mut self.pending_ops)
+    }
+
+    /// Re-queue write ops ahead of anything still pending (a previous batch
+    /// is still in flight).
+    pub fn queue_write_ops_front(&mut self, mut ops: Vec<crate::write_ops::WriteOp>) {
+        ops.append(&mut self.pending_ops);
+        self.pending_ops = ops;
+    }
+
+    /// Record an execution outcome routed by the op tag (the row id).
+    /// Unknown tags are ignored: they belong to other sections' ops.
+    pub fn set_row_outcome(&mut self, tag: &str, ok: bool) {
+        let Some(pos) = self.approved.iter().position(|id| **id == *tag) else {
+            return;
+        };
+        let id = self.approved.remove(pos);
+        if ok {
+            self.installed.insert(id);
+        } else {
+            self.failed.insert(id);
+        }
     }
 
     // ── Input ────────────────────────────────────────────────────────────────
@@ -329,6 +398,25 @@ impl SetupContent {
         rows
     }
 
+    /// Dismissed ids matching a row still offered this session: the rows the
+    /// dismissal set is actually hiding, and the only subset the display
+    /// counts. The full set keeps persisting verbatim (a returning row stays
+    /// dismissed); only the count and empty-state copy derive this subset.
+    fn live_dismissed_count(&self) -> usize {
+        let Some(offers) = &self.offers else {
+            return 0;
+        };
+        let mut live = 0;
+        for bundle in &offers.bundles {
+            for rec in &bundle.recommendations {
+                if self.dismissed.contains(&suggest_id(bundle.id, rec)) {
+                    live += 1;
+                }
+            }
+        }
+        live
+    }
+
     fn row_parts(
         &self,
         pos: usize,
@@ -374,9 +462,7 @@ impl SetupContent {
         };
         let id = rec.id;
         if require_consent(rec, self.consent_for(id)).is_ok() {
-            if !self.approved.contains(&id) {
-                self.approved.push(id);
-            }
+            self.approve_row(id, rec.actions.clone());
             return;
         }
         self.pending_consent = Some(self.sel);
@@ -384,19 +470,30 @@ impl SetupContent {
     }
 
     fn apply_consent(&mut self, verdict: Consent) {
-        let id = self
-            .pending_consent
-            .take()
-            .and_then(|pos| self.row_at(pos))
-            .map(|rec| rec.id);
+        let pos = self.pending_consent.take();
         self.consent_modal.close();
-        let Some(id) = id else {
+        let extracted = pos
+            .and_then(|pos| self.row_at(pos))
+            .map(|rec| (rec.id, rec.actions.clone()));
+        let Some((id, actions)) = extracted else {
             return;
         };
         self.consent.insert(id, verdict);
-        if verdict == Consent::Accepted && !self.approved.contains(&id) {
-            self.approved.push(id);
+        if verdict == Consent::Accepted {
+            self.approve_row(id, actions);
         }
+    }
+
+    fn approve_row(&mut self, id: &'static str, actions: Vec<crate::setup_bundles::InstallAction>) {
+        if self.approved.contains(&id) || self.installed.contains(&id) || self.failed.contains(&id)
+        {
+            return;
+        }
+        self.approved.push(id);
+        self.pending_ops.push(crate::write_ops::WriteOp::SetupRow {
+            row_id: id.to_string(),
+            actions,
+        });
     }
 
     fn close_consent(&mut self) {
@@ -410,6 +507,7 @@ impl SetupContent {
         };
         let key = suggest_id(bundle.id, rec);
         self.dismissed.insert(key);
+        self.persist_request = Some(self.dismissed.clone());
         let rows = self.visible_rows().len();
         self.sel = self.sel.min(rows.saturating_sub(1));
     }
@@ -540,10 +638,10 @@ impl SetupContent {
                 ),
             ]));
         }
-        let dismissed = self.dismissed.len();
+        let dismissed = self.live_dismissed_count();
         if dismissed > 0 {
             lines.push(Line::from(Span::styled(
-                format!("{dismissed} dismissed this session"),
+                format!("{dismissed} dismissed"),
                 Style::new().fg(p.text_muted),
             )));
         }
@@ -574,7 +672,7 @@ impl SetupContent {
         let Some(offers) = &self.offers else {
             return "collecting setup offers".to_string();
         };
-        if self.dismissed.is_empty() {
+        if self.live_dismissed_count() == 0 {
             if offers.satisfied.is_empty() {
                 "nothing to suggest on this host".to_string()
             } else {
@@ -584,7 +682,7 @@ impl SetupContent {
                 )
             }
         } else {
-            "every suggestion is dismissed this session".to_string()
+            "every suggestion is dismissed".to_string()
         }
     }
 
@@ -595,8 +693,12 @@ impl SetupContent {
         };
         let kind = rec.license.kind;
         let selected = pos == self.sel;
-        let (marker, marker_color) = if self.approved.contains(&rec.id) {
+        let (marker, marker_color) = if self.installed.contains(&rec.id) {
             ("✓", p.ok)
+        } else if self.failed.contains(&rec.id) {
+            ("✗", p.err)
+        } else if self.approved.contains(&rec.id) {
+            ("⏳", p.warn)
         } else {
             ("·", p.text_dim)
         };
@@ -665,14 +767,18 @@ impl SetupContent {
             )));
         }
         lines.push(Line::raw(""));
-        let approval = if self.approved.contains(&rec.id) {
-            "approved for install (executes once wiring lands)"
+        let approval = if self.installed.contains(&rec.id) {
+            "installed ✓"
+        } else if self.failed.contains(&rec.id) {
+            "execution failed — see the section notice"
+        } else if self.approved.contains(&rec.id) {
+            "queued for install"
         } else {
-            "not approved yet"
+            "not installed yet"
         };
         lines.push(kv_line("install", approval, p, width));
         lines.push(Line::from(Span::styled(
-            "enter: approve for install   esc: back",
+            "enter: install   esc: back",
             Style::new().fg(p.text_muted),
         )));
         lines
@@ -1055,6 +1161,194 @@ mod tests {
     }
 
     #[test]
+    fn seeded_ids_filter_rows_and_findings_after_seeding() {
+        let mut c = SetupContent::new();
+        c.seed_dismissed(HashSet::from([
+            "setup.suggest.containers.containers-orbstack".to_string(),
+        ]));
+        c.set_available(true);
+        c.set_offers(mac_offers());
+
+        let unseeded = populated();
+        assert_eq!(
+            c.suggestion_count(),
+            unseeded.suggestion_count() - 1,
+            "the seeded id suppresses exactly its own row"
+        );
+        for pos in 0..c.visible_rows().len() {
+            assert_ne!(c.row_at(pos).expect("row").id, "containers-orbstack");
+        }
+
+        c.set_findings(sample_findings());
+        assert_eq!(
+            c.findings_count(),
+            1,
+            "the seeded id's own finding must not count"
+        );
+    }
+
+    #[test]
+    fn seeding_never_queues_a_persist_request() {
+        let mut c = SetupContent::new();
+        c.seed_dismissed(HashSet::from(["setup.suggest.a.b".to_string()]));
+        assert!(
+            c.take_persist_request().is_none(),
+            "a restored set came from the config; saving it back is pointless"
+        );
+    }
+
+    #[test]
+    fn dismiss_selected_queues_the_full_set_drained_once() {
+        let mut c = populated();
+        select(&mut c, "containers-orbstack");
+        assert!(c.handle_key(KeyCode::Char('x')).is_none());
+
+        let request = c
+            .take_persist_request()
+            .expect("a dismissal must queue a persistence request");
+        assert!(
+            request.contains("setup.suggest.containers.containers-orbstack"),
+            "the request carries the namespaced id: {request:?}"
+        );
+        assert!(
+            request.iter().all(|id| id.starts_with("setup.suggest.")),
+            "the request is the full session set, namespaced ids only: {request:?}"
+        );
+        assert!(
+            c.take_persist_request().is_none(),
+            "the request drains exactly once"
+        );
+
+        // A second dismissal queues a fresh request holding both ids.
+        select(&mut c, "rust-sccache");
+        c.handle_key(KeyCode::Char('x'));
+        let request = c
+            .take_persist_request()
+            .expect("the second dismissal queues again");
+        assert!(
+            request.contains("setup.suggest.rust.rust-sccache")
+                && request.contains("setup.suggest.containers.containers-orbstack"),
+            "later dismissals carry the accumulated set: {request:?}"
+        );
+    }
+
+    #[test]
+    fn stale_seeded_id_filters_nothing() {
+        let mut c = SetupContent::new();
+        c.seed_dismissed(HashSet::from(
+            ["setup.suggest.ghost.ghost-tool".to_string()],
+        ));
+        c.set_available(true);
+        c.set_offers(mac_offers());
+        assert_eq!(
+            c.suggestion_count(),
+            populated().suggestion_count(),
+            "a stale id matches no offered row, so nothing is filtered"
+        );
+    }
+
+    #[test]
+    fn stale_seeded_ids_do_not_inflate_the_dismissed_count() {
+        let mut c = populated();
+        c.seed_dismissed(HashSet::from(
+            ["setup.suggest.ghost.ghost-tool".to_string()],
+        ));
+        let out = render_to_string(&mut c, 120, 100);
+        assert!(
+            !out.contains("dismissed"),
+            "stale ids must not render a count line: {out}"
+        );
+
+        select(&mut c, "rust-sccache");
+        c.handle_key(KeyCode::Char('x'));
+        let out = render_to_string(&mut c, 120, 100);
+        assert!(
+            out.contains("1 dismissed"),
+            "a live dismissal still counts: {out}"
+        );
+        assert!(!out.contains("2 dismissed"), "stale id adds nothing: {out}");
+    }
+
+    #[test]
+    fn stale_ids_do_not_override_the_already_installed_empty_state() {
+        let mut c = SetupContent::new();
+        c.seed_dismissed(HashSet::from([
+            "setup.suggest.rust.rust-sccache".to_string()
+        ]));
+        c.set_available(true);
+        c.set_offers(SetupOffers {
+            bundles: Vec::new(),
+            satisfied: vec!["rust-sccache", "python-uv"],
+        });
+        let out = render_to_string(&mut c, 80, 20);
+        assert!(
+            out.contains("all 2 suggested tools are already installed"),
+            "presence explains the empty pane, not dismissals: {out}"
+        );
+        assert!(
+            !out.contains("every suggestion is dismissed"),
+            "stale ids must not claim live dismissals: {out}"
+        );
+    }
+
+    #[test]
+    fn stale_id_still_suppresses_a_returning_row() {
+        let mut c = SetupContent::new();
+        c.seed_dismissed(HashSet::from([
+            "setup.suggest.containers.containers-orbstack".to_string(),
+        ]));
+        c.set_available(true);
+        let mut absent = mac_offers();
+        absent.bundles.retain(|b| b.id != "containers");
+        let mut unseeded = SetupContent::new();
+        unseeded.set_available(true);
+        unseeded.set_offers(absent.clone());
+        c.set_offers(absent);
+        assert_eq!(
+            c.suggestion_count(),
+            unseeded.suggestion_count(),
+            "while the row is absent the stale id filters nothing"
+        );
+
+        c.set_offers(mac_offers());
+        for pos in 0..c.visible_rows().len() {
+            assert_ne!(
+                c.row_at(pos).expect("row").id,
+                "containers-orbstack",
+                "the persisted dismissal suppresses the returning row"
+            );
+        }
+        let out = render_to_string(&mut c, 120, 100);
+        assert!(
+            out.contains("1 dismissed"),
+            "the returned row counts as dismissed again: {out}"
+        );
+    }
+
+    #[test]
+    fn dismissed_save_keeps_stale_ids_for_future_rows() {
+        let mut c = SetupContent::new();
+        c.seed_dismissed(HashSet::from(
+            ["setup.suggest.ghost.ghost-tool".to_string()],
+        ));
+        c.set_available(true);
+        c.set_offers(mac_offers());
+        select(&mut c, "rust-sccache");
+        c.handle_key(KeyCode::Char('x'));
+        let request = c
+            .take_persist_request()
+            .expect("a live dismissal queues a save");
+        assert!(
+            request.contains("setup.suggest.ghost.ghost-tool"),
+            "the save stays faithful: stale ids persist for catalogue growth: {request:?}"
+        );
+        assert!(
+            request.contains("setup.suggest.rust.rust-sccache"),
+            "the live dismissal persists: {request:?}"
+        );
+    }
+
+    #[test]
     fn esc_from_list_returns_back() {
         let mut c = populated();
         assert_eq!(c.handle_key(KeyCode::Esc), Some(Action::Back));
@@ -1083,7 +1377,7 @@ mod tests {
         select(&mut c, "containers-orbstack");
         c.handle_key(KeyCode::Char('x'));
         let out = render_to_string(&mut c, 120, 100);
-        assert!(out.contains("dismissed this session"), "marker: {out}");
+        assert!(out.contains("1 dismissed"), "marker: {out}");
         assert!(!out.contains("OrbStack"), "row must vanish: {out}");
     }
 
@@ -1305,7 +1599,7 @@ mod tests {
         }
         let out = render_to_string(&mut all_dismissed, 80, 20);
         assert!(
-            out.contains("every suggestion is dismissed this session"),
+            out.contains("every suggestion is dismissed"),
             "all-dismissed empty state: {out}"
         );
     }

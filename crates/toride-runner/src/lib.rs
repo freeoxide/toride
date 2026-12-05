@@ -59,6 +59,7 @@
 //! | `tokio-runner` | `TokioRunner`, `ConfiguredTokioRunner`, `TokioRunnerOptions`, `TokioRunnerBuilder`, `AsyncRunner` |
 //! | `stream` (implies `tokio-runner`) | `AsyncStreamingRunner`, `CommandEvent`, `CommandEventSink` |
 //! | `fake` | `FakeRunner` |
+//! | `sudo` | `SudoRunner` (`sudo -n` elevation wrapper) |
 //! | `serde` | serde `Serialize`/`Deserialize` on [`CommandSpec`], [`CommandOutput`], and the policy enums |
 //!
 //! # Capability matrix
@@ -434,6 +435,9 @@ pub mod duct_runner;
 #[cfg(feature = "fake")]
 pub mod fake;
 
+#[cfg(feature = "sudo")]
+pub mod sudo_runner;
+
 #[cfg(feature = "tokio-runner")]
 pub mod async_runner;
 
@@ -464,6 +468,8 @@ pub use runner::Runner;
 pub use spec::CommandSpec;
 #[cfg(feature = "stream")]
 pub use streaming::{AsyncStreamingRunner, CommandEvent, CommandEventSink};
+#[cfg(feature = "sudo")]
+pub use sudo_runner::SudoRunner;
 #[cfg(feature = "tokio-runner")]
 pub use tokio_runner::{
     ConfiguredTokioRunner, TokioRunner, TokioRunnerBuilder, TokioRunnerOptions,

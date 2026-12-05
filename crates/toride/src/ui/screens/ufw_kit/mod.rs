@@ -1,11 +1,12 @@
-//! UFW firewall management content area (live READ-ONLY).
+//! UFW firewall management content area.
 //!
 //! Renders inside the dashboard's content region when
 //! [`Section::Firewall`](crate::data::Section) is the active sidebar section.
-//! This integration mirrors the fail2ban template (`Fail2banContent`) WITHOUT
-//! any write path: every line is read-only.
+//! The Status pane is read-only; `Tab` reaches the Managed pane (delete
+//! managed rules) and the Presets pane (apply presets), both queued as
+//! write ops.
 //!
-//! Layout (single scrollable pane, no sub-tab bar):
+//! Layout (Status / Managed / Presets panes):
 //! 1. Status panel: active badge, default policies, logging level, version.
 //! 2. Rules table: parsed UFW rules (number, action, direction, raw text).
 //! 3. Doctor findings: grouped by severity (Critical > Important > Warning > Info > Ok).
@@ -39,6 +40,9 @@ pub struct RuleEntry {
     pub ipv6: bool,
     /// Whether this is a route (forwarding) rule.
     pub is_route: bool,
+    /// The rule comment, when one is set (`toride:`/`preset:` namespaces are
+    /// managed rules the Firewall pane can delete).
+    pub comment: Option<String>,
     /// The raw rule text (canonical UFW output).
     pub raw: String,
 }
@@ -60,11 +64,54 @@ pub struct FindingEntry {
 
 // ── FirewallContent ─────────────────────────────────────────────────────────
 
+/// Which pane the Firewall section shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirewallPane {
+    /// Live status + rules (the original read-only view).
+    Status,
+    /// Managed rules (`toride:`/`preset:` comments) with delete.
+    Managed,
+    /// Preset apply, including the Cloudflare lockdown flows.
+    Presets,
+}
+
+/// The firewall action awaiting confirmation. The delete target is the
+/// captured comment (not a list position): a collector refresh between
+/// opening the modal and confirming must not redirect the delete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FwAction {
+    /// Delete every rule whose comment contains this captured comment.
+    DeleteManaged(String),
+    /// Apply the preset at this position in the static presets list.
+    ApplyPreset(usize),
+}
+
+/// One selectable entry in the Presets pane.
+struct PresetOption {
+    /// Display name.
+    name: &'static str,
+    /// One-line description.
+    description: String,
+    /// The built rules (empty for the live Cloudflare presets, which resolve
+    /// their ranges at apply time).
+    rules: Vec<ufw_kit::RuleSpec>,
+    /// The live Cloudflare presets route through their dedicated op.
+    cloudflare: Option<CloudflareKind>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloudflareKind {
+    /// Port 22 scoped to Cloudflare ranges + admin CIDRs / tunnel claim.
+    SshLockdown,
+    /// 80/443 scoped to Cloudflare ranges.
+    Proxy,
+}
+
 /// UFW firewall management content rendered inside the dashboard content area.
 ///
-/// READ-ONLY: there are no write operations, no optimistic updates, no loading
-/// spinner, no cooldown. Data arrives via `FirewallContent::set_*` setters
-/// driven by [`FirewallCollector`](crate::ufw_kit_data::FirewallCollector).
+/// The Status pane stays read-only; `Tab` reaches the Managed pane (delete
+/// managed rules) and the Presets pane (apply presets), both queued as
+/// [`crate::write_ops::WriteOp`]s the app loop executes off the UI thread.
 pub struct FirewallContent {
     /// Whether the UFW backend was reachable at all (binary present, status
     /// queryable). `false` means the section renders a degraded "unavailable"
@@ -93,6 +140,20 @@ pub struct FirewallContent {
     unavailable_reason: Option<String>,
     /// Vertical scroll offset over the whole pane.
     scroll: usize,
+    /// Which pane is showing.
+    pane: FirewallPane,
+    /// Selected row over the managed-rules list.
+    mgmt_sel: usize,
+    /// Selected row over the presets list.
+    preset_sel: usize,
+    /// Write ops queued by delete/apply, drained by the app loop.
+    pending_ops: Vec<crate::write_ops::WriteOp>,
+    /// Open confirm dialog and the action it would perform.
+    confirm: Option<(crate::ui::widgets::ConfirmModal, FwAction)>,
+    /// The Cloudflare SSH lockdown form (admin CIDRs + tunnel claim).
+    cf_form: Option<crate::ui::widgets::FormModal>,
+    /// The action behind the open Cloudflare form (always SSH lockdown).
+    cf_form_kind: Option<CloudflareKind>,
 }
 
 impl Default for FirewallContent {
@@ -117,13 +178,20 @@ impl FirewallContent {
             findings: Vec::new(),
             unavailable_reason: None,
             scroll: 0,
+            pane: FirewallPane::Status,
+            mgmt_sel: 0,
+            preset_sel: 0,
+            pending_ops: Vec::new(),
+            confirm: None,
+            cf_form: None,
+            cf_form_kind: None,
         }
     }
 
-    /// Whether the section has a modal open. Read-only section → never.
+    /// Whether the section has a modal open (confirm or Cloudflare form).
     #[must_use]
     pub fn has_modal(&self) -> bool {
-        false
+        self.confirm.is_some() || self.cf_form.is_some()
     }
 
     // ── Data setters ─────────────────────────────────────────────────────────
@@ -182,11 +250,111 @@ impl FirewallContent {
         self.unavailable_reason = if self.available { None } else { reason };
     }
 
+    /// Rules carrying a managed comment namespace (`toride:` or `preset:`).
+    #[must_use]
+    pub fn managed_rules(&self) -> Vec<(usize, &RuleEntry)> {
+        self.rules
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                r.comment
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with("toride:") || c.starts_with("preset:"))
+            })
+            .collect()
+    }
+
+    /// Drain the write ops queued by delete/apply.
+    pub fn drain_write_ops(&mut self) -> Vec<crate::write_ops::WriteOp> {
+        std::mem::take(&mut self.pending_ops)
+    }
+
+    /// Re-queue write ops ahead of anything still pending.
+    pub fn queue_write_ops_front(&mut self, mut ops: Vec<crate::write_ops::WriteOp>) {
+        ops.append(&mut self.pending_ops);
+        self.pending_ops = ops;
+    }
+
+    /// The presets pane's selectable entries (static presets plus the two
+    /// live Cloudflare flows).
+    #[must_use]
+    fn preset_options() -> Vec<PresetOption> {
+        let mut options: Vec<PresetOption> = ufw_kit::presets::all_default_presets()
+            .into_iter()
+            .map(|preset| PresetOption {
+                name: preset.name,
+                description: preset.description,
+                rules: preset.rules,
+                cloudflare: None,
+            })
+            .collect();
+        options.push(PresetOption {
+            name: "Cloudflare SSH Lockdown (live ranges)",
+            description: "Allow inbound SSH (22/tcp) ONLY from Cloudflare ranges plus \
+                the admin CIDRs you enter (or an explicit tunnel claim). Reach SSH \
+                through Cloudflare or an admin CIDR, or you will be locked out."
+                .to_string(),
+            rules: Vec::new(),
+            cloudflare: Some(CloudflareKind::SshLockdown),
+        });
+        options.push(PresetOption {
+            name: "Cloudflare Proxy (live ranges)",
+            description: "Allow HTTP/HTTPS only from live Cloudflare ranges. The origin \
+                must sit behind Cloudflare's proxy."
+                .to_string(),
+            rules: Vec::new(),
+            cloudflare: Some(CloudflareKind::Proxy),
+        });
+        options
+    }
+
     // ── Input ────────────────────────────────────────────────────────────────
 
-    /// Handle a key press. Returns `Some(Action)` only for navigation keys
-    /// (Esc → Back); scroll keys are consumed here.
+    /// Handle a key press. Returns `Some(Action)` only for Esc → Back;
+    /// everything else is consumed here.
     pub fn handle_key(&mut self, code: KeyCode) -> Option<Action> {
+        use crate::ui::widgets::{ConfirmResult, FormResult};
+
+        if self.cf_form.is_some() {
+            if let Some(form) = self.cf_form.as_mut() {
+                match form.handle_key(code) {
+                    FormResult::Submitted => self.submit_cloudflare_form(),
+                    FormResult::Cancelled => {
+                        self.cf_form = None;
+                        self.cf_form_kind = None;
+                    }
+                    FormResult::Pending => {}
+                }
+            }
+            return None;
+        }
+        if let Some((modal, _)) = self.confirm.as_mut() {
+            match modal.handle_key(code) {
+                Some(ConfirmResult::Confirmed) => {
+                    if let Some((_, action)) = self.confirm.take() {
+                        self.run_fw_action(action);
+                    }
+                }
+                Some(ConfirmResult::Cancelled) | None => self.confirm = None,
+            }
+            return None;
+        }
+        if code == KeyCode::Tab {
+            self.pane = match self.pane {
+                FirewallPane::Status => FirewallPane::Managed,
+                FirewallPane::Managed => FirewallPane::Presets,
+                FirewallPane::Presets => FirewallPane::Status,
+            };
+            return None;
+        }
+        match self.pane {
+            FirewallPane::Status => self.handle_status_key(code),
+            FirewallPane::Managed => self.handle_managed_key(code),
+            FirewallPane::Presets => self.handle_presets_key(code),
+        }
+    }
+
+    fn handle_status_key(&mut self, code: KeyCode) -> Option<Action> {
         match code {
             KeyCode::Down | KeyCode::Char('j') => {
                 self.scroll = self.scroll.saturating_add(1);
@@ -206,6 +374,181 @@ impl FirewallContent {
             }
             KeyCode::Esc => Some(Action::Back),
             _ => None,
+        }
+    }
+
+    fn handle_managed_key(&mut self, code: KeyCode) -> Option<Action> {
+        let rows = self.managed_rules().len();
+        match code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.mgmt_sel = (self.mgmt_sel + 1).min(rows.saturating_sub(1));
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.mgmt_sel = self.mgmt_sel.saturating_sub(1);
+            }
+            KeyCode::Char('d') => {
+                let comment = self
+                    .managed_rules()
+                    .into_iter()
+                    .nth(self.mgmt_sel)
+                    .and_then(|(_, rule)| rule.comment.clone());
+                if let Some(comment) = comment {
+                    let modal = crate::ui::widgets::ConfirmModal::new(
+                        "delete this managed rule? (removes every rule sharing its comment)",
+                    );
+                    self.confirm = Some((modal, FwAction::DeleteManaged(comment)));
+                }
+            }
+            KeyCode::Esc => return Some(Action::Back),
+            _ => {}
+        }
+        None
+    }
+
+    fn handle_presets_key(&mut self, code: KeyCode) -> Option<Action> {
+        let rows = Self::preset_options().len();
+        match code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.preset_sel = (self.preset_sel + 1).min(rows.saturating_sub(1));
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.preset_sel = self.preset_sel.saturating_sub(1);
+            }
+            KeyCode::Char('a') => {
+                if rows > 0 {
+                    self.open_apply(self.preset_sel);
+                }
+            }
+            KeyCode::Esc => return Some(Action::Back),
+            _ => {}
+        }
+        None
+    }
+
+    fn open_apply(&mut self, idx: usize) {
+        let options = Self::preset_options();
+        let Some(option) = options.get(idx) else {
+            return;
+        };
+        match option.cloudflare {
+            Some(CloudflareKind::SshLockdown) => {
+                self.cf_form = Some(
+                    crate::ui::widgets::FormModal::new(56)
+                        .text_field(
+                            crate::ui::widgets::TextInput::new("admin CIDRs (comma-separated)", 34)
+                                .placeholder("203.0.113.7/32, 198.51.100.0/24"),
+                        )
+                        .select_field(crate::ui::widgets::Dropdown::new(
+                            "SSH arrives via Cloudflare?",
+                            vec!["no", "yes"],
+                            12,
+                        )),
+                );
+                self.cf_form_kind = Some(CloudflareKind::SshLockdown);
+            }
+            Some(CloudflareKind::Proxy) => {
+                let modal = crate::ui::widgets::ConfirmModal::new(format!(
+                    "apply '{}'? fetches live Cloudflare ranges and ensures its rules",
+                    option.name
+                ));
+                self.confirm = Some((modal, FwAction::ApplyPreset(idx)));
+            }
+            None => {
+                let modal = crate::ui::widgets::ConfirmModal::new(format!(
+                    "apply preset '{}'? ({} rule(s) ensured, backup taken first)",
+                    option.name,
+                    option.rules.len()
+                ));
+                self.confirm = Some((modal, FwAction::ApplyPreset(idx)));
+            }
+        }
+    }
+
+    /// Validate and submit the Cloudflare SSH lockdown form. Invalid input
+    /// keeps the form open with the error inline on the CIDR field; only a
+    /// valid submission closes it and queues the op.
+    fn submit_cloudflare_form(&mut self) {
+        let Some(form) = self.cf_form.as_mut() else {
+            return;
+        };
+        // Field 0 is the CIDR text field; the tunnel claim is select field 1.
+        let tunnel = form.select_value(1).is_some_and(|value| value == "yes");
+
+        let mut admin = Vec::new();
+        let mut invalid = Vec::new();
+        if let Some(raw) = form.text_value(0) {
+            for token in raw.split([',', ' ']).filter(|t| !t.trim().is_empty()) {
+                match token.parse::<ipnet::IpNet>() {
+                    Ok(net) => admin.push(net),
+                    Err(_) => invalid.push(token.to_string()),
+                }
+            }
+        }
+        if !invalid.is_empty() {
+            form.set_field_error(
+                0,
+                &format!(
+                    "not a CIDR: {} (use e.g. 203.0.113.7/32)",
+                    invalid.join(", ")
+                ),
+            );
+            return;
+        }
+        if admin.is_empty() && !tunnel {
+            form.set_field_error(
+                0,
+                "an SSH lockdown without admin CIDRs locks you out; add CIDRs \
+                 or claim the tunnel",
+            );
+            return;
+        }
+        self.cf_form.take();
+        self.cf_form_kind = None;
+        self.pending_ops
+            .push(crate::write_ops::WriteOp::CloudflareSsh {
+                admin,
+                include_proxy: false,
+                label: "Cloudflare SSH lockdown".to_string(),
+            });
+    }
+
+    fn run_fw_action(&mut self, action: FwAction) {
+        match action {
+            FwAction::DeleteManaged(comment) => {
+                self.pending_ops
+                    .push(crate::write_ops::WriteOp::FirewallDeleteRules {
+                        comments: vec![comment],
+                        label: "delete managed rule".to_string(),
+                    });
+            }
+            FwAction::ApplyPreset(idx) => {
+                let options = Self::preset_options();
+                let Some(option) = options.get(idx) else {
+                    return;
+                };
+                match option.cloudflare {
+                    Some(CloudflareKind::SshLockdown) => {}
+                    Some(CloudflareKind::Proxy) => {
+                        self.pending_ops
+                            .push(crate::write_ops::WriteOp::CloudflareProxy {
+                                label: "Cloudflare proxy".to_string(),
+                            });
+                    }
+                    None => {
+                        let rules = option
+                            .rules
+                            .iter()
+                            .map(|spec| (spec.comment.clone().unwrap_or_default(), spec.clone()))
+                            .collect();
+                        self.pending_ops
+                            .push(crate::write_ops::WriteOp::FirewallRules {
+                                rules,
+                                wipe_prefixes: Vec::new(),
+                                label: option.name.to_string(),
+                            });
+                    }
+                }
+            }
         }
     }
 
@@ -253,12 +596,20 @@ impl FirewallContent {
             return;
         }
 
+        match self.pane {
+            FirewallPane::Status => self.view_status(frame, area, p),
+            FirewallPane::Managed => self.view_managed(frame, area, p),
+            FirewallPane::Presets => self.view_presets(frame, area, p),
+        }
+    }
+
+    fn view_status(&mut self, frame: &mut Frame, area: Rect, p: Palette) {
         let inner = render_titled_panel(
             frame,
             area,
             p,
             &format!(
-                " UFW · {} rule(s) · {} finding(s) ",
+                " UFW · {} rule(s) · {} finding(s) · tab: manage ",
                 self.rules.len(),
                 self.findings.len(),
             ),
@@ -286,6 +637,155 @@ impl FirewallContent {
             }
             let row_area = Rect::new(inner.x, y, inner.width, 1);
             frame.render_widget(Paragraph::new(line.clone()), row_area);
+        }
+    }
+
+    fn view_managed(&mut self, frame: &mut Frame, area: Rect, p: Palette) {
+        let managed = self.managed_rules();
+        let inner = render_titled_panel(
+            frame,
+            area,
+            p,
+            &format!(" UFW MANAGED RULES · {} · tab: presets ", managed.len()),
+            p.accent,
+            true,
+        );
+        if inner.height == 0 {
+            return;
+        }
+
+        let mut lines = vec![Line::from(Span::styled(
+            "d: delete selected rule set",
+            Style::new().fg(p.text_muted),
+        ))];
+        if managed.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  no managed rules — templates and presets stamp toride:/preset: comments",
+                Style::new().fg(p.text_dim),
+            )));
+        }
+        for (idx, (_, rule)) in managed.iter().enumerate() {
+            let selected = idx == self.mgmt_sel;
+            let prefix = if selected { "▸ " } else { "  " };
+            lines.push(Line::from(vec![
+                Span::styled(prefix.to_string(), Style::new().fg(p.accent)),
+                Span::styled(
+                    format!(
+                        "{:<28}",
+                        truncate_str(rule.comment.as_deref().unwrap_or("?"), 28)
+                    ),
+                    Style::new().fg(p.text).add_modifier(if selected {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+                ),
+                Span::styled(
+                    truncate_str(&rule.raw, (inner.width as usize).saturating_sub(32)),
+                    Style::new().fg(p.text_dim),
+                ),
+            ]));
+        }
+
+        let visible = inner.height as usize;
+        let max_scroll = lines.len().saturating_sub(visible);
+        self.clamp_scroll_to(max_scroll);
+        let start = self.scroll.min(max_scroll);
+        for (row, line) in lines.iter().skip(start).take(visible).enumerate() {
+            let y = inner.y + u16::try_from(row).unwrap_or(u16::MAX);
+            if y >= inner.bottom() {
+                break;
+            }
+            frame.render_widget(
+                Paragraph::new(line.clone()),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+        }
+
+        if let Some((modal, _)) = self.confirm.as_mut() {
+            modal.render(frame, p, "Confirm");
+        }
+    }
+
+    fn view_presets(&mut self, frame: &mut Frame, area: Rect, p: Palette) {
+        let options = Self::preset_options();
+        let inner = render_titled_panel(
+            frame,
+            area,
+            p,
+            " UFW PRESETS · a: apply · tab: status ",
+            p.accent,
+            true,
+        );
+        if inner.height == 0 {
+            return;
+        }
+
+        let mut lines = vec![Line::from(Span::styled(
+            "a: apply (backup + idempotent ensure)",
+            Style::new().fg(p.text_muted),
+        ))];
+        for (idx, option) in options.iter().enumerate() {
+            let selected = idx == self.preset_sel;
+            let prefix = if selected { "▸ " } else { "  " };
+            let name_color = if option.cloudflare.is_some() {
+                p.info
+            } else {
+                p.text
+            };
+            lines.push(Line::from(vec![
+                Span::styled(prefix.to_string(), Style::new().fg(p.accent)),
+                Span::styled(
+                    format!("{:<40}", truncate_str(option.name, 40)),
+                    Style::new().fg(name_color).add_modifier(if selected {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+                ),
+            ]));
+            if selected {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "    {}",
+                        truncate_str(
+                            &option.description,
+                            (inner.width as usize).saturating_sub(6)
+                        )
+                    ),
+                    Style::new().fg(p.text_dim),
+                )));
+            }
+        }
+
+        let visible = inner.height as usize;
+        let max_scroll = lines.len().saturating_sub(visible);
+        self.clamp_scroll_to(max_scroll);
+        let start = self.scroll.min(max_scroll);
+        for (row, line) in lines.iter().skip(start).take(visible).enumerate() {
+            let y = inner.y + u16::try_from(row).unwrap_or(u16::MAX);
+            if y >= inner.bottom() {
+                break;
+            }
+            frame.render_widget(
+                Paragraph::new(line.clone()),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+        }
+
+        if let Some((modal, _)) = self.confirm.as_mut() {
+            modal.render(frame, p, "Confirm");
+        }
+        if let Some(form) = self.cf_form.as_mut() {
+            // Sized from the form (worst case: an error row per field) so a
+            // validation error never clips the fields or buttons.
+            form.render_in_modal(
+                frame,
+                p,
+                "Cloudflare SSH lockdown",
+                64,
+                form.max_height().saturating_add(2),
+            );
         }
     }
 
@@ -461,7 +961,7 @@ impl FirewallContent {
                 "limit" => p.warn,
                 _ => p.text_dim,
             };
-            let num = rule.number.map(|n| format!("[{n}] ")).unwrap_or_default();
+            let num = rule.number.map_or_default(|n| format!("[{n}] "));
             let num = truncate_str(&num, 6);
             let action = format!("{:<6}", rule.action);
             let dir = format!("{:<3}", rule.direction);
@@ -549,6 +1049,7 @@ mod tests {
                 direction: "in".into(),
                 ipv6: false,
                 is_route: false,
+                comment: Some("toride:tpl:web-base:0".into()),
                 raw: "22/tcp ALLOW IN Anywhere".into(),
             },
             RuleEntry {
@@ -557,6 +1058,7 @@ mod tests {
                 direction: "out".into(),
                 ipv6: true,
                 is_route: false,
+                comment: None,
                 raw: "53/udp DENY OUT Anywhere (v6)".into(),
             },
         ]
@@ -849,6 +1351,100 @@ mod tests {
         let out = render_to_string(&mut c, 100, 30);
         assert!(out.contains("no rules configured"), "empty rules: {out}");
         assert!(out.contains("no findings"), "empty findings: {out}");
+    }
+
+    // ── Cloudflare form validation (F4 contract) ────────────────────────────
+    //
+    // Invalid submissions must stay visible: the form stays open with the
+    // error inline on the CIDR field, and no op is queued.
+
+    fn cf_form_fixture(admin: &str, tunnel_yes: bool) -> crate::ui::widgets::FormModal {
+        crate::ui::widgets::FormModal::new(56)
+            .text_field(
+                crate::ui::widgets::TextInput::new("admin CIDRs (comma-separated)", 34)
+                    .value(admin),
+            )
+            .select_field(
+                crate::ui::widgets::Dropdown::new(
+                    "SSH arrives via Cloudflare?",
+                    vec!["no", "yes"],
+                    12,
+                )
+                .selected(usize::from(tunnel_yes)),
+            )
+    }
+
+    #[test]
+    fn cloudflare_form_rejects_invalid_cidr_without_closing() {
+        let mut c = FirewallContent::new();
+        c.set_available(true);
+        c.pane = FirewallPane::Presets;
+        c.cf_form = Some(cf_form_fixture("203.0.113.0/24, oops", false));
+        c.cf_form_kind = Some(CloudflareKind::SshLockdown);
+        c.submit_cloudflare_form();
+        assert!(c.cf_form.is_some(), "invalid input keeps the form open");
+        assert!(c.pending_ops.is_empty(), "no op may queue on invalid input");
+        // The error must actually render inside the pane.
+        let out = render_to_string(&mut c, 100, 30);
+        assert!(out.contains("not a CIDR"), "inline error visible: {out}");
+    }
+
+    #[test]
+    fn cloudflare_form_requires_admin_cidrs_or_tunnel_claim() {
+        let mut c = FirewallContent::new();
+        c.cf_form = Some(cf_form_fixture("", false));
+        c.cf_form_kind = Some(CloudflareKind::SshLockdown);
+        c.submit_cloudflare_form();
+        assert!(c.cf_form.is_some(), "empty form stays open with the error");
+        assert!(c.pending_ops.is_empty());
+    }
+
+    #[test]
+    fn cloudflare_form_accepts_tunnel_claim_without_cidrs() {
+        let mut c = FirewallContent::new();
+        c.cf_form = Some(cf_form_fixture("", true));
+        c.cf_form_kind = Some(CloudflareKind::SshLockdown);
+        c.submit_cloudflare_form();
+        assert!(c.cf_form.is_none());
+        assert_eq!(c.pending_ops.len(), 1);
+    }
+
+    #[test]
+    fn cloudflare_form_accepts_valid_admin_cidrs() {
+        let mut c = FirewallContent::new();
+        c.cf_form = Some(cf_form_fixture("203.0.113.0/24, 198.51.100.0/24", false));
+        c.cf_form_kind = Some(CloudflareKind::SshLockdown);
+        c.submit_cloudflare_form();
+        assert!(c.cf_form.is_none());
+        assert_eq!(c.pending_ops.len(), 1);
+    }
+
+    // ── Confirm-modal targeting (F5 contract) ───────────────────────────────
+    //
+    // The delete confirm captures the COMMENT at modal-open: a collector
+    // refresh swapping the rules list in the window must not redirect the
+    // confirmed delete to whatever now sits at that index.
+
+    #[test]
+    fn managed_delete_confirm_targets_comment_captured_at_open() {
+        let mut c = FirewallContent::new();
+        c.set_available(true);
+        c.pane = FirewallPane::Managed;
+        c.set_rules(sample_rules());
+        c.handle_key(KeyCode::Char('d'));
+        assert!(c.confirm.is_some());
+
+        let mut swapped = sample_rules();
+        swapped[0].comment = Some("toride:tpl:other:0".into());
+        c.set_rules(swapped);
+
+        c.handle_key(KeyCode::Char('y'));
+        match c.drain_write_ops().first() {
+            Some(crate::write_ops::WriteOp::FirewallDeleteRules { comments, .. }) => {
+                assert_eq!(comments, &["toride:tpl:web-base:0".to_string()]);
+            }
+            other => panic!("expected the captured delete op, got {other:?}"),
+        }
     }
 
     // ── Full-screen insta snapshots ─────────────────────────────────────────

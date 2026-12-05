@@ -1,8 +1,9 @@
 ---
 source: crates/toride/src/ui/screens/ufw_kit/mod.rs
+assertion_line: 1353
 expression: out
 ---
-"╭ UFW · 2 rule(s) · 2 finding(s) ────────────────────────────────────────────────────────────────────────────╮"
+"╭ UFW · 2 rule(s) · 2 finding(s) · tab: manage ──────────────────────────────────────────────────────────────╮"
 "│ Status                                                                                                     │"
 "│   state    ● active                                                                                        │"
 "│   in       deny                                                                                            │"
