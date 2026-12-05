@@ -129,7 +129,7 @@ impl CommandRunner for SshCommandRunner {
         self.service
             .run(&self.host, &["ls", "-1", "--", path])
             .ok()
-            .map(|output| {
+            .map_or_default(|output| {
                 output
                     .stdout
                     .lines()
@@ -138,7 +138,6 @@ impl CommandRunner for SshCommandRunner {
                     .map(String::from)
                     .collect()
             })
-            .unwrap_or_default()
     }
 }
 

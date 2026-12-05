@@ -425,7 +425,7 @@ impl MonitorContent {
             let src = truncate_str(&conn.src, 21);
             let dst = truncate_str(&conn.dst, 21);
             let state = truncate_str(&conn.state, 12);
-            let bytes = conn.bytes.map(format_bytes_count).unwrap_or_default();
+            let bytes = conn.bytes.map_or_default(format_bytes_count);
             let bytes_span = if bytes.is_empty() {
                 Span::raw(String::new())
             } else {

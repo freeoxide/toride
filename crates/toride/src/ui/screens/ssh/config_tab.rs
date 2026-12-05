@@ -242,8 +242,7 @@ impl SshTab for ConfigTab {
                             let name = self
                                 .form
                                 .text_value(0)
-                                .map(std::string::ToString::to_string)
-                                .unwrap_or_default();
+                                .map_or_default(std::string::ToString::to_string);
                             let host_name = self.form.text_value(1).and_then(|s| {
                                 if s.is_empty() {
                                     None
@@ -322,8 +321,7 @@ impl SshTab for ConfigTab {
                                 let name = self
                                     .form
                                     .text_value(0)
-                                    .map(std::string::ToString::to_string)
-                                    .unwrap_or_default();
+                                    .map_or_default(std::string::ToString::to_string);
                                 let host_name = self.form.text_value(1).and_then(|s| {
                                     if s.is_empty() {
                                         None

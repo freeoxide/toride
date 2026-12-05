@@ -879,6 +879,5 @@ fn sshd_edit_blocking(setting: SshdSetting) -> Result<(), toride_ssh::Error> {
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or_default()
+        .map_or_default(|d| d.as_secs())
 }

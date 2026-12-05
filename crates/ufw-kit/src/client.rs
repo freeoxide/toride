@@ -704,16 +704,11 @@ fn rule_matches_spec(parsed: &crate::spec::ParsedRule, spec: &RuleSpec) -> bool 
         return false;
     }
 
-    let to_addr_matches = match (&spec.to_addr, parsed.to.as_deref()) {
+    match (&spec.to_addr, parsed.to.as_deref()) {
         (Address::Any, _) => true,
         (addr, Some(column)) => status::column_matches_address(column, addr),
         (addr, None) => parsed.raw.contains(&addr.to_string()),
-    };
-    if !to_addr_matches {
-        return false;
     }
-
-    true
 }
 
 #[cfg(test)]

@@ -29,7 +29,7 @@ impl CountingRunner {
     }
 
     pub fn calls(&self) -> Vec<CallEntry> {
-        self.calls.lock().map(|c| c.clone()).unwrap_or_default()
+        self.calls.lock().map_or_default(|c| c.clone())
     }
 
     pub fn count_ufw_args(&self, args: &[&str]) -> usize {

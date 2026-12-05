@@ -58,7 +58,7 @@ impl CountingRunner {
     /// Every executed `(program, args)` pair, in order, across all clones.
     /// Best-effort on a poisoned lock (empty log) since this is a test oracle.
     pub fn calls(&self) -> Vec<CallEntry> {
-        self.calls.lock().map(|c| c.clone()).unwrap_or_default()
+        self.calls.lock().map_or_default(|c| c.clone())
     }
 
     /// How many commands whose program basename is `fail2ban-client` were

@@ -382,8 +382,7 @@ fn collect_monitor_with_client(
             };
             let connections: std::sync::Arc<[ConnectionEntry]> = snapshot_report
                 .as_ref()
-                .map(|r| toride_monitor_convert::convert_connections(&r.connections))
-                .unwrap_or_default()
+                .map_or_default(|r| toride_monitor_convert::convert_connections(&r.connections))
                 .into();
             let anomalies: std::sync::Arc<[AnomalyEntry]> = match snapshot_report.as_ref() {
                 Ok(report) => match client.detect(report) {

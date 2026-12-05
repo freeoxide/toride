@@ -261,8 +261,7 @@ impl SshTab for AgentTab {
                             let path = self
                                 .form
                                 .text_value(0)
-                                .map(std::string::ToString::to_string)
-                                .unwrap_or_default();
+                                .map_or_default(std::string::ToString::to_string);
                             let display_name = if path.is_empty() {
                                 "unknown".to_string()
                             } else {

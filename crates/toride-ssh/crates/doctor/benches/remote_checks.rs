@@ -72,7 +72,7 @@ impl CountingFakeRunner {
     fn snapshot(&self) -> (usize, HashMap<String, usize>, usize) {
         (
             self.total.load(Ordering::Relaxed),
-            self.per_tool.lock().map(|m| m.clone()).unwrap_or_default(),
+            self.per_tool.lock().map_or_default(|m| m.clone()),
             self.sshd_t_fetches.load(Ordering::Relaxed),
         )
     }

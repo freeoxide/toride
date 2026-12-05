@@ -2407,8 +2407,7 @@ fn glob_include(pattern: &Path) -> Vec<std::path::PathBuf> {
     let parent = pattern.parent().unwrap_or_else(|| Path::new("."));
     let file_pattern = pattern
         .file_name()
-        .map(|f| f.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|f| f.to_string_lossy().into_owned());
 
     if file_pattern.is_empty() {
         return out;
@@ -2528,8 +2527,7 @@ fn access_info_from_parts(
         denied_groups: deny_groups,
         auth_methods: map
             .get("authenticationmethods")
-            .map(|v| v.split(',').map(|s| s.trim().to_string()).collect())
-            .unwrap_or_default(),
+            .map_or_default(|v| v.split(',').map(|s| s.trim().to_string()).collect()),
         password_auth: flag("passwordauthentication", true),
         pubkey_auth: flag("pubkeyauthentication", true),
         permit_root_login: map
@@ -5679,8 +5677,7 @@ jS17uJqeK1rdQxFmtieIPp+gBl1QAAAAkPTsdRb/dX+52v+LSgi2fzPxv2q2iJd8uKr2Ee
             .authorized_keys()
             .list()
             .await
-            .map(ssh_convert::convert_authorized_keys)
-            .unwrap_or_default();
+            .map_or_default(ssh_convert::convert_authorized_keys);
         assert_eq!(entries.len(), 2, "fixture must parse into two entries");
         let folded = user_scan_from_entries(&entries);
 
