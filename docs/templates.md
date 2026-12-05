@@ -2,10 +2,11 @@
 
 A user template is a TOML file declaring what toride should set up on a host:
 packages to install, firewall rules to ensure, config files to create, systemd
-services to deploy, and steps that must stay manual. Drop `*.toml` files into
-`~/.config/toride/templates/` (or `$XDG_CONFIG_HOME/toride/templates/`) and
-open the **Templates** section in the TUI: `Tab` reaches *Your templates*,
-where `enter` shows the dry-run preview and `a` applies after a confirm.
+services to deploy, sshd directives to set, and steps that must stay manual.
+Drop `*.toml` files into `~/.config/toride/templates/` (or
+`$XDG_CONFIG_HOME/toride/templates/`) and open the **Templates** section in
+the TUI: `Tab` reaches *Your templates*, where `enter` shows the dry-run
+preview and `a` applies after a confirm.
 
 Applying is idempotent and reversible:
 
@@ -20,17 +21,25 @@ Applying is idempotent and reversible:
 - **Services** deploy through `systemd` (`deploy` = write unit, daemon-reload,
   enable, start, verify-active; on failure the previous unit and enablement
   state is restored).
+- **sshd directives** are upserted through the typed sshd setters inside the
+  `sshd -t`-validated privileged edit (same flock + `.bak` path as every
+  `sshd_config` write); a refused value never writes. Rollback reports sshd
+  edits as left in place.
 - **Rollback** (`r` in the detail view) deletes the template's firewall
   comments, stops/disables what it deployed/enabled/started, and removes the
   apply record under `data_dir/toride/templates-state/`. Packages stay
-  installed and are named in the result.
+  installed and are named in the result; `R` additionally uninstalls the
+  packages toride installed — record-replay only through the apps manifest,
+  so an install toride did not record is never removed, and per-package
+  failures are named without blocking the undo.
 
 ## Privileges
 
 There is no password prompt (a recorded toride ruling: toride never acquires
-elevation itself). ufw and systemctl writes run under `sudo -n`: keep your
-sudo credential cached (`sudo -v`) or run toride as root. Distro package
-installs additionally require the process itself to be root.
+elevation itself). ufw, systemctl, and `sshd_config` writes run under
+`sudo -n`: keep your sudo credential cached (`sudo -v`) or run toride as
+root. Distro package installs additionally require the process itself to be
+root.
 
 ## Format
 
@@ -48,8 +57,17 @@ ssh_via_cloudflare = false                         # alternative escape hatch
 [[packages]]
 name = "ripgrep"
 method = "cargo"            # brew | cask | debian | ubuntu | fedora | arch | alpine
-                            # | npm | cargo | pipx | uv | mise
-version = "14.1.0"          # optional; rejected on brew/cask/distro/pipx
+                            # | npm | cargo | pipx | uv | mise | direct
+version = "14.1.0"          # optional; rejected on brew/cask/distro/pipx/direct
+
+# method "direct": download + digest-verify an artifact instead of using a
+# package manager. url + sha256 are required; no version pin (the URL already
+# names the exact artifact).
+[[packages]]
+name = "my-app"
+method = "direct"
+url = "https://example.com/dist/my-app-linux-amd64.tar.gz"
+sha256 = "3b5d2f…"          # exactly 64 hex chars; verified before install
 
 [[firewall]]
 action = "allow"            # allow | deny | limit | reject
@@ -71,6 +89,15 @@ contents = """              # optional: deploys + reload + enable + start + veri
 Description=nginx
 """
 state = "enabled"           # enabled | disabled | started | stopped | restarted
+
+[[sshd]]
+directive = "PasswordAuthentication"
+                            # PasswordAuthentication | PermitRootLogin |
+                            # PubkeyAuthentication | X11Forwarding |
+                            # AllowTcpForwarding | MaxAuthTries (Port is not
+                            # writable from a template)
+value = "no"                # yes | no; PermitRootLogin also allows
+                            # prohibit-password; MaxAuthTries takes 1..=100
 
 [[manual]]
 instructions = "point DNS at Cloudflare and enable proxying"

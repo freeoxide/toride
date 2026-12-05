@@ -1,11 +1,12 @@
-//! UFW firewall management content area (live READ-ONLY).
+//! UFW firewall management content area.
 //!
 //! Renders inside the dashboard's content region when
 //! [`Section::Firewall`](crate::data::Section) is the active sidebar section.
-//! This integration mirrors the fail2ban template (`Fail2banContent`) WITHOUT
-//! any write path: every line is read-only.
+//! The Status pane is read-only; `Tab` reaches the Managed pane (delete
+//! managed rules) and the Presets pane (apply presets), both queued as
+//! write ops.
 //!
-//! Layout (single scrollable pane, no sub-tab bar):
+//! Layout (Status / Managed / Presets panes):
 //! 1. Status panel: active badge, default policies, logging level, version.
 //! 2. Rules table: parsed UFW rules (number, action, direction, raw text).
 //! 3. Doctor findings: grouped by severity (Critical > Important > Warning > Info > Ok).

@@ -1,4 +1,4 @@
-//! Async hardening-recipes catalogue data collection (LIVE READ-ONLY).
+//! Async hardening-recipes catalogue data collection (read-only collector).
 //!
 //! [`TemplatesCollector`] manages background collection of the recipe catalogue
 //! via a tokio oneshot channel, following the same pattern as
@@ -7,10 +7,10 @@
 //! themselves mirror [`SshDataCollector`](crate::ssh_data::SshDataCollector)
 //! MINUS the write path).
 //!
-//! This is a read-only integration: there are no write operations, no
-//! optimistic updates, no cooldown gate, and no loading spinner. The only
-//! "backend" work is a `which::which` sweep over the catalogue, which is a
-//! pure read.
+//! Template applies and rollbacks are write paths that bypass this collector:
+//! they run through the user-templates executor and `write_ops`. The only
+//! "backend" work here is a `which::which` sweep over the catalogue, a pure
+//! read.
 //!
 //! ## What is "live" here
 //!

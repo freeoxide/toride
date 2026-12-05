@@ -53,10 +53,11 @@ toml = { workspace = true }
 # toride config so the persisted theme/animation pref is owner-only).
 toride-fs = { path = "../toride-fs", version = "0.2.0" }
 
-# ── Live-data backend crates (read-only Phase 1 integrations) ────────────────
-# Feature sets chosen for live read data + doctor diagnostics; write-paths land
-# in Phase 2. Most crates default to ["client","doctor"]; the three below add
-# the extra surfaces their live view needs.
+# ── Live-data backend crates ─────────────────────────────────────────────────
+# Feature sets chosen for live read data + doctor diagnostics; sections with
+# write paths drive their writes through the same crates (ufw-kit sudo/http)
+# or the dedicated deps below. Most crates default to ["client","doctor"];
+# the three below add the extra surfaces their live view needs.
 toride-fail2ban = { path = "../toride-fail2ban", version = "0.2.0" }
 toride-monitor = { path = "../toride-monitor", version = "0.2.0" }
 toride-wireguard = { path = "../toride-wireguard", version = "0.2.0" }

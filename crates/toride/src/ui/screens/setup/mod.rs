@@ -1,9 +1,11 @@
-//! Setup suggestions content area (read-only).
+//! Setup suggestions content area.
 //!
 //! Renders inside the dashboard content region when
 //! [`Section::Setup`](crate::data::Section) is the active sidebar section,
 //! mirroring `ToolsContent`: `set_*` setters fed by
-//! [`SetupCollector`](crate::setup_data::SetupCollector), no host writes.
+//! [`SetupCollector`](crate::setup_data::SetupCollector). Approving a row
+//! executes its install through the write-op pipeline; dismissals persist
+//! across restarts.
 //!
 //! Layout (single scrollable pane, no sub-tab bar):
 //! 1. List view: one heading per offered bundle, one row per recommendation:

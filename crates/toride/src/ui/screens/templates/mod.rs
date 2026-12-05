@@ -1,10 +1,10 @@
-//! Hardening-recipes catalogue content area (live READ-ONLY).
+//! Hardening-recipes catalogue + user-template content area.
 //!
 //! Renders inside the dashboard's content region when
 //! [`Section::Templates`](crate::data::Section) is the active sidebar section.
-//! This integration mirrors the harden / fail2ban / ufw-kit templates
-//! (`HardenContent` / `Fail2banContent` / `FirewallContent`) WITHOUT any write
-//! path: every line is read-only.
+//! The catalogue pane is read-only; `Tab` reaches the user-templates pane,
+//! where apply / rollback (optionally uninstalling recorded packages) run as
+//! write ops.
 //!
 //! ## What is "live" here
 //!
@@ -16,7 +16,7 @@
 //! legitimate static data (not fake user data) and only the readiness column
 //! is live.
 //!
-//! Layout (single scrollable pane, no sub-tab bar):
+//! Layout (Catalogue pane; `Tab` switches to the user-templates pane):
 //! 1. Header: `ready/total recipes ready` summary.
 //! 2. Recipe cards grouped by category (Hardening / Network / Monitoring /
 //!    Backup / Identity / Runtimes): name, status glyph + label, target tool,

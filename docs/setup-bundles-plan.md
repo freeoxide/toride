@@ -93,8 +93,9 @@ All eight items deferred at run end are closed:
 
 ### Still open (future work)
 
-- OQ1: persisted dismissal of suggestions (v1 keeps them in session
-  memory only).
+- OQ1: ~~persisted dismissal of suggestions~~ **CLOSED 2026-12-04**: dismissals
+  persist in `config.toml` (`dismissed_setup` via `persistence::save_dismissed`,
+  restored at startup by `App::new`).
 - OQ4: ~~execution wiring~~ **CLOSED 2026-12-03**: `crates/toride/src/write_ops.rs`
   feeds approved rows (and user-template applies) through the `Apps` facade /
   ufw-kit / toride-service and records installs in the manifest; the Setup,

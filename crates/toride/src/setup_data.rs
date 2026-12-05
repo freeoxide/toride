@@ -1,4 +1,5 @@
-//! Async setup-bundle collection (read-only).
+//! Async setup-bundle collection (read-only collector; row applies and
+//! dismissal persistence bypass it through the setup screen).
 //!
 //! The whole presence walk (registry evaluate over `$PATH` + managed dirs)
 //! is cached for 60s: a newly installed tool stops being offered up to 60s
@@ -14,7 +15,7 @@ use crate::setup_bundles::{DetectorPresence, SetupOffers, evaluate};
 use crate::ui::screens::setup::suggest_id;
 use crate::ui::screens::tools::FindingEntry;
 
-/// Aggregated setup-bundle data for the read-only section.
+/// Aggregated setup-bundle data for the setup section.
 #[derive(Clone, Debug)]
 pub struct SetupDataBundle {
     /// Whether the presence walk ran; `false` only for a collection panic.
@@ -24,7 +25,8 @@ pub struct SetupDataBundle {
     /// Evaluated offers for this host, in registry order.
     pub offers: SetupOffers,
     /// Info-level suggestion findings (`setup.suggest.<bundle>.<row>` ids),
-    /// one per offered row; the setup screen filters its session dismissals.
+    /// one per offered row; the setup screen filters its dismissals
+    /// (session + persisted).
     pub findings: Vec<FindingEntry>,
     /// Reason collection failed; populated only when `available == false`
     /// (collection-task panic).

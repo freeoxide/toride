@@ -1,9 +1,12 @@
-//! Editing of `/etc/ssh/sshd_config` for access-control directives.
+//! Editing of `/etc/ssh/sshd_config` for access-control and hardening
+//! directives.
 //!
 //! This reuses the lossless [`ast::ConfigAst`](crate::ast::ConfigAst) (which already handles `Match`
 //! blocks, `Include`, comments, and whitespace faithfully) to provide focused
-//! read/edit operations for the user-access directives Toride cares about:
-//! `AllowUsers` and `DenyUsers`.
+//! read/edit operations for the user-access directives `AllowUsers`/`DenyUsers`
+//! plus validated setters for the hardening directives (`PasswordAuthentication`,
+//! `PermitRootLogin`, `PubkeyAuthentication`, `X11Forwarding`,
+//! `AllowTcpForwarding`, `MaxAuthTries`; `Port` only behind a listener guard).
 //!
 //! Writes are privileged (the file is root-owned) and go through
 //! [`toride_ssh_core::run_privileged`], which validates the result with
