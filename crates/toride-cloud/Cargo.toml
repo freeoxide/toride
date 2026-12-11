@@ -55,13 +55,13 @@ toride-service = { path = "../toride-service", version = "0.2.0", optional = tru
 duct = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }
-clap = { version = "4", features = ["derive"], optional = true }
+clap = { workspace = true, optional = true }
 
 [dev-dependencies]
 insta = "1"
 tempfile = "3"
-assert_fs = "1"
-proptest = "1"
+assert_fs = { workspace = true }
+proptest = { workspace = true }
 
 [lints]
 workspace = true

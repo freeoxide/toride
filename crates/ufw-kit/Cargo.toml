@@ -37,14 +37,14 @@ toride-runner = { path = "../toride-runner", version = "0.2.0", features = ["duc
 toride-fs = { path = "../toride-fs", version = "0.2.0" }
 toride-diagnostic-types = { path = "../toride-diagnostic-types", version = "0.2.0" }
 toride-service = { path = "../toride-service", version = "0.2.0" }
-ipnet = "2"
+ipnet = { workspace = true }
 tempfile = "3"
-similar = "2"
+similar = { workspace = true }
 
 [dev-dependencies]
 insta = { version = "1", features = ["serde"] }
 tempfile = "3"
-proptest = "1"
+proptest = { workspace = true }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
 # The lib's unit tests run under `cargo test`; in bench mode the libtest
