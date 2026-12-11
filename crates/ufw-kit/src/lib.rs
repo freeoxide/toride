@@ -10,6 +10,7 @@
 #![allow(clippy::collapsible_if)]
 
 pub mod backup;
+pub mod cloudflare;
 pub mod command;
 pub mod config;
 pub mod diff;
@@ -54,6 +55,9 @@ pub mod async_client;
 
 #[cfg(feature = "ssh")]
 pub mod ssh_runner;
+
+#[cfg(feature = "sudo")]
+pub mod sudo;
 
 #[cfg(test)]
 #[path = "snapshots.test.rs"]

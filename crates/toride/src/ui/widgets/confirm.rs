@@ -47,12 +47,14 @@ impl ConfirmModal {
     /// Create a new confirmation modal with the given title and message.
     ///
     /// The title is used for the modal border; the message is displayed centered
-    /// above the buttons.
+    /// above the buttons. Buttons are built cancel-first so the safe side holds
+    /// default focus (house rule, mirroring the setup consent modal): a bare
+    /// Enter never confirms a destructive action; `y` is the explicit confirm.
     #[must_use]
     pub fn new(message: impl Into<String>) -> Self {
         let buttons = vec![
-            InteractiveButton::new("confirm", "ok", ConfirmResult::Confirmed),
-            InteractiveButton::new("cancel", "x", ConfirmResult::Cancelled),
+            InteractiveButton::new("cancel", "esc", ConfirmResult::Cancelled),
+            InteractiveButton::new("confirm", "y", ConfirmResult::Confirmed),
         ];
 
         Self {
@@ -188,22 +190,23 @@ mod tests {
     }
 
     #[test]
-    fn handle_key_enter_confirms_on_focused_confirm() {
+    fn handle_key_enter_defaults_to_cancel() {
         let mut modal = ConfirmModal::new("Delete?");
-        // Confirm (index 0) is focused by default
+        // The safe (cancel) side holds default focus: a bare Enter never
+        // confirms a destructive action.
         assert_eq!(
             modal.handle_key(KeyCode::Enter),
-            Some(ConfirmResult::Confirmed)
+            Some(ConfirmResult::Cancelled)
         );
     }
 
     #[test]
-    fn handle_key_enter_cancels_on_focused_cancel() {
+    fn handle_key_enter_confirms_after_tab() {
         let mut modal = ConfirmModal::new("Delete?");
-        modal.handle_key(KeyCode::Tab); // Tab to Cancel
+        modal.handle_key(KeyCode::Tab); // Tab to Confirm
         assert_eq!(
             modal.handle_key(KeyCode::Enter),
-            Some(ConfirmResult::Cancelled)
+            Some(ConfirmResult::Confirmed)
         );
     }
 
@@ -217,16 +220,21 @@ mod tests {
     #[test]
     fn tab_cycles_focus() {
         let mut modal = ConfirmModal::new("Delete?");
-        assert_eq!(modal.handle_key(KeyCode::Tab), None);
+        // Default focus is the cancel side.
         assert_eq!(
             modal.handle_key(KeyCode::Enter),
             Some(ConfirmResult::Cancelled)
         );
-        // Tab back
         assert_eq!(modal.handle_key(KeyCode::Tab), None);
         assert_eq!(
             modal.handle_key(KeyCode::Enter),
             Some(ConfirmResult::Confirmed)
+        );
+        // Tab back to cancel
+        assert_eq!(modal.handle_key(KeyCode::Tab), None);
+        assert_eq!(
+            modal.handle_key(KeyCode::Enter),
+            Some(ConfirmResult::Cancelled)
         );
     }
 

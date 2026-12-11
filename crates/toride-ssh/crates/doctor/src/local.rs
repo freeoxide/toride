@@ -2308,16 +2308,15 @@ impl Check for AgentIdentityCheck<'_> {
             .ok()
             .flatten();
 
-            let agent_fingerprints: Vec<String> =
-                agent_output.as_deref().map_or_else(Default::default, |o| {
-                    o.lines()
-                        .filter_map(|line| {
-                            line.split_whitespace()
-                                .nth(1)
-                                .map(std::borrow::ToOwned::to_owned)
-                        })
-                        .collect()
-                });
+            let agent_fingerprints: Vec<String> = agent_output.as_deref().map_or_default(|o| {
+                o.lines()
+                    .filter_map(|line| {
+                        line.split_whitespace()
+                            .nth(1)
+                            .map(std::borrow::ToOwned::to_owned)
+                    })
+                    .collect()
+            });
 
             if agent_fingerprints.is_empty() {
                 return Ok(vec![Diagnostic {

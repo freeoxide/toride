@@ -61,7 +61,7 @@ impl NodeStatus {
         let ip_addresses = doc
             .self_node
             .as_ref()
-            .map_or_else(Default::default, |n| n.tailscale_ips.clone());
+            .map_or_default(|n| n.tailscale_ips.clone());
         TailscaleReport {
             connected: doc.is_connected(),
             node_name: doc.self_name().to_owned(),

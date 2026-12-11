@@ -1,0 +1,24 @@
+# Web server base: ripgrep, Cloudflare-scoped edge ports, nginx deployed.
+#
+# Copy to ~/.config/toride/templates/web-base.toml, then in the TUI:
+# Templates -> Tab (Your templates) -> enter (preview) -> a (apply).
+
+template = "1"
+id = "web-base"
+name = "Web server base"
+description = "ripgrep + nginx behind Cloudflare, edge ports scoped to CF ranges"
+
+presets = ["cloudflare-proxy"]
+
+[[packages]]
+name = "ripgrep"
+method = "cargo"
+
+[[firewall]]
+action = "allow"
+proto = "tcp"
+from = "any"
+to_port = 22
+
+[[manual]]
+instructions = "point your DNS records at Cloudflare and enable proxying"

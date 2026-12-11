@@ -23,12 +23,14 @@ Event → handle_key()/handle_mouse() (app/input.rs) → Option<Action>
 | `src/action.rs` | `Action` enum: all semantic user intents |
 | `src/navigation/mod.rs` | `Navigator`: screen stack + forward/back routing |
 | `src/ui/screens/mod.rs` | `AppScreen` trait: shared screen interface |
+| `src/write_ops.rs` | `WriteOp` enum + executor: Setup/Templates/Firewall mutations off the UI thread (live Cloudflare range fetch, `spawn_blocking` apply, template rollback with optional package uninstall) |
+| `src/user_templates/` | User TOML templates: model/loader/preview (`model.rs`/`loader.rs`/`plan.rs`) and the executor (`exec.rs`); steps: `[[packages]]` (incl. `method = "direct"` url+sha256), `[[firewall]]`, `[[files]]`, `[[services]]`, `[[sshd]]`, `[[manual]]`; templates dir `config_dir/toride/templates/` |
 | `src/test_env.rs` | `#[cfg(test)]` crate-wide env-mutation lock |
 
-**Event loop** (`App::run`): tokio `select!` with biased priority over 28 sources:
+**Event loop** (`App::run`): tokio `select!` with biased priority over 30 sources:
 1. Terminal events (key/mouse/resize)
 2. 21 collector poll arms (`status_collector.rs` + 20 per-section `*_data.rs` collectors)
-3. 2 mpsc channels: SSH op errors (`ssh_error_rx`), SSH op completion (`ssh_op_done_rx`)
+3. 4 mpsc channels: SSH op errors/completion (`ssh_error_rx`/`ssh_op_done_rx`) and write-op errors/completion (`write_error_rx`/`write_done_rx`, tags route outcomes back to Setup rows)
 4. 4 intervals: 2s refresh, 33ms animation tick, 250ms shimmer tick, 250ms toast expiry
 
 The 2s refresh arm calls `App::start_section_collectors`: the status collector always runs; every section collector runs while the Dashboard section is active (its managed-services cards and sidebar badges read them all) and for `DASHBOARD_GRACE_TICKS` (2) ticks after leaving it; otherwise only the active section's collector runs (`app/mod.rs`).
@@ -67,7 +69,7 @@ All in `src/ui/widgets/`. Re-exported from `mod.rs`.
 | **Badge** | `badge.rs` | `badge()`, `neutral_badge()`, `accent_badge()`, `tag_badge()`: pill-shaped spans |
 | **TextInput** | `text_input.rs` | Editable single-line input. `handle_key()` → `InputAction` enum. Supports: cursor, scroll, secret mode, placeholder, UTF-8 |
 | **Dropdown** | `dropdown.rs` | Inline cycle-selector. Up/Down cycle options. Shows `▲▼` arrows |
-| **ConfirmModal** | `confirm.rs` | Confirm/Cancel dialog. `handle_key()` → `Option<ConfirmResult>`. y/n/Esc shortcuts, Tab button cycling |
+| **ConfirmModal** | `confirm.rs` | Confirm/Cancel dialog, cancel-first (bare Enter cancels; explicit `y` confirms). `handle_key()` → `Option<ConfirmResult>`. y/n/Esc shortcuts, Tab button cycling |
 | **FormModal** | `form.rs` | Multi-field form (TextInput + Dropdown). Tab/BackTab field cycling, `handle_key()` → `FormResult` |
 | **Validate** | `validate.rs` | Field validation helpers backing FormModal |
 | **Gradient** | `gradient.rs` | `GradientCache` (radial bg), `AnimatedBorder` (color-cycling perimeter), transition gradient |
@@ -174,7 +176,7 @@ Renders inside the dashboard content area when `Section::Ssh` is active. `SshSec
 
 **Data collection:** `src/ssh_data.rs`: `SshDataCollector` runs `collect_real_data` (keys, known_hosts, authorized_keys, config hosts, agent, forwarding, certificates, diagnostics, security) against `toride-ssh`. The mock bundle (`mod mock`) is test fixture only. `sshd_config` grading and the Security tab's ACCESS card both derive from one include-expanded, first-obtained-wins walk (`merge_sshd_directives`).
 
-**Writes:** `SshOp` variants execute through `execute_op` with lockout guards (`would_lock_out`), optimistic UI updates, and revert-on-failure toasts.
+**Writes:** `SshOp` variants execute through `execute_op` with lockout guards (`would_lock_out`, `guard_sshd_auth_lockout`), optimistic UI updates, and revert-on-failure toasts. The Security tab's SSH HARDENING panel queues `SshOp::SshdSetDirective` (`SshdSetting`: the six typed hardening directives; `Port` unrepresentable) applied through the sshd-core setters inside `sshd::edit` (`sshd -t` validation + `.bak` save).
 
 ---
 
@@ -197,7 +199,7 @@ All `Copy + Clone + Debug + PartialEq + Eq`.
 
 ## Persistence
 
-**File:** `src/persistence/mod.rs`: theme and animation preference in `<config_dir>/toride/config.toml`, round-tripped through a TOML table, written atomically at 0600; concurrent saves serialize on a process-wide mutex. Saves are dispatched fire-and-forget through `spawn_blocking` (`PersistOp` in `app/mod.rs`).
+**File:** `src/persistence/mod.rs`: theme, animation, and dismissed-setup-suggestion state (`dismissed_setup` via `load_dismissed`/`save_dismissed`) in `<config_dir>/toride/config.toml`, round-tripped through a TOML table, written atomically at 0600; concurrent saves serialize on a process-wide mutex. Saves are dispatched fire-and-forget through `spawn_blocking` (`PersistOp` in `app/mod.rs`).
 
 ---
 
@@ -205,7 +207,7 @@ All `Copy + Clone + Debug + PartialEq + Eq`.
 
 **Files:** `src/setup_bundles.rs`, `src/setup_bundles/hints.rs`, `src/ui/screens/setup/`
 
-Read-only recommendation layer: license-labeled bundles, consent modal, in-session approval (`approved()`); no install executes (divergence D10 in `docs/setup-bundles-plan.md`). Config hints apply with an `O_EXCL` create so an existing file is never replaced.
+Recommendation layer: license-labeled bundles, consent modal; an approved row installs through `write_ops` (divergence D10 in `docs/setup-bundles-plan.md` is closed). Dismissals persist across restarts (`seed_dismissed` restores, `take_persist_request` saves; display counts use only ids matching still-offered rows). Config hints apply with an `O_EXCL` create so an existing file is never replaced.
 
 ---
 
@@ -261,9 +263,9 @@ crates/toride/src/
   app/             # App orchestrator (mod, input, render)
   config/          # config-file surface for the Settings section
   navigation/      # Navigator, Screen enum
-  persistence/     # theme/animation persistence (config.toml)
+  persistence/     # theme/animation/dismissal persistence (config.toml)
   prediction/      # resource trend prediction
-  setup_bundles/   # hint application (the only setup write path)
+  setup_bundles/   # bundle catalogue, evaluation, hint application
   ui/
     theme.rs       # Palette (17 slots + reduced_motion), 6 themes
     responsive.rs  # Viewport breakpoints, truncation

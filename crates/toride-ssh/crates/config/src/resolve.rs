@@ -413,7 +413,7 @@ fn glob_paths(pattern: &str) -> Vec<PathBuf> {
     if let Some(parent) = Path::new(pattern).parent() {
         let file_name = Path::new(pattern)
             .file_name()
-            .map_or_else(String::new, |f| f.to_string_lossy().into_owned());
+            .map_or_default(|f| f.to_string_lossy().into_owned());
 
         if let Ok(entries) = std::fs::read_dir(parent) {
             for entry in entries.flatten() {
@@ -695,7 +695,7 @@ struct TokenContext<'a> {
 fn expand_resolved(resolved: &mut ResolvedHost, host: &str, _ssh_dir: &Path) {
     let local_user = whoami();
     let local_hostname = hostname();
-    let home_dir = dirs::home_dir().map_or_else(String::new, |p| p.display().to_string());
+    let home_dir = dirs::home_dir().map_or_default(|p| p.display().to_string());
 
     let port_str = resolved
         .port

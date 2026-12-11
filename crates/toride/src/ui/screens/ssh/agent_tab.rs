@@ -995,8 +995,9 @@ mod tests {
             "path resolved at modal-open time, not click time"
         );
 
-        // Confirming pushes the op using the pre-resolved path.
-        tab.handle_key(KeyCode::Enter);
+        // Confirming (explicit `y`; Enter defaults to the cancel side) pushes
+        // the op using the pre-resolved path.
+        tab.handle_key(KeyCode::Char('y'));
         assert!(tab.action_modal.is_none());
         let ops = tab.drain_ops();
         assert_eq!(ops.len(), 1);
@@ -1082,7 +1083,7 @@ mod tests {
         tab.set_data(sample_status(), sample_keys());
         tab.handle_key(KeyCode::Char('D'));
         assert_eq!(tab.action_modal, Some(ActionModal::RemoveAll));
-        tab.handle_key(KeyCode::Enter);
+        tab.handle_key(KeyCode::Char('y'));
         let ops = tab.drain_ops();
         assert_eq!(ops.len(), 1);
         assert!(matches!(ops[0], SshOp::AgentRemoveAll));

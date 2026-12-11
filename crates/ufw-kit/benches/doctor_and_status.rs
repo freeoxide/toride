@@ -73,9 +73,7 @@ impl SharedFakeRunner {
     }
 
     fn log(&self) -> Vec<CommandLog> {
-        self.calls
-            .lock()
-            .map_or_else(|_| Vec::new(), |log| log.clone())
+        self.calls.lock().map_or_default(|log| log.clone())
     }
 
     fn ufw_calls_with(&self, args: &[&str]) -> usize {

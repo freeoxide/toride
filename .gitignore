@@ -51,3 +51,8 @@ log.txt
 
 # z-flashflow orchestration state (run-local, not project source)
 .z-flashflow/
+
+# z-workflow orchestration state (run-local, not project source)
+.z-workflow/
+
+.kache.toml*

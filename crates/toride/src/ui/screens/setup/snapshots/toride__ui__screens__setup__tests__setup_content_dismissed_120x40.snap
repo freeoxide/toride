@@ -4,7 +4,7 @@ expression: out
 ---
 "╭ SETUP · 37 suggestions · 9 bundles ──────────────────────────────────────────────────────────────────────────────────╮"
 "│ 37 suggestions across 9 bundles                                                                                      │"
-"│ 1 dismissed this session                                                                                             │"
+"│ 1 dismissed                                                                                                          │"
 "│                                                                                                                      │"
 "│ Rust build tools                                                                                                     │"
 "│   · sccache            free  Caches Rust compilations across projects.                                               │"

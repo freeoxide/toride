@@ -103,15 +103,12 @@ fn local_file_metadata(path: &str) -> Option<FileMetadata> {
 
 /// Local-filesystem `list_dir`.
 fn local_list_dir(path: &str) -> Vec<String> {
-    std::fs::read_dir(path).map_or_else(
-        |_| Vec::new(),
-        |entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .collect()
-        },
-    )
+    std::fs::read_dir(path).map_or_default(|entries| {
+        entries
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect()
+    })
 }
 
 #[cfg(unix)]

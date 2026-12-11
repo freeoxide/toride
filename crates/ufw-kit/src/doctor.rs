@@ -1244,18 +1244,14 @@ fn read_default_ufw_config(runner: &dyn crate::command::CommandRunner) -> crate:
     runner
         .read_file("/etc/default/ufw")
         .ok()
-        .map_or_else(crate::spec::UfwConfig::default, |content| {
-            crate::config::parse_default_ufw(&content)
-        })
+        .map_or_default(|content| crate::config::parse_default_ufw(&content))
 }
 
 fn read_ufw_conf(runner: &dyn crate::command::CommandRunner) -> crate::spec::UfwConf {
     runner
         .read_file("/etc/ufw/ufw.conf")
         .ok()
-        .map_or_else(crate::spec::UfwConf::default, |content| {
-            crate::config::parse_ufw_conf(&content)
-        })
+        .map_or_default(|content| crate::config::parse_ufw_conf(&content))
 }
 
 fn validate_app_name_for_doctor(name: &str) -> std::result::Result<(), String> {

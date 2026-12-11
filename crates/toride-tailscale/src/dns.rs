@@ -83,7 +83,7 @@ impl<'a> DnsManager<'a> {
         let nameservers = raw
             .get("Nameservers")
             .and_then(|v| v.as_array())
-            .map_or_else(Default::default, |arr| {
+            .map_or_default(|arr| {
                 arr.iter()
                     .filter_map(|v| v.as_str().map(String::from))
                     .collect()
@@ -92,7 +92,7 @@ impl<'a> DnsManager<'a> {
         let search_domains = raw
             .get("SearchDomains")
             .and_then(|v| v.as_array())
-            .map_or_else(Default::default, |arr| {
+            .map_or_default(|arr| {
                 arr.iter()
                     .filter_map(|v| v.as_str().map(String::from))
                     .collect()

@@ -72,7 +72,7 @@ pub fn render_aide_config(
 /// * `log_path` - Path to the log file.
 /// * `template` - Optional template name for log formatting.
 pub fn render_rsyslog_config(facility: &str, log_path: &str, template: Option<&str>) -> String {
-    let template_directive = template.map_or_else(String::new, |t| format!(";{t}"));
+    let template_directive = template.map_or_default(|t| format!(";{t}"));
     format!("{facility}.*\t{log_path}{template_directive}\n")
 }
 

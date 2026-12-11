@@ -13,6 +13,7 @@
 //! even when persistence is unavailable). A read/write failure is `tracing`-debug
 //! logged but otherwise swallowed.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -92,6 +93,10 @@ struct ConfigFile {
     /// (e.g. `"auto"`, `"on"`, `"off"`). `None` / absent ⇒ `Auto`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     animations: Option<String>,
+    /// Dismissed setup-suggestion ids (`setup.suggest.<bundle>.<rec>`).
+    /// `None` / absent ⇒ nothing dismissed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dismissed_setup: Option<Vec<String>>,
 }
 
 /// Resolve the config file path: `<config_dir>/toride/config.toml`.
@@ -319,9 +324,118 @@ fn save_animations_to(path: &Path, pref: AnimPref) {
     write_config_atomic(path, &serialized);
 }
 
-/// Shared tail of [`save_theme_to`] / [`save_animations_to`]: create the config
-/// dir if missing, then persist `serialized` atomically with explicit `0600`
-/// permissions (owner-only) via [`toride_fs::atomic_write_with_perms`].
+// ── Setup-suggestion dismissals ──────────────────────────────────────────────
+//
+// Same shape as the theme/animations entry points above: best-effort, never
+// propagates errors, round-trips through the TOML table so unrelated keys
+// survive, and degrades to an empty set on any failure. The set is stored as a
+// top-level `dismissed_setup = [...]` string array; ids are sorted on write so
+// the file is byte-stable regardless of `HashSet` iteration order, and
+// duplicate ids collapse on both load (into the `HashSet`) and save (a set
+// cannot hold duplicates).
+
+/// Load the persisted setup-suggestion dismissal ids.
+///
+/// Any failure: no config dir, missing file, unreadable file, or malformed
+/// TOML: is logged at debug/warn and yields an empty set, so the app keeps
+/// launching normally on a fresh install or with a corrupt config. Duplicate
+/// ids in the file collapse into the set.
+#[must_use]
+pub fn load_dismissed() -> HashSet<String> {
+    let Some(path) = config_path() else {
+        tracing::debug!("persistence: dirs::config_dir() returned None");
+        return HashSet::new();
+    };
+    load_dismissed_from(&path)
+}
+
+/// Persist the dismissed setup-suggestion ids so they survive the next launch.
+///
+/// Writes `dismissed_setup = [...]` (sorted) to
+/// `<config_dir>/toride/config.toml`, preserving any other keys already in the
+/// file (round-tripped through a TOML table). Concurrent saves are serialized
+/// on the process-wide lock. Failures are logged but otherwise swallowed: a
+/// read-only HOME must never crash the running TUI.
+pub fn save_dismissed<S: std::hash::BuildHasher>(ids: &HashSet<String, S>) {
+    let Some(path) = config_path() else {
+        tracing::debug!("persistence: no config dir; skipping dismissed save");
+        return;
+    };
+    save_dismissed_to(&path, ids);
+}
+
+/// Load the dismissed ids from an explicit path (testable core).
+fn load_dismissed_from(path: &Path) -> HashSet<String> {
+    let contents = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                tracing::debug!(
+                    "persistence: no config at {} (no dismissals restored)",
+                    path.display()
+                );
+            } else {
+                tracing::warn!("persistence: could not read {}: {e}", path.display());
+            }
+            return HashSet::new();
+        }
+    };
+
+    let cfg: ConfigFile = match toml::from_str(&contents) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(
+                "persistence: ignoring corrupt config at {}: {e}",
+                path.display()
+            );
+            return HashSet::new();
+        }
+    };
+
+    cfg.dismissed_setup
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+}
+
+/// Persist the dismissed ids to an explicit path (testable core).
+///
+/// Like [`save_theme_to`], the write is delegated to
+/// [`toride_fs::atomic_write_with_perms`] with explicit `0600` permissions.
+fn save_dismissed_to<S: std::hash::BuildHasher>(path: &Path, ids: &HashSet<String, S>) {
+    let _guard = save_lock();
+    let mut table: toml::Table = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|c| toml::from_str(&c).ok())
+        .unwrap_or_default();
+
+    let mut sorted: Vec<String> = ids.iter().cloned().collect();
+    sorted.sort();
+    table.insert(
+        "dismissed_setup".to_string(),
+        toml::Value::Array(
+            sorted
+                .into_iter()
+                .map(toml::Value::String)
+                .collect::<Vec<_>>(),
+        ),
+    );
+
+    let serialized = match toml::to_string(&table) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("persistence: could not serialize dismissed ids: {e}");
+            return;
+        }
+    };
+
+    write_config_atomic(path, &serialized);
+}
+
+/// Shared tail of [`save_theme_to`] / [`save_animations_to`] /
+/// [`save_dismissed_to`]: create the config dir if missing, then persist
+/// `serialized` atomically with explicit `0600` permissions (owner-only) via
+/// [`toride_fs::atomic_write_with_perms`].
 ///
 /// The atomic write fsyncs on both sides of the rename and sets the mode up
 /// front (independent of umask), so a crash mid-write cannot leave a truncated
@@ -650,5 +764,169 @@ mod tests {
                 "theme key lost to a racing animations save: {after}"
             );
         }
+    }
+
+    // ── Setup-dismissal persistence round-trip ────────────────────────────
+
+    fn set_of(ids: &[&str]) -> HashSet<String> {
+        ids.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn save_then_load_round_trips_dismissed_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_under(dir.path());
+        assert!(!path.exists());
+        let ids = set_of(&[
+            "setup.suggest.rust.rust-sccache",
+            "setup.suggest.containers.colima",
+        ]);
+        save_dismissed_to(&path, &ids);
+        assert!(path.exists(), "save created the config file");
+        assert_eq!(load_dismissed_from(&path), ids);
+    }
+
+    #[test]
+    fn save_dismissed_writes_a_sorted_array() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_under(dir.path());
+        save_dismissed_to(&path, &set_of(&["b.b2", "a.a1", "c.c3"]));
+        let after = fs::read_to_string(&path).unwrap();
+        let expected = "dismissed_setup = [\"a.a1\", \"b.b2\", \"c.c3\"]";
+        assert!(
+            after.contains(expected),
+            "array must be sorted for a byte-stable file: {after}"
+        );
+    }
+
+    #[test]
+    fn load_dismissed_dedupes_duplicate_file_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(
+            dir.path(),
+            "dismissed_setup = [\"a.a1\", \"a.a1\", \"b.b2\"]\n",
+        );
+        assert_eq!(
+            load_dismissed_from(&path),
+            set_of(&["a.a1", "b.b2"]),
+            "duplicate ids collapse into the set"
+        );
+    }
+
+    #[test]
+    fn save_dismissed_preserves_theme_and_unrelated_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(
+            dir.path(),
+            "theme = \"Nord\"\nanimations = \"off\"\nlog_level = \"debug\"\n",
+        );
+        save_dismissed_to(&path, &set_of(&["setup.suggest.rust.rust-sccache"]));
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(
+            after.contains("dismissed_setup"),
+            "dismissed written: {after}"
+        );
+        assert!(
+            after.contains("theme = \"Nord\""),
+            "theme preserved: {after}"
+        );
+        assert!(
+            after.contains("animations = \"off\""),
+            "animations preserved: {after}"
+        );
+        assert!(
+            after.contains("log_level = \"debug\""),
+            "unrelated key preserved: {after}"
+        );
+        assert_eq!(load_dismissed_from(&path).len(), 1);
+        assert_eq!(load_theme_from(&path), Theme::Nord);
+        assert_eq!(load_animations_from(&path), AnimPref::Off);
+    }
+
+    #[test]
+    fn save_dismissed_overwrites_previous_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(dir.path(), "dismissed_setup = [\"old.old\"]\n");
+        save_dismissed_to(&path, &set_of(&["new.new"]));
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(after.contains("\"new.new\""), "new ids written: {after}");
+        assert!(!after.contains("\"old.old\""), "old ids gone: {after}");
+        assert_eq!(
+            after.matches("dismissed_setup").count(),
+            1,
+            "single key (no duplicate): {after}"
+        );
+        assert_eq!(load_dismissed_from(&path), set_of(&["new.new"]));
+    }
+
+    #[test]
+    fn save_dismissed_empty_set_writes_an_empty_array() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_under(dir.path());
+        save_dismissed_to(&path, &HashSet::new());
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(
+            after.contains("dismissed_setup = []"),
+            "empty set serialized: {after}"
+        );
+        assert!(load_dismissed_from(&path).is_empty());
+    }
+
+    #[test]
+    fn load_dismissed_missing_file_yields_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_under(dir.path());
+        assert!(!path.exists());
+        assert!(load_dismissed_from(&path).is_empty());
+    }
+
+    #[test]
+    fn load_dismissed_corrupt_toml_yields_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(dir.path(), "this is = = not valid toml [");
+        assert!(load_dismissed_from(&path).is_empty());
+    }
+
+    #[test]
+    fn load_dismissed_absent_key_yields_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(dir.path(), "theme = \"Charm\"\n");
+        assert!(load_dismissed_from(&path).is_empty());
+    }
+
+    #[test]
+    fn load_dismissed_wrong_typed_key_yields_empty() {
+        // A dismissed_setup holding a non-array degrades to empty (corrupt
+        // modeled key ⇒ defaults), never panics or coerces.
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(dir.path(), "dismissed_setup = \"nope\"\n");
+        assert!(load_dismissed_from(&path).is_empty());
+    }
+
+    #[test]
+    fn concurrent_theme_and_dismissed_saves_keep_both_keys() {
+        use std::sync::Barrier;
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(dir.path(), "theme = \"Nord\"\n");
+        let barrier = Barrier::new(2);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                barrier.wait();
+                save_dismissed_to(&path, &set_of(&["setup.suggest.rust.rust-sccache"]));
+            });
+            s.spawn(|| {
+                barrier.wait();
+                save_theme_to(&path, Theme::Gruvbox);
+            });
+        });
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(
+            after.contains("dismissed_setup"),
+            "dismissed key lost to a racing theme save: {after}"
+        );
+        assert!(
+            after.contains("theme = \"Gruvbox Dark\""),
+            "theme key lost to a racing dismissed save: {after}"
+        );
     }
 }

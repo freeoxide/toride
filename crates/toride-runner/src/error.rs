@@ -113,6 +113,11 @@ pub enum Error {
         detail: String,
     },
 
+    /// `sudo` refused a non-interactive elevation because no cached
+    /// credential was available; run `sudo -v` first or execute as root.
+    #[error("sudo credentials required (run `sudo -v` first or execute as root): {0}")]
+    SudoFailed(String),
+
     /// Command output could not be parsed.
     #[error("failed to parse command output: {0}")]
     OutputParse(String),

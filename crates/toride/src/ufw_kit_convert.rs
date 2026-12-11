@@ -102,6 +102,7 @@ pub fn convert_rules(rules: Vec<ufw_kit::spec::ParsedRule>) -> Vec<RuleEntry> {
             direction: direction_str(r.direction),
             ipv6: r.ipv6,
             is_route: r.is_route,
+            comment: r.comment,
             raw: r.raw,
         })
         .collect()

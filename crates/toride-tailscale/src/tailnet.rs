@@ -182,7 +182,7 @@ pub(crate) fn parse_peers(status: &serde_json::Value) -> Vec<PeerInfo> {
         let ip_addresses = peer
             .get("TailscaleIPs")
             .and_then(|i| i.as_array())
-            .map_or_else(Default::default, |arr| {
+            .map_or_default(|arr| {
                 arr.iter()
                     .filter_map(|v| v.as_str().map(String::from))
                     .collect()

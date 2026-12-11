@@ -2166,7 +2166,7 @@ pub fn plan_row(
         .iter()
         .filter_map(|action| match action {
             InstallAction::Install(spec) => Some(plan_install(
-                &registry_app(spec),
+                &registry_app(spec.name, &spec.method),
                 target,
                 &InstallOptions::new(),
             )),
@@ -2178,10 +2178,15 @@ pub fn plan_row(
         .collect()
 }
 
-fn registry_app(spec: &InstallSpec) -> App {
+/// The registry `App` a package plans and executes through:
+/// `TorideId::slugify(name)`, the declared method, no platform claims (the
+/// method's own scope governs), and [`Availability::Available`]. Shared by
+/// the user-template engine, whose packages plan identically.
+#[must_use]
+pub fn registry_app(name: &str, method: &InstallMethod) -> App {
     App {
-        id: TorideId::slugify(spec.name),
-        name: spec.name.to_owned(),
+        id: TorideId::slugify(name),
+        name: name.to_owned(),
         aliases: Vec::new(),
         summary: None,
         description: None,
@@ -2192,7 +2197,7 @@ fn registry_app(spec: &InstallSpec) -> App {
         latest: None,
         platforms: Vec::new(),
         artifacts: Vec::new(),
-        install: spec.method.clone(),
+        install: method.clone(),
         sources: Vec::new(),
         availability: Availability::Available,
     }

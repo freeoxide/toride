@@ -468,9 +468,7 @@ fn check_ipv6_without_config_file_should_be_graceful() {
     // When /etc/default/ufw doesn't exist, read_default_ufw_config returns default
     let config = std::fs::read_to_string("/etc/default/ufw")
         .ok()
-        .map_or_else(crate::spec::UfwConfig::default, |c| {
-            crate::config::parse_default_ufw(&c)
-        });
+        .map_or_default(|c| crate::config::parse_default_ufw(&c));
     // On macOS/CI this file likely doesn't exist: should return default (ipv6 = None)
     // On Linux with ufw installed it may return Some(true/false)
     assert!(config.ipv6.is_none() || config.ipv6 == Some(true) || config.ipv6 == Some(false));
