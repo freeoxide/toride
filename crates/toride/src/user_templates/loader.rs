@@ -25,7 +25,7 @@ impl LoadedTemplate {
 /// The user templates directory: `config_dir/toride/templates`.
 #[must_use]
 pub fn templates_dir() -> Option<PathBuf> {
-    dirs::config_dir().map(|config| config.join("toride").join("templates"))
+    toride_fs::xdg::config_dir().map(|config| config.join("toride").join("templates"))
 }
 
 /// Load every `*.toml` in `dir`, sorted by file name. Missing directory
