@@ -13,6 +13,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   set to an absolute path is now honoured on macOS too. Linux behaviour is
   unchanged. The `http` feature now depends on `toride-fs` instead of
   `dirs`.
+- `HomebrewClient::new()` / `HomebrewAdapter::new()` now store the Homebrew
+  index cache under `<cache>/toride/homebrew/` instead of
+  `<cache>/homebrew/`, avoiding the macOS case-insensitive directory name
+  overlap with Homebrew's own cache. Old files there are harmless
+  1-hour-TTL orphans. `with_cache_dir(dir)` still caches under
+  `<dir>/homebrew/`.
 
 ## [0.2.0] - 2026-10-12
 

@@ -881,8 +881,11 @@ const API_BASE: &str = "https://formulae.brew.sh";
 
 /// Thin fetch client for formulae.brew.sh (DESIGN.md §3.1): raw body
 /// text only, so live and fixture payloads flow through the same parse
-/// signatures. The catalog-index fetches cache under
-/// `{cache_dir}/homebrew/` for [`INDEX_CACHE_TTL`].
+/// signatures. The catalog-index fetches cache for [`INDEX_CACHE_TTL`]:
+/// clients built with [`Self::new`] (and [`HomebrewAdapter::new`]) cache
+/// under `<cache>/toride/homebrew/`, while
+/// [`Self::with_cache_dir`] clients cache under `<dir>/homebrew/` for the
+/// `dir` they are given.
 #[cfg(feature = "http")]
 pub struct HomebrewClient {
     http: reqwest::Client,
@@ -904,7 +907,9 @@ pub const INDEX_FETCH_TIMEOUT: Duration = Duration::from_secs(600);
 #[cfg(feature = "http")]
 impl HomebrewClient {
     /// Builds a client caching under the platform cache dir when one
-    /// resolves (no caching otherwise).
+    /// resolves (no caching otherwise): catalog indexes are stored under
+    /// `<cache>/toride/homebrew/`. Use [`Self::with_cache_dir`] to cache
+    /// under `<dir>/homebrew/` for an explicit `dir` instead.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -1035,8 +1040,16 @@ fn write_body_via_part(
 }
 
 #[cfg(feature = "http")]
+fn toride_cache_root(mut base: camino::Utf8PathBuf) -> camino::Utf8PathBuf {
+    base.push("toride");
+    base
+}
+
+#[cfg(feature = "http")]
 fn default_cache_dir() -> Option<camino::Utf8PathBuf> {
-    toride_fs::xdg::cache_dir().and_then(|dir| camino::Utf8PathBuf::from_path_buf(dir).ok())
+    toride_fs::xdg::cache_dir()
+        .and_then(|dir| camino::Utf8PathBuf::from_path_buf(dir).ok())
+        .map(toride_cache_root)
 }
 
 #[cfg(feature = "http")]
@@ -1160,7 +1173,9 @@ struct CachedIndex {
 
 #[cfg(feature = "http")]
 impl HomebrewAdapter {
-    /// Builds an adapter with a default-constructed [`HomebrewClient`].
+    /// Builds an adapter with a default-constructed [`HomebrewClient`]:
+    /// its catalog indexes cache under `<cache>/toride/homebrew/` (see
+    /// [`HomebrewClient::new`]).
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -1987,7 +2002,8 @@ mod tests {
 #[cfg(all(test, feature = "http"))]
 mod index_cache_tests {
     use super::{
-        HomebrewAdapter, INDEX_CACHE_TTL, part_path, probe_index_cache, write_index_cache,
+        HomebrewAdapter, INDEX_CACHE_TTL, part_path, probe_index_cache, toride_cache_root,
+        write_index_cache,
     };
     use crate::adapter::Adapter as _;
 
@@ -2010,6 +2026,23 @@ mod index_cache_tests {
             .expect("cask index seedable");
         std::fs::write(dir.join("homebrew/formula.json"), SYNTHETIC_FORMULA_INDEX)
             .expect("formula index seedable");
+    }
+
+    #[test]
+    fn toride_cache_root_appends_the_toride_segment() {
+        let base = camino::Utf8PathBuf::from("/cache");
+        assert_eq!(
+            toride_cache_root(base.clone()),
+            camino::Utf8PathBuf::from("/cache/toride")
+        );
+        // The default client appends `homebrew/{cache_file}` to this root
+        // (see `fetch_index_cached`), so its effective index path ends in
+        // `toride/homebrew/cask.json`.
+        let effective = toride_cache_root(base).join("homebrew/cask.json");
+        assert!(
+            effective.as_str().ends_with("toride/homebrew/cask.json"),
+            "default cache path should end in toride/homebrew/cask.json: {effective}"
+        );
     }
 
     #[tokio::test]
