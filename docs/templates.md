@@ -17,7 +17,10 @@ Applying is idempotent and reversible:
   never orphan. A ufw config backup lands in `data_dir/toride/ufw-backups/`
   before the first mutation.
 - **Files** are only ever created fresh (`O_EXCL`, mode 0600): an existing
-  file is never touched, never appended to, and reported as skipped.
+  file is never touched, never appended to, and reported as skipped. A path
+  may name `~`, `$HOME` and the four `$XDG_*` variables (brace forms
+  included); an unset XDG variable falls back to its specification default
+  (`~/.config`, `~/.local/share`, `~/.cache`, `~/.local/state`).
 - **Services** deploy through `systemd` (`deploy` = write unit, daemon-reload,
   enable, start, verify-active; on failure the previous unit and enablement
   state is restored).
@@ -32,6 +35,17 @@ Applying is idempotent and reversible:
   packages toride installed — record-replay only through the apps manifest,
   so an install toride did not record is never removed, and per-package
   failures are named without blocking the undo.
+
+## Home directory hygiene
+
+A template can place *new* files under the XDG base directories with the
+`$XDG_*` variables above. It cannot tidy what is already there: a `[[files]]`
+step never moves an existing dotfile and never edits an existing rc file, by
+the create-only contract in the list above. To relocate what a tool already
+left in `$HOME`, open the **Settings** section: its *Home directory* block
+lists every dot-entry with the setting that moves it under an XDG directory,
+or the reason it has to stay. A template's `[[manual]]` steps are the place
+to record the moves and exports a given host still needs.
 
 ## Privileges
 
@@ -79,7 +93,7 @@ interface = "eth0"          # optional
 comment = "edge https"      # optional; must not contain toride: or preset: anywhere
 
 [[files]]
-path = "~/dotfiles/fresh.conf"   # ~ expands; parent dirs are NOT created
+path = "$XDG_CONFIG_HOME/git/config"   # ~, $HOME, $XDG_* expand; parent dirs are NOT created
 content = """key = value"""
 
 [[services]]

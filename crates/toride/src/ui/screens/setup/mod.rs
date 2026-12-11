@@ -85,7 +85,12 @@ fn action_text(action: &InstallAction) -> String {
         InstallAction::Install(spec) => {
             format!("install {} ({})", spec.name, method_label(&spec.method))
         }
-        InstallAction::Hint(hint) => format!("config hint {}: {}", hint.path, hint.title),
+        // The exact bytes, on one line: the detail view is where the user
+        // reads what a hint would write before approving the row.
+        InstallAction::Hint(hint) => {
+            let bytes = hint.content.trim_end_matches('\n').replace('\n', "\\n");
+            format!("config hint {}: {bytes}", hint.path)
+        }
         InstallAction::Manual { instructions } => format!("manual: {instructions}"),
         InstallAction::Unit { name, .. } => format!("deploy unit {name}"),
         InstallAction::Firewall { spec } => format!(

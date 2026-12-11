@@ -18,22 +18,25 @@
 //!   `key = value` row. When the config module grows a real loader, swap it in
 //!   here; today it parses `key = value` lines directly (the config crate is a
 //!   stub).
-//! - **Runtime**: `RUST_LOG`, the standard `dirs` data/config directories, the
+//! - **Runtime**: `RUST_LOG`, the standard toride data/config directories, the
 //!   configured log file path, `$SHELL`, and `$TERM`.
+//! - **Home**: one read of the home directory's own entries, each dot-entry
+//!   classified against toride-fs's relocation rules. Nothing is moved.
 //!
 //! ## Blocking
 //!
-//! The config file read + `dirs` calls + `std::env` reads are all synchronous,
-//! so the whole collection is wrapped in [`tokio::task::spawn_blocking`] so the
-//! tokio worker is never stalled. An unreadable config file degrades the
-//! `config` field (sets `exists = false`, empties `raw_keys`) but keeps
-//! `available = true`; only a collection-task panic yields `available = false`
-//! with a reason, mirroring every sibling collector.
+//! The config file read, the home directory read, the `dirs` calls and the
+//! `std::env` reads are all synchronous, so the whole collection is wrapped in
+//! [`tokio::task::spawn_blocking`] so the tokio worker is never stalled. An
+//! unreadable config file degrades the `config` field (sets `exists = false`,
+//! empties `raw_keys`) but keeps `available = true`; only a collection-task
+//! panic yields `available = false` with a reason, mirroring every sibling
+//! collector.
 
 use tokio::sync::oneshot;
 
 use crate::settings_convert;
-use crate::ui::screens::settings::{SettingsConfig, SettingsRuntime};
+use crate::ui::screens::settings::{SettingsConfig, SettingsHome, SettingsRuntime};
 
 /// Aggregated app-settings data for the read-only section.
 #[derive(Clone, Debug)]
@@ -47,6 +50,9 @@ pub struct SettingsDataBundle {
     pub config: SettingsConfig,
     /// Runtime environment snapshot (`RUST_LOG`, dirs, shell, term, ...).
     pub runtime: SettingsRuntime,
+    /// The home directory audit: its dot-entries and what can be done about
+    /// them, or the reason the audit did not run.
+    pub home: SettingsHome,
     /// Human-readable reason collection failed, populated ONLY when
     /// `available == false` because the collection task panicked (`JoinError`).
     /// `None` otherwise: notably also `None` for a freshly-constructed empty
@@ -162,6 +168,7 @@ fn empty_bundle() -> SettingsDataBundle {
         available: false,
         config: settings_convert::empty_config(),
         runtime: settings_convert::empty_runtime(),
+        home: settings_convert::empty_home(),
         unavailable_reason: None,
     }
 }

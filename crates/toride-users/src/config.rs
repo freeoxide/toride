@@ -110,13 +110,16 @@ impl UsersConfig {
 
     /// Resolve the default config path using XDG conventions.
     ///
-    /// Returns `~/.config/toride/users/users.json`.
+    /// Returns `<config dir>/toride/users/users.json`. The config dir is
+    /// `$XDG_CONFIG_HOME` when it is set to an absolute path, else
+    /// `~/.config` on Linux and the platform's own config directory
+    /// elsewhere.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Other`] if the config directory cannot be determined.
     pub fn default_path() -> Result<std::path::PathBuf> {
-        let config_dir = dirs::config_dir()
+        let config_dir = toride_fs::xdg::config_dir()
             .ok_or_else(|| Error::Other("cannot determine config directory".into()))?;
         Ok(config_dir
             .join("toride")
@@ -222,7 +225,7 @@ mod tests {
     }
 
     /// Malformed JSON must surface a parse error (not a "serde feature
-    /// required" stub), proving the real serde_json path is wired.
+    /// required" stub), proving the real `serde_json` path is wired.
     #[test]
     fn malformed_json_returns_parse_error() {
         let err = UsersConfig::from_json("{ not json").expect_err("malformed json must error");
@@ -255,6 +258,10 @@ mod tests {
             !cfg.remove_user("deployer"),
             "second removal should be false"
         );
-        assert!(cfg.users.is_empty());
+        assert!(
+            cfg.users.is_empty(),
+            "users left after removal: {:?}",
+            cfg.users
+        );
     }
 }

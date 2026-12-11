@@ -20,7 +20,7 @@ default = []
 # The fetch half (reqwest + gzip + the tokio offloading they ride); the
 # pure parse half builds fully without it, so the default graph carries
 # none of the four (plan 3.1: heavy features off default feature sets).
-http = ["dep:reqwest", "dep:flate2", "dep:tokio", "dep:dirs"]
+http = ["dep:reqwest", "dep:flate2", "dep:tokio", "dep:toride-fs"]
 
 [dependencies]
 serde = { workspace = true }
@@ -39,7 +39,7 @@ tokio = { workspace = true, optional = true }
 camino = { workspace = true }
 # Platform cache dir for the homebrew catalog-index cache (`http` only;
 # the parse half never touches the filesystem).
-dirs = { workspace = true, optional = true }
+toride-fs = { path = "../toride-fs", version = "0.2.0", optional = true }
 # DEP-11 YAML catalogs (appstream.rs); upstream serde_yaml is archived,
 # swap the backend behind the `&str -> Result<Dep11Catalog>` signature if
 # that blocks (DESIGN.md §9, appstream.md §6).

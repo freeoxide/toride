@@ -231,6 +231,18 @@ pub struct InstallSpec {
     pub method: InstallMethod,
 }
 
+/// The shell whose interactive rc a [`ConfigHint`] hooks into.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[non_exhaustive]
+pub enum Shell {
+    /// zsh: `$ZDOTDIR/.zshrc`, or `~/.zshrc` when `ZDOTDIR` is unset.
+    Zsh,
+    /// bash: `~/.bashrc`.
+    Bash,
+}
+
 /// Config-only step targeting one file; the exact bytes are shown before
 /// anything is written.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -241,8 +253,13 @@ pub struct ConfigHint {
     pub title: &'static str,
     /// Exact bytes that would be written.
     pub content: &'static str,
-    /// Destination file; may start with `~` for tilde expansion.
-    pub path: &'static str,
+    /// Destination file, `~`-relative in the registry. A hint with a
+    /// [`shell`](Self::shell) receives the login shell's real rc from
+    /// [`LoginShell::retarget_offers`], so an offered row names a file this
+    /// host's shell actually reads.
+    pub path: String,
+    /// The login shell the hint hooks into; `None` for a plain file.
+    pub shell: Option<Shell>,
     /// What happens when the file already exists.
     pub on_exists: OnExists,
 }
@@ -256,29 +273,37 @@ pub enum OnExists {
     Skip,
 }
 
-const SCCACHE_WRAPPER: ConfigHint = ConfigHint {
-    id: "sccache-cargo-wrapper",
-    title: "Point cargo's rustc-wrapper at sccache",
-    content: "[build]\nrustc-wrapper = \"sccache\"\n",
-    path: "~/.cargo/config.toml",
-    on_exists: OnExists::Skip,
-};
+fn sccache_wrapper() -> ConfigHint {
+    ConfigHint {
+        id: "sccache-cargo-wrapper",
+        title: "Point cargo's rustc-wrapper at sccache",
+        content: "[build]\nrustc-wrapper = \"sccache\"\n",
+        path: "~/.cargo/config.toml".to_string(),
+        shell: None,
+        on_exists: OnExists::Skip,
+    }
+}
 
-const DIRENV_HOOK_ZSH: ConfigHint = ConfigHint {
-    id: "direnv-hook",
-    title: "Hook direnv into zsh",
-    content: "eval \"$(direnv hook zsh)\"",
-    path: "~/.zshrc",
-    on_exists: OnExists::Skip,
-};
-
-const DIRENV_HOOK_BASH: ConfigHint = ConfigHint {
-    id: "direnv-hook",
-    title: "Hook direnv into bash",
-    content: "eval \"$(direnv hook bash)\"",
-    path: "~/.bashrc",
-    on_exists: OnExists::Skip,
-};
+/// The direnv hook for one shell. The registry lists one per shell; the
+/// login shell decides which one is offered.
+fn direnv_hook(shell: Shell) -> ConfigHint {
+    let (path, content) = match shell {
+        Shell::Zsh => ("~/.zshrc", "eval \"$(direnv hook zsh)\""),
+        Shell::Bash => ("~/.bashrc", "eval \"$(direnv hook bash)\""),
+    };
+    let title = match shell {
+        Shell::Zsh => "Hook direnv into zsh",
+        Shell::Bash => "Hook direnv into bash",
+    };
+    ConfigHint {
+        id: "direnv-hook",
+        title,
+        content,
+        path: path.to_string(),
+        shell: Some(shell),
+        on_exists: OnExists::Skip,
+    }
+}
 
 #[expect(
     clippy::too_many_arguments,
@@ -422,7 +447,7 @@ fn rust_bundle() -> SetupBundle {
                 &["sccache"],
                 vec![
                     install("sccache", brew("sccache")),
-                    InstallAction::Hint(SCCACHE_WRAPPER),
+                    InstallAction::Hint(sccache_wrapper()),
                 ],
                 None,
             ),
@@ -441,7 +466,7 @@ fn rust_bundle() -> SetupBundle {
                 &["sccache"],
                 vec![
                     install("sccache", mise_tool("cargo:sccache")),
-                    InstallAction::Hint(SCCACHE_WRAPPER),
+                    InstallAction::Hint(sccache_wrapper()),
                 ],
                 None,
             ),
@@ -1178,9 +1203,11 @@ fn qol_bundle() -> SetupBundle {
                 ),
                 Condition::Os(Os::MacOs),
                 &["direnv"],
+                // One hook per shell: the login shell decides which is offered.
                 vec![
                     install("direnv", brew("direnv")),
-                    InstallAction::Hint(DIRENV_HOOK_ZSH),
+                    InstallAction::Hint(direnv_hook(Shell::Zsh)),
+                    InstallAction::Hint(direnv_hook(Shell::Bash)),
                 ],
                 None,
             ),
@@ -1199,7 +1226,8 @@ fn qol_bundle() -> SetupBundle {
                 &["direnv"],
                 vec![
                     install("direnv", mise_tool("direnv")),
-                    InstallAction::Hint(DIRENV_HOOK_BASH),
+                    InstallAction::Hint(direnv_hook(Shell::Zsh)),
+                    InstallAction::Hint(direnv_hook(Shell::Bash)),
                 ],
                 None,
             ),
@@ -2253,8 +2281,10 @@ pub fn install_record(
 }
 
 mod hints;
+mod shell;
 
 pub use hints::{HintResult, apply_hint};
+pub use shell::{LoginShell, login_shell};
 
 #[cfg(test)]
 mod tests {
@@ -3097,7 +3127,7 @@ mod tests {
         std::fs::create_dir_all(home.path().join(".cargo"))?;
         let expected = home.path().join(".cargo/config.toml");
 
-        let outcome = apply_hint_with(&SCCACHE_WRAPPER, expand_under(home.path().to_path_buf()))?;
+        let outcome = apply_hint_with(&sccache_wrapper(), expand_under(home.path().to_path_buf()))?;
 
         assert_eq!(
             outcome,
@@ -3107,7 +3137,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read(&expected)?,
-            SCCACHE_WRAPPER.content.as_bytes()
+            sccache_wrapper().content.as_bytes()
         );
         assert_eq!(entries(home.path()), [".cargo"]);
         assert_eq!(entries(&home.path().join(".cargo")), ["config.toml"]);
@@ -3125,7 +3155,10 @@ mod tests {
         std::fs::write(&target, b"# user's own rc\n")?;
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640))?;
 
-        let outcome = apply_hint_with(&DIRENV_HOOK_ZSH, expand_under(home.path().to_path_buf()))?;
+        let outcome = apply_hint_with(
+            &direnv_hook(Shell::Zsh),
+            expand_under(home.path().to_path_buf()),
+        )?;
 
         assert_eq!(
             outcome,
@@ -3151,7 +3184,10 @@ mod tests {
         std::fs::write(&target, [0xFF, 0xFE])?;
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640))?;
 
-        let outcome = apply_hint_with(&DIRENV_HOOK_ZSH, expand_under(home.path().to_path_buf()))?;
+        let outcome = apply_hint_with(
+            &direnv_hook(Shell::Zsh),
+            expand_under(home.path().to_path_buf()),
+        )?;
 
         assert_eq!(
             outcome,
@@ -3176,7 +3212,10 @@ mod tests {
         let target = home.path().join(".zshrc");
         symlink("/nonexistent/editor-backup", &target)?;
 
-        let outcome = apply_hint_with(&DIRENV_HOOK_ZSH, expand_under(home.path().to_path_buf()))?;
+        let outcome = apply_hint_with(
+            &direnv_hook(Shell::Zsh),
+            expand_under(home.path().to_path_buf()),
+        )?;
 
         assert_eq!(
             outcome,
@@ -3197,7 +3236,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let home = tempfile::tempdir()?;
 
-        let outcome = apply_hint_with(&SCCACHE_WRAPPER, expand_under(home.path().to_path_buf()));
+        let outcome = apply_hint_with(&sccache_wrapper(), expand_under(home.path().to_path_buf()));
 
         assert!(outcome.is_err(), "a missing parent directory must surface");
         assert!(
@@ -3261,16 +3300,19 @@ mod tests {
 
     #[test]
     fn seeded_hints_carry_the_recorded_bytes_on_home_relative_paths() {
-        let mut hints: Vec<(&str, &str, &str)> = bundles()
+        let bundles = bundles();
+        let mut hints: Vec<(&str, &str, &str, Option<Shell>)> = bundles
             .iter()
             .flat_map(|bundle| &bundle.recommendations)
             .flat_map(|rec| &rec.actions)
             .filter_map(|action| match action {
-                InstallAction::Hint(hint) => Some((hint.id, hint.path, hint.content)),
+                InstallAction::Hint(hint) => {
+                    Some((hint.id, hint.path.as_str(), hint.content, hint.shell))
+                }
                 _ => None,
             })
             .collect();
-        for (id, path, _) in &hints {
+        for (id, path, _, _) in &hints {
             assert!(
                 path.starts_with("~/"),
                 "{id} must target a home-relative path"
@@ -3281,15 +3323,46 @@ mod tests {
         assert_eq!(
             hints,
             vec![
-                ("direnv-hook", "~/.bashrc", "eval \"$(direnv hook bash)\""),
-                ("direnv-hook", "~/.zshrc", "eval \"$(direnv hook zsh)\""),
+                (
+                    "direnv-hook",
+                    "~/.bashrc",
+                    "eval \"$(direnv hook bash)\"",
+                    Some(Shell::Bash),
+                ),
+                (
+                    "direnv-hook",
+                    "~/.zshrc",
+                    "eval \"$(direnv hook zsh)\"",
+                    Some(Shell::Zsh),
+                ),
                 (
                     "sccache-cargo-wrapper",
                     "~/.cargo/config.toml",
-                    "[build]\nrustc-wrapper = \"sccache\"\n"
+                    "[build]\nrustc-wrapper = \"sccache\"\n",
+                    None,
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn the_direnv_rows_list_a_hook_for_every_shell() {
+        let bundles = bundles();
+        let all = index(&bundles);
+        for id in ["qol-direnv", "qol-direnv-linux"] {
+            let rec = all
+                .get(id)
+                .unwrap_or_else(|| panic!("{id} is in the registry"));
+            let shells: Vec<Shell> = rec
+                .actions
+                .iter()
+                .filter_map(|action| match action {
+                    InstallAction::Hint(hint) => hint.shell,
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(shells, [Shell::Zsh, Shell::Bash], "{id}");
+        }
     }
 
     #[test]

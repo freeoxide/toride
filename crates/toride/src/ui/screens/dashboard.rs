@@ -1187,6 +1187,7 @@ impl DashboardScreen {
             .set_unavailable_reason(b.unavailable_reason);
         self.settings_content.set_config(b.config);
         self.settings_content.set_runtime(b.runtime);
+        self.settings_content.set_home(b.home);
     }
 
     /// Set the theme the settings panel reports as active.

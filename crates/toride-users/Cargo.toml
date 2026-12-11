@@ -39,7 +39,7 @@ doctor = ["service"]
 ## serde derives and `serde_json` automatically. Without this implication the
 ## config API would compile but every call would fail at runtime with
 ## "serde feature is required".
-config = ["client", "serde", "dep:regex", "dep:dirs"]
+config = ["client", "serde", "dep:regex"]
 
 ## TOTP/2FA enrollment via `google-authenticator`.
 totp = ["client"]
@@ -65,7 +65,6 @@ which = { workspace = true }
 
 # --- Optional (feature-gated) ---
 duct = { version = "1", features = ["timeout"], optional = true }
-dirs = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }
 regex = { version = "1", optional = true }

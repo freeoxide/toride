@@ -201,13 +201,15 @@ All `Copy + Clone + Debug + PartialEq + Eq`.
 
 **File:** `src/persistence/mod.rs`: theme, animation, and dismissed-setup-suggestion state (`dismissed_setup` via `load_dismissed`/`save_dismissed`) in `<config_dir>/toride/config.toml`, round-tripped through a TOML table, written atomically at 0600; concurrent saves serialize on a process-wide mutex. Saves are dispatched fire-and-forget through `spawn_blocking` (`PersistOp` in `app/mod.rs`).
 
+Every base directory toride stores files under resolves through `toride_fs::xdg` (never `dirs` directly): an `XDG_*` variable set to an absolute path wins on every platform, macOS included, and the platform convention is the fallback. The Settings section's HOME block is a read-only `toride_fs::home_audit` scan of `$HOME` (`settings_convert::convert_home`): each dot-entry with the setting that moves it under an XDG directory, or the reason it stays.
+
 ---
 
 ## Setup Bundles
 
-**Files:** `src/setup_bundles.rs`, `src/setup_bundles/hints.rs`, `src/ui/screens/setup/`
+**Files:** `src/setup_bundles.rs`, `src/setup_bundles/hints.rs`, `src/setup_bundles/shell.rs`, `src/ui/screens/setup/`
 
-Recommendation layer: license-labeled bundles, consent modal; an approved row installs through `write_ops` (divergence D10 in `docs/setup-bundles-plan.md` is closed). Dismissals persist across restarts (`seed_dismissed` restores, `take_persist_request` saves; display counts use only ids matching still-offered rows). Config hints apply with an `O_EXCL` create so an existing file is never replaced.
+Recommendation layer: license-labeled bundles, consent modal; an approved row installs through `write_ops` (divergence D10 in `docs/setup-bundles-plan.md` is closed). Dismissals persist across restarts (`seed_dismissed` restores, `take_persist_request` saves; display counts use only ids matching still-offered rows). Config hints apply with an `O_EXCL` create so an existing file is never replaced. A hint with a `shell` is offered for the login shell only: the registry lists one hook per shell and `LoginShell::retarget_offers` (run by the Setup collector) keeps the matching one, pointing zsh at `$ZDOTDIR/.zshrc` when `ZDOTDIR` is set to an absolute path.
 
 ---
 
@@ -265,7 +267,7 @@ crates/toride/src/
   navigation/      # Navigator, Screen enum
   persistence/     # theme/animation/dismissal persistence (config.toml)
   prediction/      # resource trend prediction
-  setup_bundles/   # bundle catalogue, evaluation, hint application
+  setup_bundles/   # bundle catalogue, evaluation, hint application, login-shell resolution (shell.rs)
   ui/
     theme.rs       # Palette (17 slots + reduced_motion), 6 themes
     responsive.rs  # Viewport breakpoints, truncation

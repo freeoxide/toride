@@ -33,7 +33,7 @@ impl MonitorConfig {
     ///
     /// Returns [`Error::Io`] if the XDG config directory cannot be resolved.
     pub fn default_config() -> Result<Self> {
-        let config_dir = dirs::config_dir()
+        let config_dir = toride_fs::xdg::config_dir()
             .ok_or_else(|| Error::Other("cannot determine config directory".into()))?;
         Ok(Self::new(config_dir.join("toride").join("monitor.toml")))
     }

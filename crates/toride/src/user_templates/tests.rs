@@ -419,6 +419,40 @@ fn write_file_step_creates_new_and_skips_existing() {
     assert_eq!(std::fs::read_to_string(&second.path).unwrap(), "one\n");
 }
 
+#[test]
+fn write_file_step_resolves_xdg_variables() {
+    struct Restore(Option<std::ffi::OsString>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: declared after the lock guard, so this runs first and
+            // the lock is still held.
+            unsafe {
+                match &self.0 {
+                    Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+                    None => std::env::remove_var("XDG_CONFIG_HOME"),
+                }
+            }
+        }
+    }
+
+    let _lock = crate::test_env::lock_blocking();
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("tool")).unwrap();
+    // SAFETY: the crate env lock is held for the whole test, so no other test
+    // in this binary reads or writes the environment meanwhile.
+    let previous = std::env::var_os("XDG_CONFIG_HOME");
+    unsafe { std::env::set_var("XDG_CONFIG_HOME", dir.path()) };
+    let _restore = Restore(previous);
+
+    let braced = write_file_step("${XDG_CONFIG_HOME}/tool/config", "x\n").unwrap();
+    let bare = write_file_step("$XDG_CONFIG_HOME/tool/bare", "y\n").unwrap();
+
+    assert!(braced.written);
+    assert_eq!(braced.path, dir.path().join("tool").join("config"));
+    assert_eq!(std::fs::read_to_string(&braced.path).unwrap(), "x\n");
+    assert!(bare.written, "the unbraced form resolves too");
+}
+
 struct FakeWorld {
     deps: ExecDeps,
     paths: ExecPaths,
@@ -736,7 +770,8 @@ fn setup_row_executes_hints_manual_and_firewall() {
             id: "test-hint",
             title: "Test hint",
             content: "wrapper = \"sccache\"\n",
-            path: Box::leak(hint_path.clone().into_boxed_str()),
+            path: hint_path.clone(),
+            shell: None,
             on_exists: crate::setup_bundles::OnExists::Skip,
         }),
         crate::setup_bundles::InstallAction::Manual {

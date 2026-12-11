@@ -53,7 +53,6 @@ cli = ["dep:clap", "client", "doctor", "service", "config", "serde"]
 toride-runner = { path = "../toride-runner", version = "0.2.0", features = ["duct-runner", "fake"] }
 toride-fs = { path = "../toride-fs", version = "0.2.0" }
 toride-diagnostic-types = { path = "../toride-diagnostic-types", version = "0.2.0" }
-dirs = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 which = { workspace = true }

@@ -6,19 +6,8 @@ use crossterm::{
 use std::io::stdout;
 use tracing_subscriber::EnvFilter;
 
+use toride::about_convert::log_file_path;
 use toride::app::App;
-
-/// Resolve the tracing log file path.
-///
-/// Order: `$TORIDE_LOG_FILE`, else the OS cache dir (`~/Library/Caches/toride`
-/// on macOS, `~/.cache/toride` on Linux). Returns `None` only if neither the
-/// env var nor a cache dir is available.
-fn log_file_path() -> Option<std::path::PathBuf> {
-    if let Ok(p) = std::env::var("TORIDE_LOG_FILE") {
-        return Some(std::path::PathBuf::from(p));
-    }
-    dirs::cache_dir().map(|d| d.join("toride").join("toride.log"))
-}
 
 fn main() -> Result<()> {
     // Route tracing to a LOG FILE, never stderr. The TUI renders into the

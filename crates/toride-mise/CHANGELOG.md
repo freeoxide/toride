@@ -4,6 +4,15 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- The `Mise::config_path` fallback pointed at `~/Library/Application
+  Support/mise/config.toml` on macOS, where mise never reads a config. It
+  now follows mise's own rule on every platform: `XDG_CONFIG_HOME` when it
+  is set to an absolute path, else `~/.config/mise/config.toml`.
+
 ## [0.2.0] - 2026-10-12
 
 ### Changed

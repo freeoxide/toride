@@ -127,7 +127,7 @@ impl ExecPaths {
     /// The platform roots under `data_dir/toride/`, when it resolves.
     #[must_use]
     pub fn system() -> Option<Self> {
-        let data = dirs::data_dir()?;
+        let data = toride_fs::xdg::data_dir()?;
         Some(Self {
             backup_dir: data.join("toride").join("ufw-backups"),
             state_dir: data.join("toride").join("templates-state"),
@@ -399,11 +399,11 @@ pub fn apply_setup_row(
                 if apply_hint_step(hint)? {
                     outcome
                         .hints_written
-                        .push(toride_fs::expand_tilde(hint.path));
+                        .push(toride_fs::expand_tilde(&hint.path));
                 } else {
                     outcome
                         .hints_skipped
-                        .push(toride_fs::expand_tilde(hint.path));
+                        .push(toride_fs::expand_tilde(&hint.path));
                 }
             }
             InstallAction::Manual { instructions } => {

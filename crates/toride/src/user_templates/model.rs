@@ -1031,9 +1031,14 @@ pub struct FileWriteOutcome {
     pub written: bool,
 }
 
-/// Write `content` to `path` (tilde-expanded) with the setup-hint contract:
-/// `O_EXCL` create at 0600, existing files report untouched, no directories
-/// are created.
+/// Write `content` to `path` with the setup-hint contract: `O_EXCL` create
+/// at 0600, existing files report untouched, no directories are created.
+///
+/// The path goes through [`toride_fs::expand_path`], so besides `~` it may
+/// name `$HOME` and the four `$XDG_*` base-directory variables (brace forms
+/// included). An XDG variable resolves to its specification default when
+/// unset, so a template reads the same on a host that exports the variables
+/// and one that does not.
 ///
 /// # Errors
 ///
@@ -1041,7 +1046,7 @@ pub struct FileWriteOutcome {
 pub fn write_file_step(path: &str, content: &str) -> Result<FileWriteOutcome, TemplateError> {
     use std::io::ErrorKind;
 
-    let expanded = toride_fs::expand_tilde(path);
+    let expanded = toride_fs::expand_path(path);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

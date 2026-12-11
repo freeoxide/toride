@@ -29,12 +29,12 @@ impl Fail2BanPaths {
     ///
     /// Returns `InvalidConfig` if the system config or data directory cannot be determined.
     pub fn resolve() -> crate::Result<Self> {
-        let config_dir = dirs::config_dir()
+        let config_dir = toride_fs::xdg::config_dir()
             .ok_or_else(|| crate::Error::InvalidConfig("Cannot determine config directory".into()))?
             .join("toride")
             .join("fail2ban");
 
-        let data_dir = dirs::data_dir()
+        let data_dir = toride_fs::xdg::data_dir()
             .ok_or_else(|| crate::Error::InvalidConfig("Cannot determine data directory".into()))?
             .join("toride")
             .join("fail2ban");

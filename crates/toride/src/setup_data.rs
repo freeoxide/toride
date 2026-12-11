@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 use toride_apps::Target;
 use toride_installer::Detector;
 
-use crate::setup_bundles::{DetectorPresence, SetupOffers, evaluate};
+use crate::setup_bundles::{DetectorPresence, SetupOffers, evaluate, login_shell};
 use crate::ui::screens::setup::suggest_id;
 use crate::ui::screens::tools::FindingEntry;
 
@@ -174,7 +174,10 @@ async fn collect_real_offers(
     let result = tokio::task::spawn_blocking(move || {
         let detector = Detector::builder().probe_timeout(PRESENCE_TIMEOUT).build();
         let presence = DetectorPresence::new(detector);
-        evaluate(&Target::host(), &presence)
+        let mut offers = evaluate(&Target::host(), &presence);
+        // A shell hook is offered for the login shell, whatever the OS.
+        login_shell().retarget_offers(&mut offers);
+        offers
     })
     .await;
 
@@ -224,7 +227,9 @@ fn empty_bundle_with_reason(reason: String) -> SetupDataBundle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::setup_bundles::{SetupBundle, SetupOffers as Offers, ToolPresence};
+    use crate::setup_bundles::{
+        LoginShell, SetupBundle, SetupOffers as Offers, Shell, ToolPresence,
+    };
     use crate::ui::screens::section_overview::SectionOverview;
     use crate::ui::screens::setup::SetupContent;
     use crossterm::event::KeyCode;
@@ -391,6 +396,39 @@ mod tests {
                 bundle.id
             );
         }
+    }
+
+    #[tokio::test]
+    async fn offered_shell_hooks_match_the_login_shell() {
+        let mut collector = SetupCollector::new();
+        collector.start();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let b = collector.poll().await.expect("poll should return Some");
+
+        let offered = |shell: Shell| {
+            b.offers
+                .bundles
+                .iter()
+                .flat_map(|bundle| &bundle.recommendations)
+                .flat_map(|rec| &rec.actions)
+                .filter(|action| matches!(action, crate::setup_bundles::InstallAction::Hint(hint) if hint.shell == Some(shell)))
+                .count()
+        };
+        let (zsh, bash) = match login_shell() {
+            LoginShell::Zsh { .. } => (true, false),
+            LoginShell::Bash => (false, true),
+            LoginShell::Other => (false, false),
+        };
+        assert_eq!(
+            offered(Shell::Zsh) > 0,
+            zsh,
+            "zsh hooks offered only to a zsh login shell"
+        );
+        assert_eq!(
+            offered(Shell::Bash) > 0,
+            bash,
+            "bash hooks offered only to a bash login shell"
+        );
     }
 
     #[test]

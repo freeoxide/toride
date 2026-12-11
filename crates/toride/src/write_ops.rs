@@ -10,6 +10,7 @@ use ufw_kit::cloudflare::{
 };
 
 use crate::setup_bundles::InstallAction;
+use crate::ui::helpers::abbreviate_home;
 use crate::user_templates::{
     ExecDeps, ExecPaths, RollbackOptions, TemplateError, UserTemplate,
     apply_managed_firewall_rules, apply_setup_row, apply_template, rollback_template,
@@ -141,7 +142,7 @@ pub async fn execute_write_op(op: WriteOp) -> Result<WriteOutcome, WriteOpError>
 }
 
 fn ranges_cache_dir() -> Option<std::path::PathBuf> {
-    dirs::cache_dir().map(|cache| cache.join("toride").join("cloudflare"))
+    toride_fs::xdg::cache_dir().map(|cache| cache.join("toride").join("cloudflare"))
 }
 
 fn execute_blocking(op: WriteOp, ranges: &CloudflareRanges) -> Result<WriteOutcome, WriteOpError> {
@@ -162,6 +163,8 @@ fn execute_blocking(op: WriteOp, ranges: &CloudflareRanges) -> Result<WriteOutco
                 &outcome.installed,
                 &outcome.present,
                 &outcome.failed,
+                &outcome.hints_written,
+                &outcome.hints_skipped,
             )
         }
         WriteOp::TemplateApply { template } => {
@@ -291,12 +294,20 @@ fn ufw_error<'a>(tag: &'a str, owner: &'a str) -> impl Fn(ufw_kit::Error) -> Wri
     }
 }
 
+/// One footer line for a setup row: install counts, then the first failure,
+/// then what became of the row's config hint. A hint whose file already
+/// exists is never merged on purpose, so the toast is the only place the
+/// user learns there is a snippet to add by hand.
 fn summarize_setup_row(
     row_id: &str,
     installed: &[String],
     present: &[String],
     failed: &[String],
+    hints_written: &[std::path::PathBuf],
+    hints_skipped: &[std::path::PathBuf],
 ) -> WriteOutcome {
+    use std::fmt::Write as _;
+
     let mut summary = format!(
         "{row_id}: {} installed, {} already present",
         installed.len(),
@@ -305,6 +316,20 @@ fn summarize_setup_row(
     if let Some(first) = failed.first() {
         summary.push_str(", FAILED: ");
         summary.push_str(first);
+    }
+    if let Some(path) = hints_written.first() {
+        let _ = write!(
+            summary,
+            ", config hint written to {}",
+            abbreviate_home(path)
+        );
+    }
+    if let Some(path) = hints_skipped.first() {
+        let _ = write!(
+            summary,
+            ", {} exists: merge the config hint by hand",
+            abbreviate_home(path)
+        );
     }
     WriteOutcome { summary }
 }
@@ -356,4 +381,49 @@ fn summarize_template_rollback(
         );
     }
     WriteOutcome { summary }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn row(hints_written: &[&str], hints_skipped: &[&str]) -> String {
+        let written: Vec<PathBuf> = hints_written.iter().map(PathBuf::from).collect();
+        let skipped: Vec<PathBuf> = hints_skipped.iter().map(PathBuf::from).collect();
+        summarize_setup_row(
+            "qol-direnv",
+            &["direnv".to_string()],
+            &[],
+            &[],
+            &written,
+            &skipped,
+        )
+        .summary
+    }
+
+    #[test]
+    fn a_written_hint_names_its_file() {
+        let home = dirs::home_dir().expect("home dir known in tests");
+        let rc = home.join(".zshrc");
+        assert_eq!(
+            row(&[rc.to_str().expect("a UTF-8 home")], &[]),
+            "qol-direnv: 1 installed, 0 already present, config hint written to ~/.zshrc"
+        );
+    }
+
+    #[test]
+    fn a_skipped_hint_says_the_file_exists() {
+        let home = dirs::home_dir().expect("home dir known in tests");
+        let rc = home.join(".bashrc");
+        assert_eq!(
+            row(&[], &[rc.to_str().expect("a UTF-8 home")]),
+            "qol-direnv: 1 installed, 0 already present, ~/.bashrc exists: merge the config hint by hand"
+        );
+    }
+
+    #[test]
+    fn a_row_without_hints_keeps_its_short_summary() {
+        assert_eq!(row(&[], &[]), "qol-direnv: 1 installed, 0 already present");
+    }
 }

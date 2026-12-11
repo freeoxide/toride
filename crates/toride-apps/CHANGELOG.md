@@ -4,6 +4,15 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- `InstallManifest::default_path` resolves its data directory through
+  `toride_fs::xdg::data_dir`: an `XDG_DATA_HOME` set to an absolute path is
+  now honoured on macOS too, where it was ignored before. Linux behaviour
+  is unchanged.
+
 ## [0.2.0] - 2026-10-12
 
 ### Added

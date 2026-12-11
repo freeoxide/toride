@@ -12,6 +12,9 @@
 //!    `App::update`): the screen does NOT mutate the theme locally.
 //! 2. CONFIG: path, exists badge, key=value rows parsed from the config file.
 //! 3. RUNTIME: `RUST_LOG`, dirs, log path, shell, term.
+//! 4. HOME: the home directory's dot-entries, each with the setting that
+//!    moves it under an XDG base directory or the reason it has to stay.
+//!    A read-only audit: nothing is moved from here.
 
 use crossterm::event::{KeyCode, MouseEvent, MouseEventKind};
 use ratatui::{
@@ -38,7 +41,7 @@ use crate::ui::widgets::render_titled_panel;
 #[derive(Clone, Debug)]
 pub struct SettingsConfig {
     /// Resolved config file path (or a `(no config dir)` placeholder when
-    /// `dirs::config_dir()` returned `None`).
+    /// `toride_fs::xdg::config_dir()` returned `None`).
     pub path: String,
     /// Whether the config file existed + was readable at collection time.
     pub exists: bool,
@@ -59,16 +62,54 @@ pub struct SettingsConfig {
 pub struct SettingsRuntime {
     /// `$RUST_LOG`, if set and non-empty.
     pub rust_log: Option<String>,
-    /// Standard toride data dir (`dirs::data_dir()/toride`), if resolvable.
+    /// Standard toride data dir (`toride_fs::xdg::data_dir()/toride`), if
+    /// resolvable.
     pub data_dir: Option<String>,
-    /// Standard toride config dir (`dirs::config_dir()/toride`), if resolvable.
+    /// Standard toride config dir (`toride_fs::xdg::config_dir()/toride`), if
+    /// resolvable.
     pub config_dir: Option<String>,
-    /// Default toride log file path, if a data dir resolved.
+    /// Default toride log file path, if a cache dir resolved.
     pub log_path: Option<String>,
     /// `$SHELL`, if set.
     pub shell: Option<String>,
     /// `$TERM`, if set.
     pub term: Option<String>,
+}
+
+/// One dot-entry the home directory audit classified.
+#[derive(Clone, Debug)]
+pub struct HomeEntry {
+    /// File name, leading dot included.
+    pub name: String,
+    /// Whether the entry is a directory.
+    pub is_dir: bool,
+    /// The tool the entry belongs to.
+    pub tool: &'static str,
+    /// The setting that relocates the entry, or for one that must stay the
+    /// reason it does.
+    pub fix: String,
+    /// A caveat the rule carries, such as a version requirement.
+    pub note: Option<String>,
+}
+
+/// The home directory audit for the HOME block.
+///
+/// Carried by [`SettingsDataBundle`](crate::settings_data::SettingsDataBundle)
+/// and populated by [`settings_convert`](crate::settings_convert).
+#[derive(Clone, Debug, Default)]
+pub struct SettingsHome {
+    /// The audited directory, when the audit ran.
+    pub home: Option<String>,
+    /// Where the `$XDG_*` spellings in the entries' settings resolve.
+    pub xdg_roots: String,
+    /// Dot-entries a documented setting moves, by name.
+    pub relocatable: Vec<HomeEntry>,
+    /// Dot-entries whose tool hardcodes their location, by name.
+    pub fixed: Vec<HomeEntry>,
+    /// Names of dot-entries no rule describes, by name.
+    pub unknown: Vec<String>,
+    /// Why the audit did not run.
+    pub unavailable_reason: Option<String>,
 }
 
 // ── SettingsContent ─────────────────────────────────────────────────────────
@@ -96,6 +137,8 @@ pub struct SettingsContent {
     config: SettingsConfig,
     /// Runtime environment snapshot.
     runtime: SettingsRuntime,
+    /// The home directory audit.
+    home: SettingsHome,
     /// The live current theme. Defaults to [`Theme::default`]; kept in sync by
     /// `App::update` cycling via `DashboardScreen::set_active_theme`.
     active_theme: Theme,
@@ -133,6 +176,7 @@ impl SettingsContent {
                 shell: None,
                 term: None,
             },
+            home: SettingsHome::default(),
             active_theme: Theme::default(),
             unavailable_reason: None,
             scroll: 0,
@@ -167,6 +211,11 @@ impl SettingsContent {
     /// Replace the runtime environment block.
     pub fn set_runtime(&mut self, runtime: SettingsRuntime) {
         self.runtime = runtime;
+    }
+
+    /// Replace the home directory audit block.
+    pub fn set_home(&mut self, home: SettingsHome) {
+        self.home = home;
     }
 
     /// Set the live active theme. Called by
@@ -318,7 +367,7 @@ impl SettingsContent {
     }
 
     /// Build the complete content as a flat list of lines (theme, config,
-    /// runtime). Scrolling operates over this list.
+    /// runtime, home). Scrolling operates over this list.
     fn build_lines(&self, p: Palette, inner_width: u16) -> Vec<Line<'static>> {
         let mut lines: Vec<Line<'static>> = Vec::new();
 
@@ -327,6 +376,8 @@ impl SettingsContent {
         self.push_config_lines(&mut lines, p, inner_width);
         lines.push(Line::raw(""));
         self.push_runtime_lines(&mut lines, p, inner_width);
+        lines.push(Line::raw(""));
+        self.push_home_lines(&mut lines, p, inner_width);
 
         lines
     }
@@ -510,6 +561,121 @@ impl SettingsContent {
             p.text,
         );
     }
+
+    /// The HOME block: what sits in the home directory and what can be done
+    /// about it. Entries that can move come first, then those that must
+    /// stay, then one line for everything no rule knows.
+    fn push_home_lines(&self, lines: &mut Vec<Line<'static>>, p: Palette, inner_width: u16) {
+        let home = &self.home;
+        let line_w = (inner_width as usize).saturating_sub(10);
+        let title = match &home.home {
+            Some(path) => format!("Home directory ({path})"),
+            None => "Home directory".to_string(),
+        };
+        let title = truncate_str(&title, inner_width as usize);
+        lines.push(Line::from(Span::styled(
+            title,
+            Style::new().fg(p.accent).add_modifier(Modifier::BOLD),
+        )));
+
+        if let Some(reason) = &home.unavailable_reason {
+            lines.push(dim_line("  ✗ ", reason, line_w, p.warn));
+            return;
+        }
+        if home.home.is_none() {
+            lines.push(dim_line("  ", "not audited yet", line_w, p.text_dim));
+            return;
+        }
+
+        let summary =
+            if home.relocatable.is_empty() && home.fixed.is_empty() && home.unknown.is_empty() {
+                "no dot-entries beyond the XDG directories".to_string()
+            } else {
+                format!(
+                    "{} to relocate · {} that must stay · {} unknown",
+                    home.relocatable.len(),
+                    home.fixed.len(),
+                    home.unknown.len()
+                )
+            };
+        lines.push(dim_line("  ", &summary, line_w, p.text));
+        if !home.xdg_roots.is_empty() {
+            lines.push(dim_line("  xdg  ", &home.xdg_roots, line_w, p.text_dim));
+        }
+
+        for entry in &home.relocatable {
+            push_home_entry(lines, p, entry, "!", p.warn, p.text);
+            lines.push(Line::from(vec![
+                Span::styled("      → ", Style::new().fg(p.accent2)),
+                Span::styled(truncate_str(&entry.fix, line_w), Style::new().fg(p.text)),
+            ]));
+            if let Some(note) = &entry.note {
+                lines.push(dim_line("        ", note, line_w, p.text_dim));
+            }
+        }
+        for entry in &home.fixed {
+            push_home_entry(lines, p, entry, "=", p.text_muted, p.text_dim);
+            lines.push(dim_line("      ", &entry.fix, line_w, p.text_dim));
+        }
+
+        if !home.unknown.is_empty() {
+            const SHOWN: usize = 3;
+            let shown: Vec<&str> = home
+                .unknown
+                .iter()
+                .take(SHOWN)
+                .map(String::as_str)
+                .collect();
+            let more = home.unknown.len().saturating_sub(SHOWN);
+            let text = if more > 0 {
+                format!("{} +{more} more", shown.join(", "))
+            } else {
+                shown.join(", ")
+            };
+            lines.push(dim_line("  ? ", &text, line_w, p.text_dim));
+        }
+    }
+}
+
+/// One entry's name line: a marker, the name (directories end in `/`), and
+/// the tool in parentheses when the name does not already say it.
+fn push_home_entry(
+    lines: &mut Vec<Line<'static>>,
+    p: Palette,
+    entry: &HomeEntry,
+    marker: &str,
+    marker_color: ratatui::style::Color,
+    name_color: ratatui::style::Color,
+) {
+    let name = if entry.is_dir {
+        format!("{}/", entry.name)
+    } else {
+        entry.name.clone()
+    };
+    let tool = entry.tool.to_ascii_lowercase();
+    let tool = if name.to_ascii_lowercase().contains(&tool) {
+        String::new()
+    } else {
+        format!("  ({})", entry.tool)
+    };
+    lines.push(Line::from(vec![
+        Span::styled(format!("  {marker} "), Style::new().fg(marker_color)),
+        Span::styled(name, Style::new().fg(name_color)),
+        Span::styled(tool, Style::new().fg(p.text_dim)),
+    ]));
+}
+
+/// One indented line: a fixed-width label and a value, both truncated to fit.
+fn dim_line(
+    label: &str,
+    value: &str,
+    value_w: usize,
+    color: ratatui::style::Color,
+) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(label.to_string(), Style::new().fg(color)),
+        Span::styled(truncate_str(value, value_w), Style::new().fg(color)),
+    ])
 }
 
 /// Push a single "label  value / (unset)" line for a RUNTIME slot.
@@ -610,9 +776,48 @@ mod tests {
             rust_log: Some("toride=debug".into()),
             data_dir: Some("/home/user/.local/share/toride".into()),
             config_dir: Some("/home/user/.config/toride".into()),
-            log_path: Some("/home/user/.local/share/toride/toride.log".into()),
+            log_path: Some("/home/user/.cache/toride/toride.log".into()),
             shell: Some("/bin/zsh".into()),
             term: Some("xterm-256color".into()),
+        }
+    }
+
+    fn sample_home() -> SettingsHome {
+        SettingsHome {
+            home: Some("/home/user".into()),
+            xdg_roots:
+                "config ~/.config · data ~/.local/share · state ~/.local/state · cache ~/.cache"
+                    .into(),
+            relocatable: vec![
+                HomeEntry {
+                    name: ".cargo".into(),
+                    is_dir: true,
+                    tool: "Cargo",
+                    fix: "CARGO_HOME=\"$XDG_DATA_HOME/cargo\"".into(),
+                    note: Some("`registry/` is a cache you can delete".into()),
+                },
+                HomeEntry {
+                    name: ".gitconfig".into(),
+                    is_dir: false,
+                    tool: "git",
+                    fix: "move to $XDG_CONFIG_HOME/git/config".into(),
+                    note: None,
+                },
+            ],
+            fixed: vec![HomeEntry {
+                name: ".ssh".into(),
+                is_dir: true,
+                tool: "OpenSSH",
+                fix: "assumed by every ssh client and daemon".into(),
+                note: None,
+            }],
+            unknown: vec![
+                ".mystery".into(),
+                ".other".into(),
+                ".third".into(),
+                ".fourth".into(),
+            ],
+            unavailable_reason: None,
         }
     }
 
@@ -924,6 +1129,86 @@ mod tests {
         assert!(c.detail().is_none());
     }
 
+    // ── HOME block ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn render_home_block_lists_entries_with_their_settings() {
+        let mut c = SettingsContent::new();
+        c.set_available(true);
+        c.set_home(sample_home());
+        let out = render_to_string(&mut c, 120, 40);
+        assert!(out.contains("Home directory (/home/user)"), "{out}");
+        assert!(
+            out.contains("2 to relocate · 1 that must stay · 4 unknown"),
+            "{out}"
+        );
+        assert!(out.contains("config ~/.config"), "{out}");
+        assert!(out.contains(".cargo/"), "directories end in a slash: {out}");
+        assert!(out.contains("CARGO_HOME=\"$XDG_DATA_HOME/cargo\""), "{out}");
+        assert!(out.contains("move to $XDG_CONFIG_HOME/git/config"), "{out}");
+    }
+
+    #[test]
+    fn render_home_block_names_the_tool_only_when_the_name_does_not() {
+        let mut c = SettingsContent::new();
+        c.set_available(true);
+        c.set_home(sample_home());
+        let out = render_to_string(&mut c, 120, 40);
+        assert!(out.contains(".ssh/  (OpenSSH)"), "{out}");
+        assert!(
+            !out.contains(".gitconfig  ("),
+            "gitconfig already names git: {out}"
+        );
+    }
+
+    #[test]
+    fn render_home_block_collapses_unknown_entries() {
+        let mut c = SettingsContent::new();
+        c.set_available(true);
+        c.set_home(sample_home());
+        let out = render_to_string(&mut c, 120, 40);
+        assert!(out.contains(".mystery, .other, .third +1 more"), "{out}");
+        assert!(!out.contains(".fourth"), "{out}");
+    }
+
+    #[test]
+    fn render_home_block_without_audit_says_so() {
+        let mut c = SettingsContent::new();
+        c.set_available(true);
+        let out = render_to_string(&mut c, 120, 40);
+        assert!(out.contains("not audited yet"), "{out}");
+    }
+
+    #[test]
+    fn render_home_block_reports_why_it_could_not_run() {
+        let mut c = SettingsContent::new();
+        c.set_available(true);
+        let home = SettingsHome {
+            unavailable_reason: Some("/home/user could not be read".into()),
+            ..SettingsHome::default()
+        };
+        c.set_home(home);
+        let out = render_to_string(&mut c, 120, 40);
+        assert!(out.contains("/home/user could not be read"), "{out}");
+        assert!(!out.contains("to relocate"), "{out}");
+    }
+
+    #[test]
+    fn render_home_block_of_a_clean_home_says_so() {
+        let mut c = SettingsContent::new();
+        c.set_available(true);
+        let home = SettingsHome {
+            home: Some("/home/user".into()),
+            ..SettingsHome::default()
+        };
+        c.set_home(home);
+        let out = render_to_string(&mut c, 120, 40);
+        assert!(
+            out.contains("no dot-entries beyond the XDG directories"),
+            "{out}"
+        );
+    }
+
     // ── Full-screen insta snapshots ─────────────────────────────────────────
     //
     // Pin the full rendered output at fixed terminal sizes, mirroring the
@@ -938,9 +1223,21 @@ mod tests {
         c.set_available(true);
         c.set_config(sample_config());
         c.set_runtime(sample_runtime());
+        c.set_home(sample_home());
         c.set_active_theme(Theme::Charm);
         let out = render_to_string(&mut c, 120, 40);
         insta::assert_snapshot!("settings_content_120x40", out);
+    }
+
+    #[test]
+    fn settings_home_snapshot_110x40() {
+        // Config and runtime left empty so the HOME block fits in one frame.
+        let mut c = SettingsContent::new();
+        c.set_available(true);
+        c.set_active_theme(Theme::Charm);
+        c.set_home(sample_home());
+        let out = render_to_string(&mut c, 110, 40);
+        insta::assert_snapshot!("settings_home_snapshot_110x40", out);
     }
 
     #[test]

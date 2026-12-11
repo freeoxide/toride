@@ -42,7 +42,7 @@ pub(super) fn apply_hint_with(
 ) -> Result<HintResult, toride_fs::Error> {
     use std::io::ErrorKind;
 
-    let path = expand(hint.path);
+    let path = expand(&hint.path);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

@@ -121,8 +121,9 @@ fn resolve_data_dir_has_three_components() {
     assert_eq!(components[len - 2].to_str().unwrap(), "toride");
 }
 
-// On macOS `dirs::config_dir()` and `dirs::data_dir()` both return
-// ~/Library/Application Support (docs.rs/dirs): never assert the two differ.
+// On macOS `toride_fs::xdg::config_dir()` and `data_dir()` both fall back to
+// ~/Library/Application Support when no `XDG_*` variable is set: never assert
+// the two differ.
 
 #[test]
 fn ensure_directories_creates_all_dirs() {

@@ -101,11 +101,11 @@ struct ConfigFile {
 
 /// Resolve the config file path: `<config_dir>/toride/config.toml`.
 ///
-/// Returns `None` only when [`dirs::config_dir`] cannot resolve a config dir
-/// (unusual but possible on stripped-down systems); callers fall back to the
-/// default theme in that case.
+/// Returns `None` only when no config directory resolves through
+/// [`toride_fs::xdg::config_dir`] (unusual but possible on stripped-down
+/// systems); callers fall back to the default theme in that case.
 fn config_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join(APP_DIR).join(CONFIG_FILE))
+    toride_fs::xdg::config_dir().map(|d| d.join(APP_DIR).join(CONFIG_FILE))
 }
 
 /// Load the persisted theme.
@@ -118,7 +118,7 @@ fn config_path() -> Option<PathBuf> {
 #[must_use]
 pub fn load_theme() -> Theme {
     let Some(path) = config_path() else {
-        tracing::debug!("persistence: dirs::config_dir() returned None");
+        tracing::debug!("persistence: the config directory did not resolve");
         return Theme::default();
     };
     load_theme_from(&path)
@@ -237,7 +237,7 @@ fn save_theme_to(path: &Path, theme: Theme) {
 #[must_use]
 pub fn load_animations() -> AnimPref {
     let Some(path) = config_path() else {
-        tracing::debug!("persistence: dirs::config_dir() returned None");
+        tracing::debug!("persistence: the config directory did not resolve");
         return AnimPref::Auto;
     };
     load_animations_from(&path)
@@ -343,7 +343,7 @@ fn save_animations_to(path: &Path, pref: AnimPref) {
 #[must_use]
 pub fn load_dismissed() -> HashSet<String> {
     let Some(path) = config_path() else {
-        tracing::debug!("persistence: dirs::config_dir() returned None");
+        tracing::debug!("persistence: the config directory did not resolve");
         return HashSet::new();
     };
     load_dismissed_from(&path)

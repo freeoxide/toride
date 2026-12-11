@@ -45,7 +45,7 @@ orchestration state file.
 | D4 | `plan_row` plans a row's actions | `plan_row` emits `Install` actions only; `Hint`/`Manual` render as text lines | no planner shape exists for hints or manual steps, and OQ4 keeps them outside execution |
 | D5 | manifest ids derive from the plan | ids derive from `InstallSpec::method` | `Operation::DistroInstall` carries only a `PackageManager`, which cannot recover the distro family (`Apt` spans Debian and Ubuntu); every other method agrees |
 | D6 | names `ConsentRequired` without defining it | a struct carrying the row id, the full `LicenseInfo`, and the verdict | the consent dialog renders entirely from the `Err`; `LicenseInfo` is `Clone + Eq` |
-| D7 | tests exercise `~` expansion by setting `$HOME` | `apply_hint` is a two-line adapter over generic `apply_hint_with`; functional tests drive the generic seam with temp-rooted expanders, the real expander is composition-pinned | `ConfigHint::path` is `&'static str`, so no test hint can carry a temp path, and sibling ssh tests mutate `$HOME` under a module-private lock: a cross-test race |
+| D7 | tests exercise `~` expansion by setting `$HOME` | `apply_hint` is a two-line adapter over generic `apply_hint_with`; functional tests drive the generic seam with temp-rooted expanders, the real expander is composition-pinned | a temp-rooted expander needs no env at all, and sibling ssh tests mutate `$HOME` under a module-private lock: a cross-test race |
 | D8 | Phase-3 ACs: Setup in the sidebar AND no existing snapshot changes | Setup appended last (index 20); exactly one pre-existing snapshot changed, one cell (dashboard 90x30 collapsed-sidebar glyph) | dashboard full-screen snapshots render the sidebar, so the two ACs contradict; the last position keeps every other snapshot and the digit-key nav byte-stable |
 | D9 | §2.7: the collector starts "on section entry" | Setup mirrors the real pattern: `start()` in the 2s refresh tick arm, poll arm beside tools | the App has no section-entry hook (`Action` frozen); entry latency is at most one tick, same as every other section |
 | D10 | Phase 3 wires execution | `SetupContent` is read-only; the consent outcome is observable via `approved()`/`consent_for()`; no backend call exists | OQ4 was never decided; execution is future work, not a v1 AC. The detail footer and the row marker say "approve for install", never "installed", so approval cannot read as execution |
@@ -691,16 +691,22 @@ license text alone — decide commercial use.
    `[build]\nrustc-wrapper = "sccache"\n` — offered only when the file is
    absent (`OnExists::Skip` otherwise, snippet shown for manual merge).
    Source recipe: https://github.com/mozilla/sccache (verified 2026-10-12).
-2. **direnv hook** (`id: "direnv-hook"`): target the user's shell rc
-   (`~/.zshrc` on macOS default, `~/.bashrc` on Linux), content
+2. **direnv hook** (`id: "direnv-hook"`): one hint per shell, content
    `eval "$(direnv hook zsh)"` / `eval "$(direnv hook bash)"` — same
-   skip-if-exists contract. Because rc files virtually always exist, the
-   common path is show-the-snippet, which is the intended v1 behavior.
+   skip-if-exists contract. The registry lists both on each direnv row,
+   and `setup_bundles/shell.rs` keeps the one for the login shell when the
+   offers are collected: zsh gets `~/.zshrc`, or `$ZDOTDIR/.zshrc` when
+   `ZDOTDIR` is set to an absolute path, and bash gets `~/.bashrc`. Any
+   other shell is offered no hook rather than one it never reads. Because
+   rc files virtually always exist, the common path is show-the-snippet,
+   which is the intended v1 behavior: the row detail lists the exact
+   bytes, and the toast names the file to merge them into.
 
-Both flow: `read_optional` (exists?) → confirm dialog (exact bytes) →
-`expand_tilde` → `atomic_write` → report `Written{path}` /
-`SkippedExisting{path}`. No append mode in v1 (`with_lock` remains
-available for a v2 anchored-append design).
+Both apply through `apply_hint_with`: the path is expanded, the file is
+created with `O_EXCL` at mode 0600, and the outcome is `Written{path}` or
+`SkippedExisting{path}` — an existing file is never replaced. No append
+mode in v1 (`with_lock` remains available for a v2 anchored-append
+design).
 
 ## 5. Registration and Cargo shape
 

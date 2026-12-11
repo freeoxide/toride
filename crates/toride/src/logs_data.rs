@@ -13,9 +13,9 @@
 //!
 //! ## Sources probed
 //!
-//! * toride's own log file: resolved from the same
-//!   `$TORIDE_LOG_FILE` / `dirs::cache_dir().join("toride").join("toride.log")`
-//!   resolution that [`main`](../../main.rs) uses for the tracing appender, so
+//! * toride's own log file: the one path the tracing appender and the other
+//!   screens read too ([`log_file_path`](crate::about_convert::log_file_path)):
+//!   `$TORIDE_LOG_FILE`, else the cache directory's `toride/toride.log`, so
 //!   the operator can tail what the app itself is emitting.
 //! * Linux: `/var/log/auth.log`, `/var/log/syslog`, `/var/log/messages`,
 //!   `/var/log/secure`, `/var/log/kern.log`.
@@ -277,9 +277,8 @@ fn candidate_sources() -> Vec<(&'static str, PathBuf)> {
     let mut out: Vec<(&'static str, PathBuf)> = Vec::new();
 
     // ── toride's own log ───────────────────────────────────────────────────
-    // Mirrors main.rs::log_file_path resolution: $TORIDE_LOG_FILE wins,
-    // otherwise dirs::cache_dir().join("toride").join("toride.log").
-    if let Some(path) = toride_log_path() {
+    // $TORIDE_LOG_FILE wins, otherwise the cache dir's `toride/toride.log`.
+    if let Some(path) = crate::about_convert::log_file_path() {
         out.push(("toride", path));
     }
 
@@ -298,16 +297,6 @@ fn candidate_sources() -> Vec<(&'static str, PathBuf)> {
     }
 
     out
-}
-
-/// Resolve toride's own log file path, mirroring [`main::log_file_path`].
-///
-/// [`main::log_file_path`]: ../../main.rs
-fn toride_log_path() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("TORIDE_LOG_FILE") {
-        return Some(PathBuf::from(p));
-    }
-    dirs::cache_dir().map(|d| d.join("toride").join("toride.log"))
 }
 
 /// Read every candidate FILE source, emitting a [`LogSource`] for each that
@@ -684,10 +673,10 @@ mod tests {
     fn candidate_sources_includes_toride_log() {
         // Don't touch the env (edition 2024 makes set_var unsafe, and tests
         // run in parallel within the binary). Instead assert the DEFAULT
-        // resolution matches `dirs::cache_dir().join("toride").join("toride.log")`
-        // when TORIDE_LOG_FILE is unset. If it IS set in the environment
-        // running the tests, the toride entry must still be present (just at
-        // a different path).
+        // resolution matches the cache dir's `toride/toride.log` when
+        // TORIDE_LOG_FILE is unset. If it IS set in the environment running
+        // the tests, the toride entry must still be present (just at a
+        // different path).
         let candidates = candidate_sources();
         let toride = candidates
             .iter()
@@ -695,9 +684,9 @@ mod tests {
             .expect("toride log must be the first candidate");
         let expected = match std::env::var("TORIDE_LOG_FILE") {
             Ok(p) => PathBuf::from(p),
-            Err(_) => dirs::cache_dir()
+            Err(_) => toride_fs::xdg::cache_dir()
                 .map(|d| d.join("toride").join("toride.log"))
-                .expect("dirs::cache_dir() must resolve on a test host"),
+                .expect("the cache directory must resolve on a test host"),
         };
         assert_eq!(toride.1, expected);
     }

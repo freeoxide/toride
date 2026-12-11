@@ -14,7 +14,8 @@ use crate::{Error, Result};
 
 /// Resolved paths to the toride-cloud data directories.
 ///
-/// Uses XDG base directories on Linux and standard locations on macOS.
+/// Uses XDG base directories when their variables are set, and the
+/// platform's standard locations otherwise.
 /// Each cloud provider gets its own subdirectory for configuration files.
 #[derive(Debug, Clone)]
 pub struct CloudPaths {
@@ -43,7 +44,7 @@ impl CloudPaths {
     ///
     /// Returns [`Error::Other`] if the home directory cannot be determined.
     pub fn discover() -> Result<Self> {
-        let config_dir = dirs::config_dir()
+        let config_dir = toride_fs::xdg::config_dir()
             .ok_or_else(|| Error::Other("cannot determine config directory".to_string()))?
             .join("toride")
             .join("cloud");
