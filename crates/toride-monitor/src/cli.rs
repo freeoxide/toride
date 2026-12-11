@@ -152,7 +152,7 @@ impl Cli {
                 let doctor = crate::doctor::Doctor::new(paths, client.runner());
                 let report = doctor.run(&scope)?;
                 if report.is_clean() {
-                    println!("doctor: no findings ({:?} scope clean)", scope);
+                    println!("doctor: no findings ({scope:?} scope clean)");
                 } else {
                     println!("doctor: {} finding(s)", report.len());
                     for finding in &report.findings {
@@ -350,7 +350,7 @@ mod tests {
     /// `MonitorClient::teardown_logging`, which issues an `iptables-save` call
     /// (to list OUTPUT rules) followed by zero-or-more `iptables -D` calls. With
     /// no saved LOG rules, only the `iptables-save` call is made. We assert the
-    /// FakeRunner observed exactly that command, proving the dispatch is real
+    /// `FakeRunner` observed exactly that command, proving the dispatch is real
     /// glue, not a stub.
     #[test]
     fn dispatch_teardown_parses_and_invokes_real_backend() {
@@ -529,7 +529,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// An unknown `--format` must surface a typed error rather than silently
-    /// defaulting. Uses a real (empty) report so print_report reaches the
+    /// defaulting. Uses a real (empty) report so `print_report` reaches the
     /// format dispatch.
     #[test]
     fn print_report_rejects_unknown_format() {
