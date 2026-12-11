@@ -1,13 +1,27 @@
 # Home directory hygiene: XDG base directories and the home audit
 
-**Status:** implemented on branch `feat/home-hygiene-xdg`, on top of `master`
-at `c1a5441` (2026-12-11). Nothing in the branch moves, edits or deletes a
-file under `$HOME`.
+**Status:** PR #28 (`feat/home-hygiene-xdg`) merged into `master` at
+`957ba36`. The small contained follow-ups (items 3–9 in
+[section 8](#8-next-steps) and item 14) were completed on branch
+`feat/home-hygiene-followups`, based on `master` at `957ba36`;
+[section 2.4](#24-toride_fshome_audit-a-read-only-audit-of-home),
+[section 7](#7-found-along-the-way) and
+[section 8](#8-next-steps) record what that branch resolved, and
+[section 8](#8-next-steps) lists what remains genuinely open (items 1, 2
+and 10–13). Nothing in either branch moves, edits or deletes a file under
+`$HOME`.
 
 This file is the record of the clean-home work: what shipped, why it has
 this shape, what was left out and why, how far verification reaches, and
 what is still open. The user-facing documentation stays with the features
 ([section 2.8](#28-documentation-and-changelogs)); this file is the plan.
+Sections 1–6 and the commit map in [section 9](#9-commit-map) keep the
+historical PR #28 record (implemented on `feat/home-hygiene-xdg`, on top
+of `master` at `c1a5441`, 2026-12-11) accurate; follow-up resolutions
+are called out explicitly where they changed a finding or a next step.
+This file now lives at `docs/home-hygiene-plan.md`, next to
+`docs/runner-remaining-work.md` (item 14, moved from the repository
+root).
 
 ## Contents
 
@@ -114,6 +128,14 @@ Three copies of "where is toride's log file" (`main.rs`, `about_convert`,
 callers: the tracing appender, the About screen, the Settings screen and the
 Logs sources.
 
+**Follow-up (items 3–4, `feat/home-hygiene-followups`):** two cache roots
+moved under toride's own cache directory without changing the resolution
+layer above. `toride-registry`'s default Homebrew index cache moved to
+`<cache>/toride/homebrew/` (`with_cache_dir` unchanged, commit
+`b7914ef`). `toride-cloud`'s `CloudPaths::discover()` now resolves cache
+from `<cache>/toride/cloud` (`with_dirs` added; `with_config_dir` keeps
+legacy single-root semantics, commit `c6790fa`).
+
 ### 2.3 `toride_fs::expand_path`
 
 Besides the leading `~`, `expand_path` now replaces `$HOME` and the four
@@ -141,7 +163,8 @@ relocation knowledge come from xdg-ninja (MIT, credited in the module docs).
 - `Report` splits the entries into `relocatable()`, `fixed()` and
   `unknown()`.
 
-The table holds 104 rules, 82 of them relocatable:
+As merged in PR #28, the table held 104 rules, 82 of them relocatable
+(the follow-up branch expanded it; see below):
 
 | Group | Relocatable | Must stay | Examples |
 | --- | --- | --- | --- |
@@ -159,6 +182,20 @@ The table holds 104 rules, 82 of them relocatable:
 Three tests hold the table together: every rule names exactly one top-level
 dot-entry and no name appears twice; every rule carries a fix or a reason;
 `rule_for` prefers an exact match over a trailing `*`.
+
+**Follow-up (item 9, `feat/home-hygiene-followups`):** a stdlib-only Python
+generator now lives under `dev/home_audit/` (`generate_rules.py`,
+`overrides.json`, its README, and 37 offline tests). It generates the
+rules region of `home_audit.rs` between explicit markers from a pinned
+xdg-ninja clone plus the curated `overrides.json` allowlist; runtime stays
+a static Rust table and the upstream JSON is never parsed or shipped at runtime.
+The generated region carries the full xdg-ninja MIT attribution and the
+pinned upstream revision `ebf481aee21326cacb87bcb628b19be53b00db82`. Commits
+`a9d737e`, `1db38a9` and `de884d4` added the generator, expanded the
+table in a reviewed batch from 104 rules (82 relocatable / 22 keep) to
+**127 rules (105 relocatable / 22 keep)**, and addressed audit findings in
+the generator and rules. The per-group table above is the PR #28 state;
+the total now stands at 127, with the 22 `Keep` rules unchanged.
 
 ### 2.5 The Settings *Home directory* block
 
@@ -295,6 +332,13 @@ Two consequences a macOS user should know:
 
 ## 5. Not built
 
+As at PR #28. Three rows at the foot of the table (the `toride-registry`
+and `toride-cloud` cache moves and the unused `dirs` drops) and the
+"More than 104 rules" row were since resolved on
+`feat/home-hygiene-followups` (items 3-5 and 9 in
+[section 8](#8-next-steps)); they are kept here as the historical
+not-built record. Everything above them remains not built.
+
 | Item | Why not | What it would take |
 | --- | --- | --- |
 | Moving a dot-entry (from the audit or as a template step) | First toride write that rearranges files it did not create. Needs consent per entry, a backup location, a rollback record, and an answer for running tools that hold the old path open. It would also be a second write contract next to `[[files]]`, which is create-only by documented policy. | A design pass: new template step or a Setup row; `data_dir/toride/` backup; dry-run listing source, target and the export the tool needs; the export itself still applied by the user. |
@@ -379,7 +423,10 @@ The feature jobs cover `toride-apps` with `mise`, `toride-registry` with
 
 ## 7. Found along the way
 
-None of this is changed by the branch.
+None of this was changed by the PR #28 branch. The follow-up branch
+`feat/home-hygiene-followups` resolved most of it; the resolutions are
+recorded under "Follow-up branch resolutions" below, after the historical
+findings.
 
 - A flaky test in `toride-ssh-config`, a crate this branch does not touch.
   `cache::tests::ast_after_content_parses_cached_bytes_without_reread`
@@ -414,55 +461,121 @@ None of this is changed by the branch.
   and `docs/templates.md` lists only the methods the parser accepts.
 - `ConfigHint.title` has no reader since this branch ([4](#4-decisions)).
 
+### Follow-up branch resolutions
+
+On `feat/home-hygiene-followups` (based on `master` at `957ba36`):
+
+- **Item 6 (done, `17dee1f`):** the flaky `toride-ssh-config` cache tests
+  are isolated via per-instance `SharedCache` plus a global-entrypoint
+  smoke test. The process-wide `clear_all_cache_for_tests()` races between
+  parallel tests are removed; the recorded evidence is
+  430 total full-binary runs (300 + 130 across build and audit) with
+  0 failures.
+- **Item 7 (done, `00fb7d7`):** the four clippy lints in
+  `crates/toride-users/src/cli.rs` are fixed, and `toride-users
+  --features cli,config` clippy + test are gated in
+  `.github/workflows/ci.yml` (`publish-set-features`). Pre-existing
+  `--all-features` failures in `toride-cloud`/`toride-monitor`
+  encountered during that verification were also repaired (`83af7cd`,
+  `0c3e9e3`, `af39dbd`).
+- **Item 5 + manifest warnings (done, `ffc6500`, `cf9525c`):** the unused
+  `dirs` dependency is removed from `toride-ssh-agent` and
+  `toride-ssh-key`. All 13 `unused workspace dependency` warnings are
+  silenced (10 identical-spec dependencies inherited via `workspace =
+  true`, 3 diverging/vestigial root entries removed), and
+  `ufw-kit-test-support` inherits `[lints] workspace = true` with
+  `#[must_use]` on its two helpers.
+- **Item 3 (done, `b7914ef`):** `toride-registry`'s default Homebrew
+  index cache moved to `<cache>/toride/homebrew/` (`with_cache_dir`
+  unchanged).
+- **Item 4 (done, `c6790fa`):** `toride-cloud`'s `CloudPaths::discover()`
+  now resolves cache from `<cache>/toride/cloud` (`with_dirs` added;
+  `with_config_dir` keeps legacy single-root semantics).
+- **Item 8 (done, `2f78a8c`):** `parse_package_method` now accepts `bun`
+  and `pnpm`, documented in `docs/templates.md` with exact-version /
+  npm-name caveats and deterministic tests.
+- **Item 9 (done, `a9d737e`, `1db38a9`, `de884d4`):** see section 2.4 --
+  the stdlib Python generator under `dev/home_audit/` and the table expanded
+  from 104 rules (82 relocatable / 22 keep) to 127 rules (105 relocatable /
+  22 keep).
+
+Still open from this section: the two human review/product decisions in
+item 2 (`ConfigHint.title` render vs drop; Settings `findings_count`
+pinned at 0 vs counting relocatable entries).
+
 ## 8. Next steps
 
-Ordered by what blocks the merge, then by size.
+Items 3-9 and 14 are done on `feat/home-hygiene-followups`. Items 1, 2,
+10, 11, 12 and 13 remain genuinely open, as listed below.
 
-**Before merge**
+**Before merge / still open (hardware and human decisions)**
 
-1. Run on a macOS host, with and without the four `XDG_*` variables exported:
-   confirm toride's config, apps manifest and log land under the variables;
-   confirm the mise fallback reads `~/.config/mise/config.toml`; open Settings
-   and read the *Home directory* block; approve the direnv row under zsh with
-   `ZDOTDIR` set and check the hint targets `$ZDOTDIR/.zshrc`.
-2. Decide the two review questions: whether `ConfigHint.title` should be
-   rendered next to the bytes or dropped from `ConfigHint`, and whether
-   relocatable entries should count in the Settings `findings_count`.
+1. **OPEN - macOS live verification** (requires macOS hardware; not runnable
+   on Linux). Run on a macOS host, with and without the four `XDG_*`
+   variables exported: confirm toride's config, apps manifest and log land
+   under the variables; confirm the mise fallback reads
+   `~/.config/mise/config.toml`; open Settings and read the *Home
+   directory* block; approve the direnv row under zsh with `ZDOTDIR` set
+   and check the hint targets `$ZDOTDIR/.zshrc`.
+2. **OPEN - two human review/product decisions.** Decide whether
+   `ConfigHint.title` should be rendered next to the bytes or dropped
+   from `ConfigHint`, and whether Settings `findings_count` stays pinned
+   at 0 or counts relocatable entries.
 
-**Small, contained follow-ups**
+**Small, contained follow-ups - DONE on `feat/home-hygiene-followups`**
 
-3. Move `toride-registry`'s Homebrew index cache to `<cache>/toride/homebrew/`.
-4. Move `toride-cloud`'s cache to the cache directory.
-5. Drop the unused `dirs` dependency from `toride-ssh-agent` and
-   `toride-ssh-key`.
-6. Serialise the `toride-ssh-config` cache tests that clear the process-wide
-   cache, or make the `Arc`-identity tests tolerate a concurrent clear
-   ([7](#7-found-along-the-way)). Until then a red Linux test job on that
-   module is a re-run, not a regression.
-7. Fix the pedantic lints in `toride-users`' `src/cli.rs`, or add the
-   `cli,config` combination to CI once it is clean.
-8. Teach `parse_package_method` the `bun` and `pnpm` methods, and list them in
-   `docs/templates.md`.
-9. Grow the rule table: a `dev/` generator from xdg-ninja's JSON, then a
-   reviewed diff. Keep the attribution in the generated file.
+3. **DONE (item 3, `b7914ef`).** `toride-registry`'s default Homebrew index
+   cache moved to `<cache>/toride/homebrew/` (`with_cache_dir` unchanged).
+4. **DONE (item 4, `c6790fa`).** `toride-cloud`'s `CloudPaths::discover()`
+   now resolves cache from `<cache>/toride/cloud` (`with_dirs` added;
+   `with_config_dir` keeps legacy single-root semantics).
+5. **DONE (item 5, `ffc6500`, `cf9525c`).** Unused `dirs` removed from
+   `toride-ssh-agent` and `toride-ssh-key`; all 13 `unused workspace
+   dependency` warnings silenced (10 identical-spec dependencies inherited
+   via `workspace = true`, 3 diverging/vestigial root entries removed);
+   `ufw-kit-test-support` inherits `[lints] workspace = true` with
+   `#[must_use]` on its two helpers.
+6. **DONE (item 6, `17dee1f`).** `toride-ssh-config` cache tests isolated
+   via per-instance `SharedCache` + global-entrypoint smoke test (removed
+   process-wide `clear_all_cache_for_tests()` races;
+   430 total full-binary runs (300 + 130 across build and audit),
+   0 failures).
+7. **DONE (item 7, `00fb7d7`).** Four clippy lints fixed in
+   `crates/toride-users/src/cli.rs` and `toride-users --features
+   cli,config` clippy + test added to `.github/workflows/ci.yml`
+   (`publish-set-features`). Also repaired pre-existing `--all-features`
+   issues in `toride-cloud`/`toride-monitor` encountered during
+   verification (`83af7cd`, `0c3e9e3`, `af39dbd`).
+8. **DONE (item 8, `2f78a8c`).** `parse_package_method` now accepts `bun`
+   and `pnpm`, documented in `docs/templates.md` with exact-version /
+   npm-name caveats and deterministic tests.
+9. **DONE (item 9, `a9d737e`, `1db38a9`, `de884d4`).** Stdlib Python
+   generator added under `dev/home_audit/` (`generate_rules.py`,
+   `overrides.json`, 37 offline tests, `README.md`) with full xdg-ninja MIT
+   attribution + pinned upstream rev
+   `ebf481aee21326cacb87bcb628b19be53b00db82`; table expanded in a reviewed
+   batch from 104 rules (82 relocatable / 22 keep) to 127 rules (105
+   relocatable / 22 keep).
 
-**Needs a design decision first**
+**Needs a design decision first - still OPEN (items 10-12)**
 
-10. A create-only XDG-exports file: one new file under `~/.config` holding the
-    per-tool exports the audit names, and one line the user adds to their rc.
+10. **OPEN.** A create-only XDG-exports file: one new file under `~/.config`
+    holding the per-tool exports the audit names, and one line the user adds
+    to their rc.
     Resolves the contract problem in [5](#5-not-built) without an append.
-11. A relocation write path: consent per entry, backup under
+11. **OPEN.** A relocation write path: consent per entry, backup under
     `data_dir/toride/`, a rollback record, dry-run listing. Depends on 10 for
     the export half of each move.
-12. Opt-in sizes, an ignore list, and rules for non-dot entries, in that
+12. **OPEN.** Opt-in sizes, an ignore list, and rules for non-dot entries, in that
     order.
 
 **Housekeeping**
 
-13. At release, move the `## [Unreleased]` changelog entries into the version
-    section (`docs/publishing.md`).
-14. Once the follow-ups have landed, move this file under `docs/` next to
-    `runner-remaining-work.md` or delete it.
+13. **OPEN - release time.** Move the `## [Unreleased]` changelog entries
+    into the version section and publish to crates.io
+    (`docs/publishing.md`).
+14. **DONE (item 14).** Moved from the repository root to
+    `docs/home-hygiene-plan.md`, next to `docs/runner-remaining-work.md`.
 
 ## 9. Commit map
 
@@ -473,4 +586,19 @@ Ordered by what blocks the merge, then by size.
 | 3 | config hints follow the login shell | `setup_bundles*`, `setup_data`, `ui/screens/setup`, `write_ops`, `ui/helpers`, one hunk each in `user_templates/exec.rs` and `user_templates/tests.rs` |
 | 4 | `$XDG_*` in template paths | `user_templates/*`, `docs/templates.md` |
 | 5 | Settings *Home directory* block, TUI base directories | `settings_*`, `ui/screens/settings*`, `about_*`, `ui/screens/about`, `logs_data`, `main`, `persistence`, `dashboard` |
-| 6 | documentation and this plan | `README.md`, `CLAUDE.md`, `docs/setup-bundles-plan.md`, `plan.md` |
+| 6 | documentation and this plan | `README.md`, `CLAUDE.md`, `docs/setup-bundles-plan.md`, `docs/home-hygiene-plan.md` (moved here by item 14) |
+
+Follow-up branch `feat/home-hygiene-followups` (on `master` at `957ba36`):
+
+| Commit | Scope |
+| --- | --- |
+| `b7914ef` | item 3: `toride-registry` Homebrew cache under `<cache>/toride/homebrew` |
+| `c6790fa` | item 4: `toride-cloud` cache from the XDG cache directory |
+| `ffc6500` | item 5: drop unused `dirs` deps; silence workspace-dependency warnings |
+| `cf9525c` | item 5 (cont.): `ufw-kit-test-support` inherits workspace lints |
+| `83af7cd`, `0c3e9e3`, `af39dbd` | pre-existing `--all-features` repairs in `toride-cloud`/`toride-monitor` found during verification |
+| `17dee1f` | item 6: isolate `toride-ssh-config` cache tests with per-instance `SharedCache` |
+| `00fb7d7` | item 7: clean `toride-users` `cli,config` clippy lints and gate them in CI |
+| `2f78a8c` | item 8: teach user templates the `bun` and `pnpm` methods |
+| `a9d737e`, `1db38a9`, `de884d4` | item 9: xdg-ninja rule generator under `dev/home_audit/`; 23 reviewed rules added (127 total) |
+| (this commit) | item 14: move this plan under `docs/` and record the completed follow-ups |
