@@ -497,14 +497,14 @@
       "tool": "Composer",
       "verdict": "Relocatable",
       "fix": "move to $XDG_CONFIG_HOME/composer",
-      "note": null
+      "note": "cache lives separately under $XDG_CACHE_HOME/composer"
     },
     ".deno": {
       "group": "toolchains",
       "tool": "Deno",
       "verdict": "Relocatable",
-      "fix": "move to $XDG_CACHE_HOME/deno",
-      "note": "set `XDG_CACHE_HOME` first; without it `~/.deno` is the fallback"
+      "fix": "DENO_INSTALL_ROOT=\"$XDG_DATA_HOME/deno\"",
+      "note": "for the deno binary/install root; cache is separate under DENO_DIR ($XDG_CACHE_HOME/deno)"
     },
     ".fnm": {
       "group": "toolchains",
@@ -692,8 +692,8 @@
       "group": "languages",
       "tool": "pylint",
       "verdict": "Relocatable",
-      "fix": "move to $XDG_CONFIG_HOME/pylintrc",
-      "note": "the old location wins while it exists"
+      "fix": "PYLINTRC=\"$XDG_CONFIG_HOME/pylintrc\"",
+      "note": "old ~/.pylintrc wins while it exists; ~/.config/pylintrc is read only by default"
     },
     ".python-eggs": {
       "group": "languages",
@@ -776,8 +776,8 @@
       "group": "cloud",
       "tool": "Helm",
       "verdict": "Relocatable",
-      "fix": "HELM_DATA_HOME=\"$XDG_DATA_HOME/helm\"",
-      "note": "`HELM_CONFIG_HOME` and `HELM_CACHE_HOME` move the rest"
+      "fix": "HELM_HOME=\"$XDG_DATA_HOME/helm\"",
+      "note": "Helm 2 only (Helm 3 uses $XDG_*_HOME/helm); ~/.helm is also used by helm-synth"
     },
     ".kube": {
       "group": "cloud",
@@ -1064,7 +1064,7 @@
     ".mailcap": "conflicting movable flags upstream (alpine movable, others not); resolved by the curated toride Keep override for mail clients",
     ".mime.types": "conflicting movable flags upstream (alpine movable, others not); resolved by the curated toride Keep override for mail clients",
     ".mozilla": "conflicting movable flags upstream (Firefox movable from v147, GSConnect not); not included: profile migration is not a one-line move",
-    ".helm": "conflicting movable flags upstream (Helm movable, helm-synth not; different tools share the name); when included, resolved by the curated Helm override (HELM_DATA_HOME)",
+    ".helm": "conflicting movable flags upstream (Helm movable, helm-synth not; different tools share the name); when included, resolved by the curated Helm override (HELM_HOME; Helm 2 only, ~/.helm is also used by helm-synth)",
     ".lyrics": "conflicting movable flags upstream; not included",
     ".thumbnails": "duplicate upstream entries agree on movable; not included",
     ".screenrc": "duplicate upstream entries agree on movable; resolved by the curated toride override",

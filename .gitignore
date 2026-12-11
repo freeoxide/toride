@@ -20,6 +20,10 @@ target-audit-*/
 .DS_Store
 Thumbs.db
 
+# Python (dev/home_audit generator tests)
+__pycache__/
+*.py[cod]
+
 # Rust / Cargo
 # For binary projects, Cargo.lock is generated and should be ignored.
 # For library projects, commit Cargo.lock so builds are reproducible.

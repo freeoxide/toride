@@ -55,8 +55,13 @@ cargo test -p toride-fs
 ## Tests (fully offline)
 
 ```bash
-python3 -m unittest discover -s dev/home_audit -v
+python3 -B -m unittest discover -s dev/home_audit -v
 ```
+
+`-B` prevents Python writing bytecode; the repository `.gitignore`
+also covers `__pycache__/` and `*.py[cod]`, so a plain
+`python3 -m unittest discover -s dev/home_audit -v` run leaves the
+working tree clean too.
 
 The suite uses synthetic program JSON in temporary directories; it never
 touches the network or the pinned clone. One structural test reads the

@@ -64,6 +64,10 @@ class PathCleaningTests(unittest.TestCase):
     def test_trailing_glob_preserved(self):
         self.assertEqual(gen.clean_path("$HOME/.zcompdump*"), ".zcompdump*")
 
+    def test_bare_dot_glob_rejected(self):
+        with self.assertRaises(gen.GeneratorError):
+            gen.clean_path("$HOME/.*")
+
     def test_embedded_glob_rejected(self):
         for bad in ("$HOME/.a*b", "$HOME/.*abc", "$HOME/.a**"):
             with self.assertRaises(gen.GeneratorError, msg=bad):
@@ -165,6 +169,18 @@ class BuildRulesTests(unittest.TestCase):
             with self.assertRaises(gen.GeneratorError, msg=str(bad)):
                 gen.validate_rule(bad)
 
+    def test_bare_dot_glob_rejected_by_validate_rule(self):
+        with self.assertRaises(gen.GeneratorError):
+            gen.validate_rule(rule(".*"))
+
+    def test_keep_with_note_rejected(self):
+        # keep() has no note slot; a non-None note would be silently lost.
+        with self.assertRaises(gen.GeneratorError):
+            gen.validate_rule(rule(".x", verdict="Keep", fix="the path is fixed",
+                                   note="this note must not be dropped"))
+        # None note remains valid for Keep.
+        gen.validate_rule(rule(".x", verdict="Keep", fix="the path is fixed", note=None))
+
 
 class EscapingTests(unittest.TestCase):
     def test_quote_and_backslash_escaped(self):
@@ -195,6 +211,22 @@ class RenderTests(unittest.TestCase):
         for line in lines:
             self.assertLessEqual(len(line), 100, msg=line)
 
+    def test_single_token_long_string_emitted_once_not_duplicated(self):
+        # >100 chars, no spaces: cannot be wrapped at a space, so it must
+        # be emitted verbatim exactly once (regression test for the
+        # parts[0]/parts[-1] duplication when len(parts) == 1).
+        token = "x" * 120
+        self.assertGreater(len(token), 100)
+        self.assertNotIn(" ", token)
+        lines = gen._wrap_string_lines(8, token)
+        joined = "\n".join(lines)
+        self.assertEqual(joined.count(token), 1, msg=joined)
+        self.assertEqual(lines, [f'        "{token}",'])
+        # Also through render_rule, as a long single-token fix and note.
+        rendered = "\n".join(gen.render_rule(rule(".longtoken", fix=token, note=token)))
+        self.assertEqual(rendered.count(token), 2, msg=rendered)  # once in fix, once in note
+        self.assertNotIn(token + " " + token, rendered)
+
     def test_header_has_full_mit_notice_and_rev(self):
         region = gen.render_region([rule(".x")], GROUPS, REV)
         for needle in ("Copyright (c) 2022 b3nj5m1n",
@@ -205,6 +237,40 @@ class RenderTests(unittest.TestCase):
                        "do not edit between the markers by hand",
                        gen.BEGIN_MARKER, gen.END_MARKER):
             self.assertIn(needle, region)
+        # Full MIT permission notice (every line of MIT_TEXT), not just one
+        # line, must be present in the generated region and in the
+        # committed crates/toride-fs/src/home_audit.rs. Comment prefixes
+        # ("    //") are stripped before comparing line by line.
+        def uncommented_lines(text):
+            result = []
+            for line in text.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("//"):
+                    stripped = stripped[2:].strip()
+                result.append(stripped)
+            return result
+
+        region_lines = uncommented_lines(region)
+        committed_text = (REPO_ROOT / "crates/toride-fs/src/home_audit.rs").read_text(encoding="utf-8")
+        committed_lines = uncommented_lines(committed_text)
+        for mit_line in gen.MIT_TEXT.splitlines():
+            needle = mit_line.strip()
+            if needle:
+                self.assertIn(needle, region_lines)
+                self.assertIn(needle, committed_lines)
+        # A few characteristic full sentences, verbatim.
+        for sentence in (
+            "Permission is hereby granted, free of charge, to any person obtaining a copy",
+            "copies or substantial portions of the Software.",
+            'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR',
+            "IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,",
+            "FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE",
+            "AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER",
+            "LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,",
+            "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE",
+            "SOFTWARE.",
+        ):
+            self.assertIn(sentence, committed_lines)
 
 
 class CliTests(unittest.TestCase):
@@ -262,6 +328,19 @@ class CliTests(unittest.TestCase):
         self.assertNotIn(".alpha", result.stdout)   # already included
         self.assertNotIn(".sub", result.stdout)     # multi-segment
         self.assertNotIn(".gamma", result.stdout)   # unsupported
+
+    def test_missing_target_is_clean_error_for_check_and_write(self):
+        missing = self.root / "does-not-exist.rs"
+        self.assertFalse(missing.exists())
+        for mode in ("--check", "--write"):
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--programs-dir", str(self.programs),
+                 "--overrides", str(self.overrides_path), "--target", str(missing), mode],
+                capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2, msg=f"{mode}: {result.stdout} {result.stderr}")
+            self.assertIn("generate_rules.py: error:", result.stderr)
+            self.assertIn("cannot read target", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
 
     def test_missing_programs_dir_is_an_error(self):
         result = subprocess.run([sys.executable, str(SCRIPT), "--overrides", str(self.overrides_path)],

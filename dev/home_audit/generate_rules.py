@@ -71,6 +71,8 @@ def clean_path(raw_path):
         raise GeneratorError(f"multi-segment path cannot map to a top-level rule: {raw_path!r}")
     if not seg.startswith(".") or seg in (".", ".."):
         raise GeneratorError(f"non-dot path cannot map to a rule: {raw_path!r}")
+    if seg == ".*":
+        raise GeneratorError(f"bare .* glob would match every dot-entry: {raw_path!r}")
     base = seg[:-1] if seg.endswith("*") else seg
     if "*" in base:
         raise GeneratorError(f"`*` is only allowed as a single trailing suffix: {raw_path!r}")
@@ -205,6 +207,8 @@ def validate_rule(rule):
         raise GeneratorError(f"rule path must start with '.': {path!r}")
     if "/" in path:
         raise GeneratorError(f"rule path must be top-level (no '/'): {path!r}")
+    if path == ".*":
+        raise GeneratorError(f"rule path must not be the bare .* glob (matches every dot-entry): {path!r}")
     base = path[:-1] if path.endswith("*") else path
     if "*" in base:
         raise GeneratorError(f"rule path may only glob at the end: {path!r}")
@@ -214,6 +218,10 @@ def validate_rule(rule):
         raise GeneratorError(f"rule {path} has an empty fix")
     if rule.get("verdict") not in ("Relocatable", "Keep"):
         raise GeneratorError(f"rule {path} has a bad verdict: {rule.get('verdict')!r}")
+    if rule.get("verdict") == "Keep" and rule.get("note") is not None:
+        raise GeneratorError(
+            f"rule {path} is Keep but specifies a note {rule.get('note')!r}; "
+            "keep() has no note slot, so fold the note into the fix/reason")
     for field in ("tool", "fix", "note"):
         value = rule.get(field)
         if value is not None:
@@ -281,6 +289,11 @@ def _wrap_string_lines(indent, rendered):
             current = candidate
     if current:
         parts.append(current)
+    if len(parts) == 1:
+        # Single token longer than the width: it cannot be broken at a
+        # space, so emit it verbatim once on its own (over-long) line.
+        # Emitting parts[0] and parts[-1] here would duplicate it.
+        return [f'{prefix}"{parts[0]}",']
     lines = [f'{prefix}"{parts[0]} \\']
     lines += [f"{cont_prefix}{part} \\" for part in parts[1:-1]]
     lines.append(f'{cont_prefix}{parts[-1]}",')
@@ -441,7 +454,10 @@ def main(argv=None):
         if args.stdout or not (args.write or args.check):
             sys.stdout.write(region)
             return 0
-        target_text = Path(args.target).read_text(encoding="utf-8")
+        try:
+            target_text = Path(args.target).read_text(encoding="utf-8")
+        except OSError as exc:
+            raise GeneratorError(f"cannot read target {args.target}: {exc}") from exc
         before, current, after = split_region(target_text)
         if args.check:
             if current == region:
@@ -451,7 +467,10 @@ def main(argv=None):
                 fromfile=str(args.target), tofile="generated")
             sys.stdout.writelines(diff)
             return 1
-        Path(args.target).write_text(before + region + after, encoding="utf-8")
+        try:
+            Path(args.target).write_text(before + region + after, encoding="utf-8")
+        except OSError as exc:
+            raise GeneratorError(f"cannot write target {args.target}: {exc}") from exc
         return 0
     except GeneratorError as exc:
         print(f"generate_rules.py: error: {exc}", file=sys.stderr)

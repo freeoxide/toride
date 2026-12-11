@@ -354,13 +354,16 @@ pub static RULES: &[Rule] = &[
         ".composer",
         "Composer",
         "move to $XDG_CONFIG_HOME/composer",
-        None,
+        Some("cache lives separately under $XDG_CACHE_HOME/composer"),
     ),
     relocate(
         ".deno",
         "Deno",
-        "move to $XDG_CACHE_HOME/deno",
-        Some("set `XDG_CACHE_HOME` first; without it `~/.deno` is the fallback"),
+        "DENO_INSTALL_ROOT=\"$XDG_DATA_HOME/deno\"",
+        Some(
+            "for the deno binary/install root; cache is separate under DENO_DIR \
+             ($XDG_CACHE_HOME/deno)",
+        ),
     ),
     relocate(".fnm", "fnm", "FNM_DIR=\"$XDG_DATA_HOME/fnm\"", None),
     relocate(
@@ -518,8 +521,8 @@ pub static RULES: &[Rule] = &[
     relocate(
         ".pylintrc",
         "pylint",
-        "move to $XDG_CONFIG_HOME/pylintrc",
-        Some("the old location wins while it exists"),
+        "PYLINTRC=\"$XDG_CONFIG_HOME/pylintrc\"",
+        Some("old ~/.pylintrc wins while it exists; ~/.config/pylintrc is read only by default"),
     ),
     relocate(
         ".python-eggs",
@@ -580,8 +583,8 @@ pub static RULES: &[Rule] = &[
     relocate(
         ".helm",
         "Helm",
-        "HELM_DATA_HOME=\"$XDG_DATA_HOME/helm\"",
-        Some("`HELM_CONFIG_HOME` and `HELM_CACHE_HOME` move the rest"),
+        "HELM_HOME=\"$XDG_DATA_HOME/helm\"",
+        Some("Helm 2 only (Helm 3 uses $XDG_*_HOME/helm); ~/.helm is also used by helm-synth"),
     ),
     relocate(
         ".kube",
