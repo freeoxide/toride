@@ -1,0 +1,944 @@
+{
+  "upstream_rev": "ebf481aee21326cacb87bcb628b19be53b00db82",
+  "groups": [
+    {
+      "id": "shells",
+      "title": "Shells and terminals"
+    },
+    {
+      "id": "vcs-secrets",
+      "title": "Version control, keys and secrets"
+    },
+    {
+      "id": "toolchains",
+      "title": "Toolchains and package managers"
+    },
+    {
+      "id": "languages",
+      "title": "Python, Ruby and R"
+    },
+    {
+      "id": "cloud",
+      "title": "Cloud, containers and infrastructure"
+    },
+    {
+      "id": "editors",
+      "title": "Editors"
+    },
+    {
+      "id": "network",
+      "title": "Network clients"
+    },
+    {
+      "id": "databases",
+      "title": "Databases and their shells"
+    },
+    {
+      "id": "desktop",
+      "title": "Desktop, AI tools and the OS"
+    }
+  ],
+  "included": [
+    ".bash_history",
+    ".bash_login",
+    ".bash_logout",
+    ".bash_profile",
+    ".bashrc",
+    ".histfile",
+    ".inputrc",
+    ".lesshst",
+    ".lesskey",
+    ".mailcap",
+    ".mime.types",
+    ".oh-my-zsh",
+    ".p10k.zsh",
+    ".profile",
+    ".screenrc",
+    ".tmux.conf",
+    ".zcompdump*",
+    ".zshenv",
+    ".zhistory",
+    ".zlogin",
+    ".zlogout",
+    ".zprofile",
+    ".zsh_history",
+    ".zshrc",
+    ".git-credentials",
+    ".gitattributes",
+    ".gitignore",
+    ".gitk",
+    ".gitconfig",
+    ".gnupg",
+    ".password-store",
+    ".netrc",
+    ".pki",
+    ".ssh",
+    ".aws",
+    ".azure",
+    ".asdf",
+    ".bun",
+    ".cargo",
+    ".gradle",
+    ".m2",
+    ".mypy_cache",
+    ".node_repl_history",
+    ".npm",
+    ".npmrc",
+    ".nvm",
+    ".ruff_cache",
+    ".rustup",
+    ".stack",
+    ".bundle",
+    ".condarc",
+    ".gemrc",
+    ".irbrc",
+    ".ipython",
+    ".jupyter",
+    ".matplotlib",
+    ".pip",
+    ".pyenv",
+    ".python-eggs",
+    ".python_history",
+    ".Rhistory",
+    ".rbenv",
+    ".Rprofile",
+    ".android",
+    ".ansible",
+    ".cmake",
+    ".docker",
+    ".kube",
+    ".minikube",
+    ".terraform.d",
+    ".terraformrc",
+    ".vagrant.d",
+    ".wine",
+    ".direnvrc",
+    ".emacs",
+    ".emacs.d",
+    ".vim",
+    ".viminfo",
+    ".vimrc",
+    ".curlrc",
+    ".wget-hsts",
+    ".wgetrc",
+    ".mysql_history",
+    ".pg_service.conf",
+    ".pgpass",
+    ".psql_history",
+    ".psqlrc",
+    ".rediscli_history",
+    ".sqlite_history",
+    ".sqliterc",
+    ".claude",
+    ".claude.json",
+    ".codex",
+    ".DS_Store",
+    ".Trash",
+    ".fonts",
+    ".gtkrc-2.0",
+    ".icons",
+    ".themes",
+    ".Xauthority",
+    ".xinitrc",
+    ".xprofile",
+    ".Xresources",
+    ".xsession"
+  ],
+  "toride_only": {
+    ".zlogout": {
+      "group": "shells",
+      "tool": "zsh",
+      "verdict": "Relocatable",
+      "fix": "ZDOTDIR=\"$XDG_CONFIG_HOME/zsh\"",
+      "note": "export it in `~/.zshenv` and create the directory first"
+    },
+    ".gitattributes": {
+      "group": "vcs-secrets",
+      "tool": "git",
+      "verdict": "Relocatable",
+      "fix": "move to $XDG_CONFIG_HOME/git/attributes",
+      "note": null
+    },
+    ".aws": {
+      "group": "vcs-secrets",
+      "tool": "AWS CLI",
+      "verdict": "Relocatable",
+      "fix": "AWS_CONFIG_FILE=\"$XDG_CONFIG_HOME/aws/config\"",
+      "note": "also set `AWS_SHARED_CREDENTIALS_FILE=\"$XDG_CONFIG_HOME/aws/credentials\"`"
+    },
+    ".gemrc": {
+      "group": "languages",
+      "tool": "RubyGems",
+      "verdict": "Relocatable",
+      "fix": "GEMRC=\"$XDG_CONFIG_HOME/gem/gemrc\"",
+      "note": null
+    },
+    ".terraformrc": {
+      "group": "cloud",
+      "tool": "Terraform",
+      "verdict": "Relocatable",
+      "fix": "TF_CLI_CONFIG_FILE=\"$XDG_CONFIG_HOME/terraform/terraformrc\"",
+      "note": null
+    },
+    ".direnvrc": {
+      "group": "editors",
+      "tool": "direnv",
+      "verdict": "Relocatable",
+      "fix": "move to $XDG_CONFIG_HOME/direnv/direnvrc",
+      "note": "direnv reads the XDG path first"
+    },
+    ".Trash": {
+      "group": "desktop",
+      "tool": "freedesktop",
+      "verdict": "Keep",
+      "fix": "the desktop trash; file managers hardcode it",
+      "note": null
+    }
+  },
+  "overrides": {
+    ".bash_history": {
+      "group": "shells",
+      "tool": "bash",
+      "verdict": "Relocatable",
+      "fix": "HISTFILE=\"$XDG_STATE_HOME/bash/history\"",
+      "note": "create the directory first"
+    },
+    ".bash_login": {
+      "group": "shells",
+      "tool": "bash",
+      "verdict": "Keep",
+      "fix": "bash's alternative login rc; the path is fixed",
+      "note": null
+    },
+    ".bash_logout": {
+      "group": "shells",
+      "tool": "bash",
+      "verdict": "Keep",
+      "fix": "bash reads it from this path when a login shell exits",
+      "note": null
+    },
+    ".bash_profile": {
+      "group": "shells",
+      "tool": "bash",
+      "verdict": "Keep",
+      "fix": "bash's login rc; the path is fixed",
+      "note": null
+    },
+    ".bashrc": {
+      "group": "shells",
+      "tool": "bash",
+      "verdict": "Keep",
+      "fix": "bash reads it for every interactive shell; the path is fixed",
+      "note": null
+    },
+    ".histfile": {
+      "group": "shells",
+      "tool": "zsh",
+      "verdict": "Relocatable",
+      "fix": "HISTFILE=\"$XDG_STATE_HOME/zsh/history\"",
+      "note": "create the directory first"
+    },
+    ".inputrc": {
+      "group": "shells",
+      "tool": "readline",
+      "verdict": "Relocatable",
+      "fix": "INPUTRC=\"$XDG_CONFIG_HOME/readline/inputrc\"",
+      "note": null
+    },
+    ".lesshst": {
+      "group": "shells",
+      "tool": "less",
+      "verdict": "Relocatable",
+      "fix": "LESSHISTFILE=\"$XDG_STATE_HOME/lesshst\"",
+      "note": "`LESSHISTFILE=-` turns history off instead"
+    },
+    ".lesskey": {
+      "group": "shells",
+      "tool": "less",
+      "verdict": "Relocatable",
+      "fix": "LESSKEY=\"$XDG_CONFIG_HOME/lesskey\"",
+      "note": null
+    },
+    ".mailcap": {
+      "group": "shells",
+      "tool": "mail clients",
+      "verdict": "Keep",
+      "fix": "read from this path by many clients; the path is fixed",
+      "note": null
+    },
+    ".mime.types": {
+      "group": "shells",
+      "tool": "mail clients",
+      "verdict": "Keep",
+      "fix": "read from this path by many programs; the path is fixed",
+      "note": null
+    },
+    ".oh-my-zsh": {
+      "group": "shells",
+      "tool": "zsh",
+      "verdict": "Relocatable",
+      "fix": "ZSH=\"$XDG_CONFIG_HOME/oh-my-zsh\"",
+      "note": "the directory you source `oh-my-zsh.sh` from"
+    },
+    ".p10k.zsh": {
+      "group": "shells",
+      "tool": "zsh",
+      "verdict": "Relocatable",
+      "fix": "ZDOTDIR=\"$XDG_CONFIG_HOME/zsh\"",
+      "note": "powerlevel10k loads it from `$ZDOTDIR`"
+    },
+    ".profile": {
+      "group": "shells",
+      "tool": "sh",
+      "verdict": "Keep",
+      "fix": "login shells and display managers read it from here",
+      "note": null
+    },
+    ".screenrc": {
+      "group": "shells",
+      "tool": "screen",
+      "verdict": "Relocatable",
+      "fix": "SCREENRC=\"$XDG_CONFIG_HOME/screen/screenrc\"",
+      "note": null
+    },
+    ".tmux.conf": {
+      "group": "shells",
+      "tool": "tmux",
+      "verdict": "Relocatable",
+      "fix": "move to $XDG_CONFIG_HOME/tmux/tmux.conf",
+      "note": "tmux 3.1 or later"
+    },
+    ".zcompdump*": {
+      "group": "shells",
+      "tool": "zsh",
+      "verdict": "Relocatable",
+      "fix": "compinit -d \"$XDG_CACHE_HOME/zsh/zcompdump\"",
+      "note": null
+    },
+    ".zshenv": {
+      "group": "shells",
+      "tool": "zsh",
+      "verdict": "Keep",
+      "fix": "the file that can set `ZDOTDIR`, so it has to stay",
+      "note": null
+    },
+    ".zhistory": {
+      "group": "shells",
+      "tool": "zsh",
+      "verdict": "Relocatable",
+      "fix": "HISTFILE=\"$XDG_STATE_HOME/zsh/history\"",
+      "note": "create the directory first"
+    },
+    ".zlogin": {
+      "group": "shells",
+      "tool": "zsh",
+      "verdict": "Relocatable",
+      "fix": "ZDOTDIR=\"$XDG_CONFIG_HOME/zsh\"",
+      "note": "export it in `~/.zshenv` and create the directory first"
+    },
+    ".zprofile": {
+      "group": "shells",
+      "tool": "zsh",
+      "verdict": "Relocatable",
+      "fix": "ZDOTDIR=\"$XDG_CONFIG_HOME/zsh\"",
+      "note": "export it in `~/.zshenv` and create the directory first"
+    },
+    ".zsh_history": {
+      "group": "shells",
+      "tool": "zsh",
+      "verdict": "Relocatable",
+      "fix": "HISTFILE=\"$XDG_STATE_HOME/zsh/history\"",
+      "note": "create the directory first"
+    },
+    ".zshrc": {
+      "group": "shells",
+      "tool": "zsh",
+      "verdict": "Relocatable",
+      "fix": "ZDOTDIR=\"$XDG_CONFIG_HOME/zsh\"",
+      "note": "export it in `~/.zshenv` and create the directory first"
+    },
+    ".git-credentials": {
+      "group": "vcs-secrets",
+      "tool": "git",
+      "verdict": "Relocatable",
+      "fix": "move to $XDG_CONFIG_HOME/git/credentials",
+      "note": null
+    },
+    ".gitignore": {
+      "group": "vcs-secrets",
+      "tool": "git",
+      "verdict": "Keep",
+      "fix": "the right place when `$HOME` is itself a repository; a global ignore list belongs at `$XDG_CONFIG_HOME/git/ignore`",
+      "note": null
+    },
+    ".gitk": {
+      "group": "vcs-secrets",
+      "tool": "git",
+      "verdict": "Relocatable",
+      "fix": "move to $XDG_CONFIG_HOME/git/gitk",
+      "note": null
+    },
+    ".gitconfig": {
+      "group": "vcs-secrets",
+      "tool": "git",
+      "verdict": "Relocatable",
+      "fix": "move to $XDG_CONFIG_HOME/git/config",
+      "note": null
+    },
+    ".gnupg": {
+      "group": "vcs-secrets",
+      "tool": "GnuPG",
+      "verdict": "Relocatable",
+      "fix": "GNUPGHOME=\"$XDG_DATA_HOME/gnupg\"",
+      "note": "systemd socket units are keyed to the path: check `gpgconf --list-dirs socketdir` after the move"
+    },
+    ".password-store": {
+      "group": "vcs-secrets",
+      "tool": "pass",
+      "verdict": "Relocatable",
+      "fix": "PASSWORD_STORE_DIR=\"$XDG_DATA_HOME/password-store\"",
+      "note": null
+    },
+    ".netrc": {
+      "group": "vcs-secrets",
+      "tool": "netrc",
+      "verdict": "Keep",
+      "fix": "ftp, curl, wget and friends read only this path",
+      "note": null
+    },
+    ".pki": {
+      "group": "vcs-secrets",
+      "tool": "NSS",
+      "verdict": "Keep",
+      "fix": "the user certificate database; the path is compiled in",
+      "note": null
+    },
+    ".ssh": {
+      "group": "vcs-secrets",
+      "tool": "OpenSSH",
+      "verdict": "Keep",
+      "fix": "assumed by every ssh client and daemon",
+      "note": null
+    },
+    ".azure": {
+      "group": "vcs-secrets",
+      "tool": "Azure CLI",
+      "verdict": "Relocatable",
+      "fix": "AZURE_CONFIG_DIR=\"$XDG_CONFIG_HOME/azure\"",
+      "note": null
+    },
+    ".asdf": {
+      "group": "toolchains",
+      "tool": "asdf",
+      "verdict": "Relocatable",
+      "fix": "ASDF_DATA_DIR=\"$XDG_DATA_HOME/asdf\"",
+      "note": "asdf 0.14 or later"
+    },
+    ".bun": {
+      "group": "toolchains",
+      "tool": "Bun",
+      "verdict": "Relocatable",
+      "fix": "BUN_INSTALL=\"$XDG_DATA_HOME/bun\"",
+      "note": "put `$BUN_INSTALL/bin` on `PATH`"
+    },
+    ".cargo": {
+      "group": "toolchains",
+      "tool": "Cargo",
+      "verdict": "Relocatable",
+      "fix": "CARGO_HOME=\"$XDG_DATA_HOME/cargo\"",
+      "note": "`registry/` is a cache you can delete; put `$CARGO_HOME/bin` on `PATH`"
+    },
+    ".gradle": {
+      "group": "toolchains",
+      "tool": "Gradle",
+      "verdict": "Relocatable",
+      "fix": "GRADLE_USER_HOME=\"$XDG_DATA_HOME/gradle\"",
+      "note": "`caches/` is safe to delete"
+    },
+    ".m2": {
+      "group": "toolchains",
+      "tool": "Maven",
+      "verdict": "Relocatable",
+      "fix": "MAVEN_ARGS=\"--settings $XDG_CONFIG_HOME/maven/settings.xml\"",
+      "note": "Maven 3.9 or later; `-Dmaven.repo.local` moves the repository"
+    },
+    ".mypy_cache": {
+      "group": "toolchains",
+      "tool": "mypy",
+      "verdict": "Relocatable",
+      "fix": "MYPY_CACHE_DIR=\"$XDG_CACHE_HOME/mypy\"",
+      "note": "a cache; safe to delete"
+    },
+    ".node_repl_history": {
+      "group": "toolchains",
+      "tool": "Node.js",
+      "verdict": "Relocatable",
+      "fix": "NODE_REPL_HISTORY=\"$XDG_DATA_HOME/node_repl_history\"",
+      "note": null
+    },
+    ".npm": {
+      "group": "toolchains",
+      "tool": "npm",
+      "verdict": "Relocatable",
+      "fix": "NPM_CONFIG_CACHE=\"$XDG_CACHE_HOME/npm\"",
+      "note": "holds the cache and logs; safe to delete"
+    },
+    ".npmrc": {
+      "group": "toolchains",
+      "tool": "npm",
+      "verdict": "Relocatable",
+      "fix": "NPM_CONFIG_USERCONFIG=\"$XDG_CONFIG_HOME/npm/npmrc\"",
+      "note": null
+    },
+    ".nvm": {
+      "group": "toolchains",
+      "tool": "nvm",
+      "verdict": "Relocatable",
+      "fix": "NVM_DIR=\"$XDG_DATA_HOME/nvm\"",
+      "note": "export it before sourcing `nvm.sh`"
+    },
+    ".ruff_cache": {
+      "group": "toolchains",
+      "tool": "Ruff",
+      "verdict": "Relocatable",
+      "fix": "RUFF_CACHE_DIR=\"$XDG_CACHE_HOME/ruff\"",
+      "note": "a cache; safe to delete"
+    },
+    ".rustup": {
+      "group": "toolchains",
+      "tool": "rustup",
+      "verdict": "Relocatable",
+      "fix": "RUSTUP_HOME=\"$XDG_DATA_HOME/rustup\"",
+      "note": "toolchains download again on first use after the move"
+    },
+    ".stack": {
+      "group": "toolchains",
+      "tool": "Stack",
+      "verdict": "Relocatable",
+      "fix": "STACK_ROOT=\"$XDG_DATA_HOME/stack\"",
+      "note": null
+    },
+    ".bundle": {
+      "group": "languages",
+      "tool": "Bundler",
+      "verdict": "Relocatable",
+      "fix": "BUNDLE_USER_CONFIG=\"$XDG_CONFIG_HOME/bundle/config\"",
+      "note": "also set `BUNDLE_USER_CACHE=\"$XDG_CACHE_HOME/bundle\"`"
+    },
+    ".condarc": {
+      "group": "languages",
+      "tool": "conda",
+      "verdict": "Relocatable",
+      "fix": "CONDARC=\"$XDG_CONFIG_HOME/conda/condarc\"",
+      "note": null
+    },
+    ".irbrc": {
+      "group": "languages",
+      "tool": "irb",
+      "verdict": "Relocatable",
+      "fix": "IRBRC=\"$XDG_CONFIG_HOME/irb/irbrc\"",
+      "note": null
+    },
+    ".ipython": {
+      "group": "languages",
+      "tool": "IPython",
+      "verdict": "Relocatable",
+      "fix": "IPYTHONDIR=\"$XDG_CONFIG_HOME/ipython\"",
+      "note": null
+    },
+    ".jupyter": {
+      "group": "languages",
+      "tool": "Jupyter",
+      "verdict": "Relocatable",
+      "fix": "JUPYTER_CONFIG_DIR=\"$XDG_CONFIG_HOME/jupyter\"",
+      "note": "`JUPYTER_DATA_DIR`, `JUPYTER_CACHE_DIR` and `JUPYTER_RUNTIME_DIR` move the rest"
+    },
+    ".matplotlib": {
+      "group": "languages",
+      "tool": "matplotlib",
+      "verdict": "Relocatable",
+      "fix": "MPLCONFIGDIR=\"$XDG_CONFIG_HOME/matplotlib\"",
+      "note": null
+    },
+    ".pip": {
+      "group": "languages",
+      "tool": "pip",
+      "verdict": "Relocatable",
+      "fix": "move pip.conf to $XDG_CONFIG_HOME/pip/pip.conf",
+      "note": "pip 6 or later"
+    },
+    ".pyenv": {
+      "group": "languages",
+      "tool": "pyenv",
+      "verdict": "Relocatable",
+      "fix": "PYENV_ROOT=\"$XDG_DATA_HOME/pyenv\"",
+      "note": null
+    },
+    ".python-eggs": {
+      "group": "languages",
+      "tool": "setuptools",
+      "verdict": "Relocatable",
+      "fix": "PYTHON_EGG_CACHE=\"$XDG_CACHE_HOME/python-eggs\"",
+      "note": null
+    },
+    ".python_history": {
+      "group": "languages",
+      "tool": "Python",
+      "verdict": "Relocatable",
+      "fix": "PYTHON_HISTORY=\"$XDG_STATE_HOME/python_history\"",
+      "note": "Python 3.13 or later; the directory must exist"
+    },
+    ".Rhistory": {
+      "group": "languages",
+      "tool": "R",
+      "verdict": "Relocatable",
+      "fix": "R_HISTFILE=\"$XDG_STATE_HOME/r/history\"",
+      "note": null
+    },
+    ".rbenv": {
+      "group": "languages",
+      "tool": "rbenv",
+      "verdict": "Relocatable",
+      "fix": "RBENV_ROOT=\"$XDG_DATA_HOME/rbenv\"",
+      "note": null
+    },
+    ".Rprofile": {
+      "group": "languages",
+      "tool": "R",
+      "verdict": "Relocatable",
+      "fix": "R_PROFILE_USER=\"$XDG_CONFIG_HOME/r/Rprofile\"",
+      "note": null
+    },
+    ".android": {
+      "group": "cloud",
+      "tool": "Android SDK",
+      "verdict": "Keep",
+      "fix": "adb writes its keys here",
+      "note": null
+    },
+    ".ansible": {
+      "group": "cloud",
+      "tool": "Ansible",
+      "verdict": "Relocatable",
+      "fix": "ANSIBLE_HOME=\"$XDG_CONFIG_HOME/ansible\"",
+      "note": "Ansible 2.14 or later"
+    },
+    ".cmake": {
+      "group": "cloud",
+      "tool": "CMake",
+      "verdict": "Keep",
+      "fix": "the user package registry; the path is compiled in",
+      "note": null
+    },
+    ".docker": {
+      "group": "cloud",
+      "tool": "Docker",
+      "verdict": "Relocatable",
+      "fix": "DOCKER_CONFIG=\"$XDG_CONFIG_HOME/docker\"",
+      "note": "holds registry logins: move it rather than recreating it"
+    },
+    ".kube": {
+      "group": "cloud",
+      "tool": "kubectl",
+      "verdict": "Relocatable",
+      "fix": "KUBECONFIG=\"$XDG_CONFIG_HOME/kube/config\"",
+      "note": "`KUBECACHEDIR` moves the cache"
+    },
+    ".minikube": {
+      "group": "cloud",
+      "tool": "minikube",
+      "verdict": "Relocatable",
+      "fix": "MINIKUBE_HOME=\"$XDG_DATA_HOME/minikube\"",
+      "note": null
+    },
+    ".terraform.d": {
+      "group": "cloud",
+      "tool": "Terraform",
+      "verdict": "Keep",
+      "fix": "the plugin directory; only the CLI config file moves (see `.terraformrc`)",
+      "note": null
+    },
+    ".vagrant.d": {
+      "group": "cloud",
+      "tool": "Vagrant",
+      "verdict": "Relocatable",
+      "fix": "VAGRANT_HOME=\"$XDG_DATA_HOME/vagrant\"",
+      "note": null
+    },
+    ".wine": {
+      "group": "cloud",
+      "tool": "Wine",
+      "verdict": "Relocatable",
+      "fix": "WINEPREFIX=\"$XDG_DATA_HOME/wineprefixes/default\"",
+      "note": "export it for every wine invocation"
+    },
+    ".emacs": {
+      "group": "editors",
+      "tool": "Emacs",
+      "verdict": "Relocatable",
+      "fix": "move to $XDG_CONFIG_HOME/emacs/init.el",
+      "note": "Emacs 27.1 or later; the legacy file wins while it exists"
+    },
+    ".emacs.d": {
+      "group": "editors",
+      "tool": "Emacs",
+      "verdict": "Relocatable",
+      "fix": "move to $XDG_CONFIG_HOME/emacs",
+      "note": "Emacs never creates the directory: make it before the move"
+    },
+    ".vim": {
+      "group": "editors",
+      "tool": "Vim",
+      "verdict": "Relocatable",
+      "fix": "set rtp^=$XDG_CONFIG_HOME/vim",
+      "note": "move the directory there and add the line to your vimrc"
+    },
+    ".viminfo": {
+      "group": "editors",
+      "tool": "Vim",
+      "verdict": "Relocatable",
+      "fix": "set viminfo+=n$XDG_STATE_HOME/vim/viminfo",
+      "note": "the directory must exist"
+    },
+    ".vimrc": {
+      "group": "editors",
+      "tool": "Vim",
+      "verdict": "Relocatable",
+      "fix": "move to $XDG_CONFIG_HOME/vim/vimrc",
+      "note": "`~/.vimrc` still wins while it exists"
+    },
+    ".curlrc": {
+      "group": "network",
+      "tool": "curl",
+      "verdict": "Relocatable",
+      "fix": "CURL_HOME=\"$XDG_CONFIG_HOME/curl\"",
+      "note": "curl 7.73.0 or later also reads `$XDG_CONFIG_HOME/.curlrc`"
+    },
+    ".wget-hsts": {
+      "group": "network",
+      "tool": "wget",
+      "verdict": "Relocatable",
+      "fix": "hsts-file = $XDG_STATE_HOME/wget-hsts",
+      "note": "a `wgetrc` line; write the absolute path, `wgetrc` cannot expand variables"
+    },
+    ".wgetrc": {
+      "group": "network",
+      "tool": "wget",
+      "verdict": "Relocatable",
+      "fix": "WGETRC=\"$XDG_CONFIG_HOME/wget/wgetrc\"",
+      "note": null
+    },
+    ".mysql_history": {
+      "group": "databases",
+      "tool": "MySQL",
+      "verdict": "Relocatable",
+      "fix": "MYSQL_HISTFILE=\"$XDG_STATE_HOME/mysql_history\"",
+      "note": null
+    },
+    ".pg_service.conf": {
+      "group": "databases",
+      "tool": "PostgreSQL",
+      "verdict": "Relocatable",
+      "fix": "PGSERVICEFILE=\"$XDG_CONFIG_HOME/pg/pg_service.conf\"",
+      "note": null
+    },
+    ".pgpass": {
+      "group": "databases",
+      "tool": "PostgreSQL",
+      "verdict": "Relocatable",
+      "fix": "PGPASSFILE=\"$XDG_CONFIG_HOME/pg/pgpass\"",
+      "note": null
+    },
+    ".psql_history": {
+      "group": "databases",
+      "tool": "PostgreSQL",
+      "verdict": "Relocatable",
+      "fix": "PSQL_HISTORY=\"$XDG_STATE_HOME/psql_history\"",
+      "note": null
+    },
+    ".psqlrc": {
+      "group": "databases",
+      "tool": "PostgreSQL",
+      "verdict": "Relocatable",
+      "fix": "PSQLRC=\"$XDG_CONFIG_HOME/psql/psqlrc\"",
+      "note": null
+    },
+    ".rediscli_history": {
+      "group": "databases",
+      "tool": "Redis",
+      "verdict": "Relocatable",
+      "fix": "REDISCLI_HISTFILE=\"$XDG_STATE_HOME/rediscli_history\"",
+      "note": null
+    },
+    ".sqlite_history": {
+      "group": "databases",
+      "tool": "SQLite",
+      "verdict": "Relocatable",
+      "fix": "SQLITE_HISTORY=\"$XDG_STATE_HOME/sqlite_history\"",
+      "note": null
+    },
+    ".sqliterc": {
+      "group": "databases",
+      "tool": "SQLite",
+      "verdict": "Relocatable",
+      "fix": "move to $XDG_CONFIG_HOME/sqlite3/sqliterc",
+      "note": "SQLite 3.44.0 or later"
+    },
+    ".claude": {
+      "group": "desktop",
+      "tool": "Claude Code",
+      "verdict": "Relocatable",
+      "fix": "CLAUDE_CONFIG_DIR=\"$XDG_CONFIG_HOME/claude\"",
+      "note": null
+    },
+    ".claude.json": {
+      "group": "desktop",
+      "tool": "Claude Code",
+      "verdict": "Relocatable",
+      "fix": "CLAUDE_CONFIG_DIR=\"$XDG_CONFIG_HOME/claude\"",
+      "note": null
+    },
+    ".codex": {
+      "group": "desktop",
+      "tool": "Codex",
+      "verdict": "Relocatable",
+      "fix": "CODEX_HOME=\"$XDG_CONFIG_HOME/codex\"",
+      "note": null
+    },
+    ".DS_Store": {
+      "group": "desktop",
+      "tool": "macOS",
+      "verdict": "Keep",
+      "fix": "Finder writes it in every folder it opens",
+      "note": null
+    },
+    ".fonts": {
+      "group": "desktop",
+      "tool": "fontconfig",
+      "verdict": "Relocatable",
+      "fix": "move to $XDG_DATA_HOME/fonts",
+      "note": "a legacy location"
+    },
+    ".gtkrc-2.0": {
+      "group": "desktop",
+      "tool": "GTK 2",
+      "verdict": "Relocatable",
+      "fix": "GTK2_RC_FILES=\"$XDG_CONFIG_HOME/gtk-2.0/gtkrc\"",
+      "note": null
+    },
+    ".icons": {
+      "group": "desktop",
+      "tool": "freedesktop",
+      "verdict": "Relocatable",
+      "fix": "move to $XDG_DATA_HOME/icons",
+      "note": null
+    },
+    ".themes": {
+      "group": "desktop",
+      "tool": "freedesktop",
+      "verdict": "Relocatable",
+      "fix": "move to $XDG_DATA_HOME/themes",
+      "note": null
+    },
+    ".Xauthority": {
+      "group": "desktop",
+      "tool": "X11",
+      "verdict": "Keep",
+      "fix": "display managers write it here",
+      "note": null
+    },
+    ".xinitrc": {
+      "group": "desktop",
+      "tool": "X11",
+      "verdict": "Keep",
+      "fix": "`startx` reads it from here",
+      "note": null
+    },
+    ".xprofile": {
+      "group": "desktop",
+      "tool": "X11",
+      "verdict": "Keep",
+      "fix": "display managers read it from here",
+      "note": null
+    },
+    ".Xresources": {
+      "group": "desktop",
+      "tool": "X11",
+      "verdict": "Keep",
+      "fix": "`xrdb` loads it from this path",
+      "note": null
+    },
+    ".xsession": {
+      "group": "desktop",
+      "tool": "X11",
+      "verdict": "Keep",
+      "fix": "display managers read it from here",
+      "note": null
+    }
+  },
+  "excluded_duplicates": {
+    ".mailcap": "conflicting movable flags upstream (alpine movable, others not); resolved by the curated toride Keep override for mail clients",
+    ".mime.types": "conflicting movable flags upstream (alpine movable, others not); resolved by the curated toride Keep override for mail clients",
+    ".mozilla": "conflicting movable flags upstream (Firefox movable from v147, GSConnect not); not included: profile migration is not a one-line move",
+    ".helm": "conflicting movable flags upstream (Helm movable, helm-synth not; different tools share the name); when included, resolved by the curated Helm override (HELM_DATA_HOME)",
+    ".lyrics": "conflicting movable flags upstream; not included",
+    ".thumbnails": "duplicate upstream entries agree on movable; not included",
+    ".screenrc": "duplicate upstream entries agree on movable; resolved by the curated toride override",
+    ".m2": "duplicate upstream entries agree on movable; resolved by the curated toride override",
+    ".compose-cache": "duplicate upstream entries agree on movable; not included",
+    ".XCompose": "duplicate upstream entries agree on movable; not included",
+    ".node-gyp": "duplicate upstream entries agree on movable; not included"
+  },
+  "multi_segment_policy": "exclude: toride rules name exactly one top-level dot-entry, so upstream entries whose path contains a further slash are never emitted (listed in excluded_multi_segment_paths for audit); .aws is the one curated collapse, as a top-level directory rule",
+  "excluded_multi_segment_paths": [
+    "$HOME/.FreeCAD/Gui",
+    "$HOME/.FreeCAD/Macro",
+    "$HOME/.FreeCAD/Mod",
+    "$HOME/.FreeCAD/system.cfg",
+    "$HOME/.FreeCAD/user.cfg",
+    "$HOME/.aptitude/config",
+    "$HOME/.aria2/aria2.conf",
+    "$HOME/.aria2/dht.dat",
+    "$HOME/.aws/cli",
+    "$HOME/.aws/config",
+    "$HOME/.aws/credentials",
+    "$HOME/.aws/sso",
+    "$HOME/.cassandra/cqlsh_history",
+    "$HOME/.cassandra/cqlshrc",
+    "$HOME/.cert/nm-openvpn",
+    "$HOME/.cinnamon/backgrounds/",
+    "$HOME/.cinnamon/configs/",
+    "$HOME/.cinnamon/glass.log",
+    "$HOME/.cinnamon/harvester.log",
+    "$HOME/.cinnamon/panel-launchers/",
+    "$HOME/.cinnamon/spices.cache/",
+    "$HOME/.conda/.condarc",
+    "$HOME/.conda/condarc",
+    "$HOME/.conda/condarc.d/",
+    "$HOME/.conda/environments.txt",
+    "$HOME/.docker/machine",
+    "$HOME/.eteks/sweethome3d",
+    "$HOME/.gem/gemrc",
+    "$HOME/.gem/irbrc",
+    "$HOME/.gitmoji/gitmojis.json",
+    "$HOME/.julia/juliaup",
+    "$HOME/.lbdb/lbdbrc",
+    "$HOME/.lbdb/rc",
+    "$HOME/.local/pipx",
+    "$HOME/.mcfly/history.db",
+    "$HOME/.mysql/workbench",
+    "$HOME/.nuget/packages",
+    "$HOME/.nv/GLCache",
+    "$HOME/.solargraph/cache/",
+    "$HOME/.texlive/texmf-config",
+    "$HOME/.texlive/texmf-var",
+    "$HOME/.todo/config",
+    "$HOME/.todo/done.txt",
+    "$HOME/.todo/report.txt",
+    "$HOME/.todo/todo.txt",
+    "$HOME/.visidata/",
+    "$HOME/.xmake/cache",
+    "$HOME/.xmake/packages",
+    "$HOME/Documents/Anki"
+  ]
+}
