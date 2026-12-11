@@ -18,7 +18,13 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Home directory audit (`home_audit`): a read-only listing of a home
   directory's dot-entries, each classified against a built-in table of
   relocation rules after [xdg-ninja](https://github.com/b3nj5m1n/xdg-ninja)
-  (MIT). Nothing is moved or written.
+  (MIT). The table now holds 127 rules (105 relocatable, 22 keep) and is
+  generated from a pinned xdg-ninja revision by
+  `dev/home_audit/generate_rules.py` (full MIT notice in the generated
+  region); the latest reviewed batch adds common developer and CLI tools
+  such as `.deno`, `.fnm`, `.volta`, `.lein`, `.helm`, `.colima`, `.boto`,
+  `.rclone.conf`, `.pylintrc`, `.screen` and `.mpv`. Nothing is moved or
+  written.
 
 ### Changed
 

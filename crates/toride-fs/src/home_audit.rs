@@ -140,6 +140,12 @@ pub static RULES: &[Rule] = &[
         "bash reads it for every interactive shell; the path is fixed",
     ),
     relocate(
+        ".byobu",
+        "byobu",
+        "move to $XDG_CONFIG_HOME/byobu",
+        Some("byobu 4.17 or later"),
+    ),
+    relocate(
         ".histfile",
         "zsh",
         "HISTFILE=\"$XDG_STATE_HOME/zsh/history\"",
@@ -185,10 +191,22 @@ pub static RULES: &[Rule] = &[
         "ZDOTDIR=\"$XDG_CONFIG_HOME/zsh\"",
         Some("powerlevel10k loads it from `$ZDOTDIR`"),
     ),
+    relocate(
+        ".parallel",
+        "parallel",
+        "PARALLEL_HOME=\"$XDG_CONFIG_HOME/parallel\"",
+        None,
+    ),
     keep(
         ".profile",
         "sh",
         "login shells and display managers read it from here",
+    ),
+    relocate(
+        ".screen",
+        "screen",
+        "SCREENDIR=\"$XDG_RUNTIME_DIR/screen\"",
+        Some("the directory must have 700 permissions"),
     ),
     relocate(
         ".screenrc",
@@ -333,10 +351,29 @@ pub static RULES: &[Rule] = &[
         Some("`registry/` is a cache you can delete; put `$CARGO_HOME/bin` on `PATH`"),
     ),
     relocate(
+        ".composer",
+        "Composer",
+        "move to $XDG_CONFIG_HOME/composer",
+        None,
+    ),
+    relocate(
+        ".deno",
+        "Deno",
+        "move to $XDG_CACHE_HOME/deno",
+        Some("set `XDG_CACHE_HOME` first; without it `~/.deno` is the fallback"),
+    ),
+    relocate(".fnm", "fnm", "FNM_DIR=\"$XDG_DATA_HOME/fnm\"", None),
+    relocate(
         ".gradle",
         "Gradle",
         "GRADLE_USER_HOME=\"$XDG_DATA_HOME/gradle\"",
         Some("`caches/` is safe to delete"),
+    ),
+    relocate(
+        ".lein",
+        "Leiningen",
+        "LEIN_HOME=\"$XDG_DATA_HOME/lein\"",
+        None,
     ),
     relocate(
         ".m2",
@@ -375,6 +412,12 @@ pub static RULES: &[Rule] = &[
         Some("export it before sourcing `nvm.sh`"),
     ),
     relocate(
+        ".omnisharp",
+        "OmniSharp",
+        "OMNISHARPHOME=\"$XDG_CONFIG_HOME/omnisharp\"",
+        None,
+    ),
+    relocate(
         ".ruff_cache",
         "Ruff",
         "RUFF_CACHE_DIR=\"$XDG_CACHE_HOME/ruff\"",
@@ -387,9 +430,27 @@ pub static RULES: &[Rule] = &[
         Some("toolchains download again on first use after the move"),
     ),
     relocate(
+        ".sdkman",
+        "SDKMAN!",
+        "SDKMAN_DIR=\"$XDG_DATA_HOME/sdkman\"",
+        None,
+    ),
+    relocate(
+        ".sonarlint",
+        "SonarLint",
+        "SONARLINT_USER_HOME=\"$XDG_DATA_HOME/sonarlint\"",
+        None,
+    ),
+    relocate(
         ".stack",
         "Stack",
         "STACK_ROOT=\"$XDG_DATA_HOME/stack\"",
+        None,
+    ),
+    relocate(
+        ".volta",
+        "Volta",
+        "VOLTA_HOME=\"$XDG_DATA_HOME/volta\"",
         None,
     ),
     // Python, Ruby and R.
@@ -441,11 +502,24 @@ pub static RULES: &[Rule] = &[
         "move pip.conf to $XDG_CONFIG_HOME/pip/pip.conf",
         Some("pip 6 or later"),
     ),
+    relocate(".pryrc", "pry", "move to $XDG_CONFIG_HOME/pry/pryrc", None),
     relocate(
         ".pyenv",
         "pyenv",
         "PYENV_ROOT=\"$XDG_DATA_HOME/pyenv\"",
         None,
+    ),
+    relocate(
+        ".pylint.d",
+        "pylint",
+        "move to $XDG_CACHE_HOME/pylint",
+        None,
+    ),
+    relocate(
+        ".pylintrc",
+        "pylint",
+        "move to $XDG_CONFIG_HOME/pylintrc",
+        Some("the old location wins while it exists"),
     ),
     relocate(
         ".python-eggs",
@@ -485,16 +559,29 @@ pub static RULES: &[Rule] = &[
         "ANSIBLE_HOME=\"$XDG_CONFIG_HOME/ansible\"",
         Some("Ansible 2.14 or later"),
     ),
+    relocate(
+        ".boto",
+        "boto",
+        "BOTO_CONFIG=\"$XDG_CONFIG_HOME/gcloud/boto\"",
+        Some("create the directory first"),
+    ),
     keep(
         ".cmake",
         "CMake",
         "the user package registry; the path is compiled in",
     ),
+    relocate(".colima", "colima", "move to $XDG_CONFIG_HOME/colima", None),
     relocate(
         ".docker",
         "Docker",
         "DOCKER_CONFIG=\"$XDG_CONFIG_HOME/docker\"",
         Some("holds registry logins: move it rather than recreating it"),
+    ),
+    relocate(
+        ".helm",
+        "Helm",
+        "HELM_DATA_HOME=\"$XDG_DATA_HOME/helm\"",
+        Some("`HELM_CONFIG_HOME` and `HELM_CACHE_HOME` move the rest"),
     ),
     relocate(
         ".kube",
@@ -506,6 +593,12 @@ pub static RULES: &[Rule] = &[
         ".minikube",
         "minikube",
         "MINIKUBE_HOME=\"$XDG_DATA_HOME/minikube\"",
+        None,
+    ),
+    relocate(
+        ".rclone.conf",
+        "rclone",
+        "move to $XDG_CONFIG_HOME/rclone/rclone.conf",
         None,
     ),
     keep(
@@ -576,6 +669,12 @@ pub static RULES: &[Rule] = &[
         Some("curl 7.73.0 or later also reads `$XDG_CONFIG_HOME/.curlrc`"),
     ),
     relocate(
+        ".elinks",
+        "elinks",
+        "ELINKS_CONFDIR=\"$XDG_CONFIG_HOME/elinks\"",
+        None,
+    ),
+    relocate(
         ".wget-hsts",
         "wget",
         "hsts-file = $XDG_STATE_HOME/wget-hsts",
@@ -587,6 +686,7 @@ pub static RULES: &[Rule] = &[
         "WGETRC=\"$XDG_CONFIG_HOME/wget/wgetrc\"",
         None,
     ),
+    relocate(".w3m", "w3m", "W3M_DIR=\"$XDG_DATA_HOME/w3m\"", None),
     // Databases and their shells.
     relocate(
         ".mysql_history",
@@ -666,6 +766,12 @@ pub static RULES: &[Rule] = &[
         "the desktop trash; file managers hardcode it",
     ),
     relocate(
+        ".ffmpeg",
+        "FFmpeg",
+        "FFMPEG_DATADIR=\"$XDG_CONFIG_HOME/ffmpeg\"",
+        None,
+    ),
+    relocate(
         ".fonts",
         "fontconfig",
         "move to $XDG_DATA_HOME/fonts",
@@ -683,6 +789,13 @@ pub static RULES: &[Rule] = &[
         "move to $XDG_DATA_HOME/icons",
         None,
     ),
+    relocate(
+        ".mplayer",
+        "mplayer",
+        "MPLAYER_HOME=\"$XDG_CONFIG_HOME/mplayer\"",
+        None,
+    ),
+    relocate(".mpv", "mpv", "move to $XDG_CONFIG_HOME/mpv", None),
     relocate(
         ".themes",
         "freedesktop",

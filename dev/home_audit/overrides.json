@@ -44,6 +44,7 @@
     ".bash_logout",
     ".bash_profile",
     ".bashrc",
+    ".byobu",
     ".histfile",
     ".inputrc",
     ".lesshst",
@@ -52,7 +53,9 @@
     ".mime.types",
     ".oh-my-zsh",
     ".p10k.zsh",
+    ".parallel",
     ".profile",
+    ".screen",
     ".screenrc",
     ".tmux.conf",
     ".zcompdump*",
@@ -78,16 +81,24 @@
     ".asdf",
     ".bun",
     ".cargo",
+    ".composer",
+    ".deno",
+    ".fnm",
     ".gradle",
+    ".lein",
     ".m2",
     ".mypy_cache",
     ".node_repl_history",
     ".npm",
     ".npmrc",
     ".nvm",
+    ".omnisharp",
     ".ruff_cache",
     ".rustup",
+    ".sdkman",
+    ".sonarlint",
     ".stack",
+    ".volta",
     ".bundle",
     ".condarc",
     ".gemrc",
@@ -96,7 +107,10 @@
     ".jupyter",
     ".matplotlib",
     ".pip",
+    ".pryrc",
     ".pyenv",
+    ".pylint.d",
+    ".pylintrc",
     ".python-eggs",
     ".python_history",
     ".Rhistory",
@@ -104,10 +118,14 @@
     ".Rprofile",
     ".android",
     ".ansible",
+    ".boto",
     ".cmake",
+    ".colima",
     ".docker",
+    ".helm",
     ".kube",
     ".minikube",
+    ".rclone.conf",
     ".terraform.d",
     ".terraformrc",
     ".vagrant.d",
@@ -119,8 +137,10 @@
     ".viminfo",
     ".vimrc",
     ".curlrc",
+    ".elinks",
     ".wget-hsts",
     ".wgetrc",
+    ".w3m",
     ".mysql_history",
     ".pg_service.conf",
     ".pgpass",
@@ -134,9 +154,12 @@
     ".codex",
     ".DS_Store",
     ".Trash",
+    ".ffmpeg",
     ".fonts",
     ".gtkrc-2.0",
     ".icons",
+    ".mplayer",
+    ".mpv",
     ".themes",
     ".Xauthority",
     ".xinitrc",
@@ -231,6 +254,13 @@
       "fix": "bash reads it for every interactive shell; the path is fixed",
       "note": null
     },
+    ".byobu": {
+      "group": "shells",
+      "tool": "byobu",
+      "verdict": "Relocatable",
+      "fix": "move to $XDG_CONFIG_HOME/byobu",
+      "note": "byobu 4.17 or later"
+    },
     ".histfile": {
       "group": "shells",
       "tool": "zsh",
@@ -287,12 +317,26 @@
       "fix": "ZDOTDIR=\"$XDG_CONFIG_HOME/zsh\"",
       "note": "powerlevel10k loads it from `$ZDOTDIR`"
     },
+    ".parallel": {
+      "group": "shells",
+      "tool": "parallel",
+      "verdict": "Relocatable",
+      "fix": "PARALLEL_HOME=\"$XDG_CONFIG_HOME/parallel\"",
+      "note": null
+    },
     ".profile": {
       "group": "shells",
       "tool": "sh",
       "verdict": "Keep",
       "fix": "login shells and display managers read it from here",
       "note": null
+    },
+    ".screen": {
+      "group": "shells",
+      "tool": "screen",
+      "verdict": "Relocatable",
+      "fix": "SCREENDIR=\"$XDG_RUNTIME_DIR/screen\"",
+      "note": "the directory must have 700 permissions"
     },
     ".screenrc": {
       "group": "shells",
@@ -448,12 +492,40 @@
       "fix": "CARGO_HOME=\"$XDG_DATA_HOME/cargo\"",
       "note": "`registry/` is a cache you can delete; put `$CARGO_HOME/bin` on `PATH`"
     },
+    ".composer": {
+      "group": "toolchains",
+      "tool": "Composer",
+      "verdict": "Relocatable",
+      "fix": "move to $XDG_CONFIG_HOME/composer",
+      "note": null
+    },
+    ".deno": {
+      "group": "toolchains",
+      "tool": "Deno",
+      "verdict": "Relocatable",
+      "fix": "move to $XDG_CACHE_HOME/deno",
+      "note": "set `XDG_CACHE_HOME` first; without it `~/.deno` is the fallback"
+    },
+    ".fnm": {
+      "group": "toolchains",
+      "tool": "fnm",
+      "verdict": "Relocatable",
+      "fix": "FNM_DIR=\"$XDG_DATA_HOME/fnm\"",
+      "note": null
+    },
     ".gradle": {
       "group": "toolchains",
       "tool": "Gradle",
       "verdict": "Relocatable",
       "fix": "GRADLE_USER_HOME=\"$XDG_DATA_HOME/gradle\"",
       "note": "`caches/` is safe to delete"
+    },
+    ".lein": {
+      "group": "toolchains",
+      "tool": "Leiningen",
+      "verdict": "Relocatable",
+      "fix": "LEIN_HOME=\"$XDG_DATA_HOME/lein\"",
+      "note": null
     },
     ".m2": {
       "group": "toolchains",
@@ -497,6 +569,13 @@
       "fix": "NVM_DIR=\"$XDG_DATA_HOME/nvm\"",
       "note": "export it before sourcing `nvm.sh`"
     },
+    ".omnisharp": {
+      "group": "toolchains",
+      "tool": "OmniSharp",
+      "verdict": "Relocatable",
+      "fix": "OMNISHARPHOME=\"$XDG_CONFIG_HOME/omnisharp\"",
+      "note": null
+    },
     ".ruff_cache": {
       "group": "toolchains",
       "tool": "Ruff",
@@ -511,11 +590,32 @@
       "fix": "RUSTUP_HOME=\"$XDG_DATA_HOME/rustup\"",
       "note": "toolchains download again on first use after the move"
     },
+    ".sdkman": {
+      "group": "toolchains",
+      "tool": "SDKMAN!",
+      "verdict": "Relocatable",
+      "fix": "SDKMAN_DIR=\"$XDG_DATA_HOME/sdkman\"",
+      "note": null
+    },
+    ".sonarlint": {
+      "group": "toolchains",
+      "tool": "SonarLint",
+      "verdict": "Relocatable",
+      "fix": "SONARLINT_USER_HOME=\"$XDG_DATA_HOME/sonarlint\"",
+      "note": null
+    },
     ".stack": {
       "group": "toolchains",
       "tool": "Stack",
       "verdict": "Relocatable",
       "fix": "STACK_ROOT=\"$XDG_DATA_HOME/stack\"",
+      "note": null
+    },
+    ".volta": {
+      "group": "toolchains",
+      "tool": "Volta",
+      "verdict": "Relocatable",
+      "fix": "VOLTA_HOME=\"$XDG_DATA_HOME/volta\"",
       "note": null
     },
     ".bundle": {
@@ -567,12 +667,33 @@
       "fix": "move pip.conf to $XDG_CONFIG_HOME/pip/pip.conf",
       "note": "pip 6 or later"
     },
+    ".pryrc": {
+      "group": "languages",
+      "tool": "pry",
+      "verdict": "Relocatable",
+      "fix": "move to $XDG_CONFIG_HOME/pry/pryrc",
+      "note": null
+    },
     ".pyenv": {
       "group": "languages",
       "tool": "pyenv",
       "verdict": "Relocatable",
       "fix": "PYENV_ROOT=\"$XDG_DATA_HOME/pyenv\"",
       "note": null
+    },
+    ".pylint.d": {
+      "group": "languages",
+      "tool": "pylint",
+      "verdict": "Relocatable",
+      "fix": "move to $XDG_CACHE_HOME/pylint",
+      "note": null
+    },
+    ".pylintrc": {
+      "group": "languages",
+      "tool": "pylint",
+      "verdict": "Relocatable",
+      "fix": "move to $XDG_CONFIG_HOME/pylintrc",
+      "note": "the old location wins while it exists"
     },
     ".python-eggs": {
       "group": "languages",
@@ -623,11 +744,25 @@
       "fix": "ANSIBLE_HOME=\"$XDG_CONFIG_HOME/ansible\"",
       "note": "Ansible 2.14 or later"
     },
+    ".boto": {
+      "group": "cloud",
+      "tool": "boto",
+      "verdict": "Relocatable",
+      "fix": "BOTO_CONFIG=\"$XDG_CONFIG_HOME/gcloud/boto\"",
+      "note": "create the directory first"
+    },
     ".cmake": {
       "group": "cloud",
       "tool": "CMake",
       "verdict": "Keep",
       "fix": "the user package registry; the path is compiled in",
+      "note": null
+    },
+    ".colima": {
+      "group": "cloud",
+      "tool": "colima",
+      "verdict": "Relocatable",
+      "fix": "move to $XDG_CONFIG_HOME/colima",
       "note": null
     },
     ".docker": {
@@ -636,6 +771,13 @@
       "verdict": "Relocatable",
       "fix": "DOCKER_CONFIG=\"$XDG_CONFIG_HOME/docker\"",
       "note": "holds registry logins: move it rather than recreating it"
+    },
+    ".helm": {
+      "group": "cloud",
+      "tool": "Helm",
+      "verdict": "Relocatable",
+      "fix": "HELM_DATA_HOME=\"$XDG_DATA_HOME/helm\"",
+      "note": "`HELM_CONFIG_HOME` and `HELM_CACHE_HOME` move the rest"
     },
     ".kube": {
       "group": "cloud",
@@ -649,6 +791,13 @@
       "tool": "minikube",
       "verdict": "Relocatable",
       "fix": "MINIKUBE_HOME=\"$XDG_DATA_HOME/minikube\"",
+      "note": null
+    },
+    ".rclone.conf": {
+      "group": "cloud",
+      "tool": "rclone",
+      "verdict": "Relocatable",
+      "fix": "move to $XDG_CONFIG_HOME/rclone/rclone.conf",
       "note": null
     },
     ".terraform.d": {
@@ -714,6 +863,13 @@
       "fix": "CURL_HOME=\"$XDG_CONFIG_HOME/curl\"",
       "note": "curl 7.73.0 or later also reads `$XDG_CONFIG_HOME/.curlrc`"
     },
+    ".elinks": {
+      "group": "network",
+      "tool": "elinks",
+      "verdict": "Relocatable",
+      "fix": "ELINKS_CONFDIR=\"$XDG_CONFIG_HOME/elinks\"",
+      "note": null
+    },
     ".wget-hsts": {
       "group": "network",
       "tool": "wget",
@@ -726,6 +882,13 @@
       "tool": "wget",
       "verdict": "Relocatable",
       "fix": "WGETRC=\"$XDG_CONFIG_HOME/wget/wgetrc\"",
+      "note": null
+    },
+    ".w3m": {
+      "group": "network",
+      "tool": "w3m",
+      "verdict": "Relocatable",
+      "fix": "W3M_DIR=\"$XDG_DATA_HOME/w3m\"",
       "note": null
     },
     ".mysql_history": {
@@ -812,6 +975,13 @@
       "fix": "Finder writes it in every folder it opens",
       "note": null
     },
+    ".ffmpeg": {
+      "group": "desktop",
+      "tool": "FFmpeg",
+      "verdict": "Relocatable",
+      "fix": "FFMPEG_DATADIR=\"$XDG_CONFIG_HOME/ffmpeg\"",
+      "note": null
+    },
     ".fonts": {
       "group": "desktop",
       "tool": "fontconfig",
@@ -831,6 +1001,20 @@
       "tool": "freedesktop",
       "verdict": "Relocatable",
       "fix": "move to $XDG_DATA_HOME/icons",
+      "note": null
+    },
+    ".mplayer": {
+      "group": "desktop",
+      "tool": "mplayer",
+      "verdict": "Relocatable",
+      "fix": "MPLAYER_HOME=\"$XDG_CONFIG_HOME/mplayer\"",
+      "note": null
+    },
+    ".mpv": {
+      "group": "desktop",
+      "tool": "mpv",
+      "verdict": "Relocatable",
+      "fix": "move to $XDG_CONFIG_HOME/mpv",
       "note": null
     },
     ".themes": {
