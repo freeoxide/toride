@@ -84,7 +84,8 @@ pub struct AboutApp {
     pub authors: String,
 }
 
-/// Runtime environment context gathered from `std::env` and the `dirs` crate.
+/// Runtime environment context gathered from `std::env` and toride-fs's XDG
+/// resolution.
 #[derive(Clone, Debug)]
 pub struct AboutRuntime {
     /// `$TERM` (e.g. `"xterm-256color"`).
@@ -101,9 +102,9 @@ pub struct AboutRuntime {
     pub home: String,
     /// `$PWD` / current working directory.
     pub cwd: String,
-    /// Per-user config directory via `dirs::config_dir`.
+    /// Per-user config directory (`toride_fs::xdg::config_dir`).
     pub config_dir: String,
-    /// Per-user data directory via `dirs::data_dir`.
+    /// Per-user data directory (`toride_fs::xdg::data_dir`).
     pub data_dir: String,
     /// Resolved toride log file path (same resolution as the Logs screen).
     pub log_path: String,

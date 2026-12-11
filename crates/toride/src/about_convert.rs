@@ -180,14 +180,15 @@ pub fn convert_app() -> AboutApp {
     }
 }
 
-/// Assemble the runtime environment block from `std::env` and the `dirs` crate.
+/// Assemble the runtime environment block from `std::env` and toride-fs's
+/// XDG resolution.
 ///
 /// Every var read degrades to `"(none)"` when unset (a missing `$TERM` is
 /// normal in some embedded contexts) so no row is ever blank. Config / data
-/// dirs degrade to `"(none)"` when `dirs` cannot resolve them (rare, but
-/// possible on platforms without a conventions-compliant home). The log path
-/// uses the SAME resolution as the Logs screen / `main.rs`: `$TORIDE_LOG_FILE`
-/// else the OS cache dir.
+/// dirs degrade to `"(none)"` when none resolves (rare, but possible on
+/// platforms without a conventions-compliant home). The log path uses the
+/// SAME resolution as the Logs screen / `main.rs`: `$TORIDE_LOG_FILE` else
+/// the cache dir.
 pub fn convert_runtime() -> AboutRuntime {
     AboutRuntime {
         term: env_or_none("TERM"),
@@ -203,16 +204,16 @@ pub fn convert_runtime() -> AboutRuntime {
             _ => std::env::current_dir()
                 .map_or_else(|_| "(none)".into(), |p| p.display().to_string()),
         },
-        config_dir: dirs::config_dir().map_or_else(
+        config_dir: toride_fs::xdg::config_dir().map_or_else(
             || {
-                tracing::warn!("about: dirs::config_dir() returned None");
+                tracing::warn!("about: the config directory did not resolve");
                 "(none)".into()
             },
             |p| p.display().to_string(),
         ),
-        data_dir: dirs::data_dir().map_or_else(
+        data_dir: toride_fs::xdg::data_dir().map_or_else(
             || {
-                tracing::warn!("about: dirs::data_dir() returned None");
+                tracing::warn!("about: the data directory did not resolve");
                 "(none)".into()
             },
             |p| p.display().to_string(),
@@ -255,14 +256,17 @@ fn env_or(primary: &str, fallback: &str) -> String {
     env_or_none(fallback)
 }
 
-/// Resolve the toride log file path. Mirrors `main.rs::log_file_path` exactly:
-/// `$TORIDE_LOG_FILE` overrides, else `dirs::cache_dir()/toride/toride.log`.
-/// Returns `None` only if neither the env var nor a cache dir is available.
-fn log_file_path() -> Option<std::path::PathBuf> {
+/// Resolve toride's log file path, the one resolution every consumer reads:
+/// `$TORIDE_LOG_FILE` overrides, else the cache directory's `toride/toride.log`.
+/// Returns `None` only if neither the env var nor a cache directory resolves.
+///
+/// The tracing appender in `main`, the About and Settings screens and the Logs
+/// sources all call this, so none of them can disagree about where the file is.
+pub fn log_file_path() -> Option<std::path::PathBuf> {
     if let Ok(p) = std::env::var("TORIDE_LOG_FILE") {
         return Some(std::path::PathBuf::from(p));
     }
-    dirs::cache_dir().map(|d| d.join("toride").join("toride.log"))
+    toride_fs::xdg::cache_dir().map(|d| d.join("toride").join("toride.log"))
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
