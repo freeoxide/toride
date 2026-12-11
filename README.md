@@ -11,7 +11,7 @@ The app-management layer is released on crates.io as six versioned 0.x crates (t
 | Crate | Role |
 |-------|------|
 | [`toride-runner`](https://crates.io/crates/toride-runner) | Command execution seam: sync `Runner`, policy knobs, `FakeRunner` |
-| [`toride-fs`](https://crates.io/crates/toride-fs) | Atomic writes, fd locking, path expansion, permission audits |
+| [`toride-fs`](https://crates.io/crates/toride-fs) | Atomic writes, fd locking, path expansion, XDG base directories, home directory audit, permission audits |
 | [`toride-registry`](https://crates.io/crates/toride-registry) | Homebrew/Flathub/AppStream/Repology normalized into one `App` model |
 | [`toride-installer`](https://crates.io/crates/toride-installer) | Verified direct-download pipeline: resolve, download, digest, extract, install |
 | [`toride-mise`](https://crates.io/crates/toride-mise) | Typed mise CLI integration |
@@ -36,6 +36,8 @@ The `toride` crate also builds a terminal dashboard (`cargo run -p toride`) over
 - **SSH** — the Security tab's SSH HARDENING panel toggles `sshd_config` directives (`PasswordAuthentication`, `PermitRootLogin`, `PubkeyAuthentication`, `X11Forwarding`, `AllowTcpForwarding`, `MaxAuthTries`) through typed setters; every save is validated with `sshd -t`, backed up, and refuses changes that would lock out the last auth method.
 
 Every destructive or privileged confirm defaults to cancel: a bare Enter never confirms.
+
+The home directory audit is read-only. The **Settings** section lists each dot-entry with the setting that moves it under an XDG base directory (after [xdg-ninja](https://github.com/b3nj5m1n/xdg-ninja)'s rules) or the reason it has to stay, and counts the entries no rule covers; nothing is moved. Toride honours `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and `XDG_STATE_HOME` when they are set to an absolute path, macOS included, and keeps its files under them; template `[[files]]` paths accept the same variables.
 
 Privilege contract: toride never prompts for or acquires elevation itself. ufw/systemctl/`sshd_config` writes run under `sudo -n` (keep the credential cached with `sudo -v`, or run as root); distro package installs additionally require a root process.
 
