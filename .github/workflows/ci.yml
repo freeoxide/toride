@@ -214,6 +214,10 @@ jobs:
         run: |
           cargo clippy -p toride-updates --all-targets --features config -- -D warnings
           cargo test -p toride-updates --all-targets --features config
+      - name: Lint and test toride-users with cli,config features
+        run: |
+          cargo clippy -p toride-users --all-targets --features cli,config -- -D warnings
+          cargo test -p toride-users --all-targets --features cli,config
 
   ufw-kit-features:
     name: ufw-kit feature gates
