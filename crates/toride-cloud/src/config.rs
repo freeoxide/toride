@@ -281,7 +281,7 @@ mod tests {
         aws_config(path.clone()).save().unwrap();
 
         let on_disk = std::fs::read_to_string(&path).unwrap();
-        assert!(!on_disk.trim().is_empty());
+        assert_ne!(on_disk.trim(), "");
         // Spot-check a couple of keys to confirm real serialization.
         assert!(on_disk.contains("\"provider\""));
         assert!(on_disk.contains("\"aws\""));

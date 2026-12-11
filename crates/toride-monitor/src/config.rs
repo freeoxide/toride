@@ -154,6 +154,7 @@ mod tests {
                 max_unique_destinations: 7,
                 max_bytes: 1024,
                 max_packets_per_second: 5,
+                max_unique_dest_ports_per_source: 100,
                 window: Duration::from_secs(99),
             },
             alert_targets: vec![
