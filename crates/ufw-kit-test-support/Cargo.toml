@@ -11,3 +11,6 @@ categories = ["development-tools"]
 
 [dependencies]
 ufw-kit = { path = "../ufw-kit", version = "0.2.0", features = ["client", "doctor", "app-profile", "framework", "service", "firewall-nft", "firewall-iptables"] }
+
+[lints]
+workspace = true
