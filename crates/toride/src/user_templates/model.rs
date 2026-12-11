@@ -118,7 +118,7 @@ pub struct UserTemplate {
 /// One `[[packages]]` step with its resolved install method.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TemplatePackage {
-    /// Package, crate, npm, or mise-tool name as the backend knows it.
+    /// Package, crate, npm/bun/pnpm, or mise-tool name as the backend knows it.
     pub name: String,
     /// Backend-native method, version pin included when declared.
     pub method: InstallMethod,
@@ -520,21 +520,12 @@ fn parse_package_method(pkg: &RawPackage, id: &str) -> Result<InstallMethod, Tem
     }
 
     match pkg.method.as_str() {
-        "brew" => {
+        "brew" | "cask" => {
             if pkg.version.is_some() {
                 return Err(version_rejected());
             }
             Ok(InstallMethod::Homebrew {
-                cask: false,
-                token: pkg.name.clone(),
-            })
-        }
-        "cask" => {
-            if pkg.version.is_some() {
-                return Err(version_rejected());
-            }
-            Ok(InstallMethod::Homebrew {
-                cask: true,
+                cask: pkg.method == "cask",
                 token: pkg.name.clone(),
             })
         }
@@ -555,6 +546,14 @@ fn parse_package_method(pkg: &RawPackage, id: &str) -> Result<InstallMethod, Tem
             })
         }
         "npm" => Ok(InstallMethod::Npm {
+            package: pkg.name.clone(),
+            version: pkg.version.clone(),
+        }),
+        "bun" => Ok(InstallMethod::Bun {
+            package: pkg.name.clone(),
+            version: pkg.version.clone(),
+        }),
+        "pnpm" => Ok(InstallMethod::Pnpm {
             package: pkg.name.clone(),
             version: pkg.version.clone(),
         }),
@@ -583,7 +582,7 @@ fn parse_package_method(pkg: &RawPackage, id: &str) -> Result<InstallMethod, Tem
             id,
             format!(
                 "unknown package method {other:?} (known: brew, cask, debian, \
-                 ubuntu, fedora, arch, alpine, npm, cargo, pipx, uv, mise, direct)"
+                 ubuntu, fedora, arch, alpine, npm, bun, pnpm, cargo, pipx, uv, mise, direct)"
             ),
         )),
     }
