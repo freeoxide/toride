@@ -107,10 +107,44 @@ pub fn format_duration(secs: u64) -> String {
     parts.join(" ")
 }
 
+/// Spell a path with `~` in place of the home directory, so it fits on one
+/// line. A path outside the home directory, or one seen while no home
+/// directory resolves, is spelled in full.
+pub fn abbreviate_home(path: &std::path::Path) -> String {
+    let Some(home) = dirs::home_dir() else {
+        return path.display().to_string();
+    };
+    match path.strip_prefix(&home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ui::theme::CHARM;
+
+    // ── abbreviate_home ────────────────────────────────────────────────────────
+
+    #[test]
+    fn abbreviate_home_replaces_the_home_directory_with_a_tilde() {
+        let home = dirs::home_dir().expect("home dir known in tests");
+        assert_eq!(abbreviate_home(&home), "~");
+        assert_eq!(
+            abbreviate_home(&home.join(".config").join("toride")),
+            "~/.config/toride"
+        );
+    }
+
+    #[test]
+    fn abbreviate_home_spells_a_path_outside_the_home_directory_in_full() {
+        assert_eq!(
+            abbreviate_home(std::path::Path::new("/etc/profile")),
+            "/etc/profile"
+        );
+    }
 
     // ── format_bytes ────────────────────────────────────────────────────────────
 

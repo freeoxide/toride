@@ -399,11 +399,11 @@ pub fn apply_setup_row(
                 if apply_hint_step(hint)? {
                     outcome
                         .hints_written
-                        .push(toride_fs::expand_tilde(hint.path));
+                        .push(toride_fs::expand_tilde(&hint.path));
                 } else {
                     outcome
                         .hints_skipped
-                        .push(toride_fs::expand_tilde(hint.path));
+                        .push(toride_fs::expand_tilde(&hint.path));
                 }
             }
             InstallAction::Manual { instructions } => {

@@ -736,7 +736,8 @@ fn setup_row_executes_hints_manual_and_firewall() {
             id: "test-hint",
             title: "Test hint",
             content: "wrapper = \"sccache\"\n",
-            path: Box::leak(hint_path.clone().into_boxed_str()),
+            path: hint_path.clone(),
+            shell: None,
             on_exists: crate::setup_bundles::OnExists::Skip,
         }),
         crate::setup_bundles::InstallAction::Manual {
