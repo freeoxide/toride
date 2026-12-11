@@ -1,7 +1,8 @@
 //! Shared filesystem utilities for the toride project.
 //!
 //! Provides atomic writes, file locking, path expansion, permission helpers,
-//! and optional-read utilities used across multiple toride crates.
+//! optional-read utilities, XDG base directory resolution, and a read-only
+//! home directory audit used across multiple toride crates.
 //!
 //! # High-level API
 //!
@@ -28,6 +29,10 @@
 //!   [`with_lock_timeout`]), optional reads ([`read_optional`],
 //!   [`read_optional_bytes`]), and path expansion ([`expand_tilde`],
 //!   [`expand_path`]) are cross-platform.
+//! - XDG base directory resolution ([`xdg`]) is cross-platform too: an
+//!   absolute `XDG_*` variable is honoured on every platform, and only the
+//!   fallback differs (see the module for the two layers).
+//! - The home directory audit ([`home_audit`]) is cross-platform.
 
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
@@ -47,9 +52,11 @@
 pub mod atomic;
 pub mod error;
 pub mod expand;
+pub mod home_audit;
 pub mod lock;
 pub mod permissions;
 pub mod read;
+pub mod xdg;
 
 pub use atomic::{
     atomic_write, atomic_write_bytes, atomic_write_bytes_with_perms, atomic_write_with_perms,

@@ -4,6 +4,27 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- XDG base directory resolution (`xdg::config_dir`, `xdg::data_dir`,
+  `xdg::cache_dir`, `xdg::state_dir`). An `XDG_*` variable set to an
+  absolute path is honoured on every platform, so setting
+  `XDG_CONFIG_HOME` now redirects toride on macOS too, where the `dirs`
+  crate alone ignores it. `xdg::xdg_config_home` and friends resolve the
+  same variables to the specification's defaults instead of the platform
+  convention.
+- Home directory audit (`home_audit`): a read-only listing of a home
+  directory's dot-entries, each classified against a built-in table of
+  relocation rules after [xdg-ninja](https://github.com/b3nj5m1n/xdg-ninja)
+  (MIT). Nothing is moved or written.
+
+### Changed
+
+- `expand_path` now also expands `${HOME}` and the four `$XDG_*` variables
+  (brace forms included). Other variables still pass through untouched.
+
 ## [0.2.0] - 2026-10-12
 
 No crate changes; the version advances with the workspace's lockstep
