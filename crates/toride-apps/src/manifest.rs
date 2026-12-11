@@ -22,10 +22,10 @@
 //!
 //! ## Storage
 //!
-//! A JSON document at a [`dirs`]-resolved path:
-//! [`InstallManifest::default_path`] is `dirs::data_dir()`
-//! (`$XDG_DATA_HOME` or `~/.local/share` on Linux,
-//! `~/Library/Application Support` on macOS) joined with
+//! A JSON document at an XDG-resolved path:
+//! [`InstallManifest::default_path`] is `toride_fs::xdg::data_dir()`
+//! (`$XDG_DATA_HOME` or `~/.local/share` on Linux, `~/Library/Application
+//! Support` on macOS when the variable is unset) joined with
 //! `toride/apps-manifest.json`. The path is injectable
 //! ([`InstallManifest::at`]) so every operation is testable offline; a
 //! host with no resolvable data directory (or a non-UTF-8 one: paths are
@@ -398,15 +398,16 @@ impl InstallManifest {
     }
 
     /// The manifest's default location:
-    /// `dirs::data_dir()`/`toride`/`apps-manifest.json` (`None` when no
-    /// data directory resolves, or it is not valid UTF-8).
+    /// `toride_fs::xdg::data_dir()`/`toride`/`apps-manifest.json` (`None`
+    /// when no data directory resolves, or it is not valid UTF-8).
     ///
-    /// `dirs::data_dir()` resolves `$XDG_DATA_HOME` else `~/.local/share`
-    /// on Linux, `~/Library/Application Support` on macOS: the correct
-    /// per-platform state location for a durable, user-scoped record.
+    /// The data directory is `$XDG_DATA_HOME` when it is set to an absolute
+    /// path, else `~/.local/share` on Linux and `~/Library/Application
+    /// Support` on macOS: the correct per-platform state location for a
+    /// durable, user-scoped record.
     #[must_use]
     pub fn default_path() -> Option<Utf8PathBuf> {
-        dirs::data_dir()
+        toride_fs::xdg::data_dir()
             .and_then(|base| Utf8PathBuf::from_path_buf(base).ok())
             .map(|base| base.join(MANIFEST_DIR).join(MANIFEST_FILE))
     }

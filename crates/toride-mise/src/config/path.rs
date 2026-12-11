@@ -38,9 +38,11 @@ impl Mise {
 
     /// Compute the fallback config path using the XDG convention.
     ///
-    /// Returns `~/.config/mise/config.toml`.
+    /// Returns `~/.config/mise/config.toml`. mise reads that location on
+    /// every platform, macOS included, so the fallback follows the
+    /// specification's default rather than the platform's config directory.
     fn fallback_config_path() -> MiseResult<Utf8PathBuf> {
-        dirs::config_dir()
+        toride_fs::xdg::xdg_config_home()
             .map(|mut p| {
                 p.push("mise");
                 p.push("config.toml");

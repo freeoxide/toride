@@ -1036,7 +1036,7 @@ fn write_body_via_part(
 
 #[cfg(feature = "http")]
 fn default_cache_dir() -> Option<camino::Utf8PathBuf> {
-    dirs::cache_dir().and_then(|dir| camino::Utf8PathBuf::from_path_buf(dir).ok())
+    toride_fs::xdg::cache_dir().and_then(|dir| camino::Utf8PathBuf::from_path_buf(dir).ok())
 }
 
 #[cfg(feature = "http")]

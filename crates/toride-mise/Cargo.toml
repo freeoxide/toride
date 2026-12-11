@@ -33,6 +33,11 @@ toride-runner = { path = "../toride-runner", version = "0.2.0", features = ["tok
 # (lzma-sys): the C build scripts that keep toride-mise on CI's portable
 # macOS/Windows lists.
 toride-installer = { path = "../toride-installer", version = "0.2.0", default-features = false }
+# XDG base directory resolution for the config-path fallback: mise reads
+# `~/.config/mise` on every platform, so the fallback follows the
+# specification (`xdg::xdg_config_home`) rather than the `dirs` crate's
+# macOS convention.
+toride-fs = { path = "../toride-fs", version = "0.2.0" }
 thiserror = { workspace = true }
 camino = { workspace = true }
 fs-err = { workspace = true }

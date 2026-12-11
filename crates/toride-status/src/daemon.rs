@@ -75,7 +75,8 @@ impl DaemonStatus {
     ///
     /// Default PID file: `/var/run/toride.pid`
     /// Default socket path: `/tmp/toride.sock`
-    /// Default restart count file: `~/.local/share/toride/restart_count`
+    /// Default restart count file: `toride/restart_count` under the
+    /// platform data directory, `/tmp` when none resolves
     ///
     /// # Examples
     ///
@@ -154,7 +155,7 @@ fn default_socket_path() -> PathBuf {
 
 /// Default restart count file path.
 fn default_restart_count_path() -> PathBuf {
-    dirs::data_dir()
+    toride_fs::xdg::data_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("toride")
         .join("restart_count")

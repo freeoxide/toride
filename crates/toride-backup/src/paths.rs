@@ -42,19 +42,19 @@ impl BackupPaths {
     /// Returns [`Error::ConfigParse`](crate::Error::ConfigParse) if the
     /// system config, data, or cache directory cannot be determined.
     pub fn resolve() -> crate::Result<Self> {
-        let config_dir = dirs::config_dir()
+        let config_dir = toride_fs::xdg::config_dir()
             .ok_or_else(|| {
                 crate::Error::ConfigParse("Cannot determine XDG config directory".into())
             })?
             .join("toride")
             .join("backup");
 
-        let data_dir = dirs::data_dir()
+        let data_dir = toride_fs::xdg::data_dir()
             .ok_or_else(|| crate::Error::ConfigParse("Cannot determine XDG data directory".into()))?
             .join("toride")
             .join("backup");
 
-        let cache_dir = dirs::cache_dir()
+        let cache_dir = toride_fs::xdg::cache_dir()
             .ok_or_else(|| {
                 crate::Error::ConfigParse("Cannot determine XDG cache directory".into())
             })?

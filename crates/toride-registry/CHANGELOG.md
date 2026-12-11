@@ -4,6 +4,16 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- With the `http` feature, the Homebrew catalog-index cache resolves its
+  cache directory through `toride_fs::xdg::cache_dir`: an `XDG_CACHE_HOME`
+  set to an absolute path is now honoured on macOS too. Linux behaviour is
+  unchanged. The `http` feature now depends on `toride-fs` instead of
+  `dirs`.
+
 ## [0.2.0] - 2026-10-12
 
 ### Added

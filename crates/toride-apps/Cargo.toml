@@ -42,6 +42,9 @@ camino = { workspace = true }
 # Host home/data dir resolution for backend detection (A2+); declared now so
 # the A1 dep surface is stable for the backend rounds.
 dirs = { workspace = true }
+# Where toride keeps its own files (`InstallManifest::default_path`): the
+# `XDG_*` variables when set, else the platform convention.
+toride-fs = { path = "../toride-fs", version = "0.2.0" }
 # All external command execution flows through the workspace's shared
 # `Runner` seam (cf. toride-mise's builder injection pattern): sync
 # `duct-runner` by default, a `FakeRunner` in tests. The dep/dev-dep split
