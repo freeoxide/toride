@@ -9,9 +9,9 @@ manifest.
   manager argv from a registry `App` plus a host `Target`: no I/O,
   fixture-testable.
 - The `Backend` trait with executed implementations for Homebrew,
-  Flatpak, snap, distro managers (apt, dnf, pacman, apk), npm, cargo,
-  pipx, uv, mise-delegated tools, and direct downloads: install,
-  uninstall, update, status, and version queries. Pinning is
+  Flatpak, snap, distro managers (apt, dnf, pacman, apk), npm, bun,
+  pnpm, cargo, pipx, uv, mise-delegated tools, and direct downloads:
+  install, uninstall, update, status, and version queries. Pinning is
   Homebrew-only; the trait default refuses it for every other backend.
   Snap has no registry `InstallMethod` routing to it yet: its
   install/remove/refresh plans are built at the operation seam, and
