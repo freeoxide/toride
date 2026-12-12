@@ -92,6 +92,8 @@ pub fn state_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_env::EnvGuard;
+    use std::ffi::OsStr;
 
     /// A path under the working directory: absolute on every platform, which
     /// a bare `/name` is not on Windows.
@@ -138,6 +140,7 @@ mod tests {
 
     #[test]
     fn spec_defaults_sit_under_the_home_directory() {
+        let _env = EnvGuard::new(&[]);
         let Some(home) = dirs::home_dir() else {
             return;
         };
@@ -156,6 +159,7 @@ mod tests {
 
     #[test]
     fn platform_dirs_only_differ_from_dirs_when_a_variable_is_set() {
+        let _env = EnvGuard::new(&[]);
         for (variable, resolved, platform) in [
             (CONFIG, config_dir(), dirs::config_dir()),
             (DATA, data_dir(), dirs::data_dir()),
@@ -166,6 +170,116 @@ mod tests {
                 Some(set) => assert_eq!(resolved, Some(PathBuf::from(set))),
                 None => assert_eq!(resolved, platform),
             }
+        }
+    }
+    #[test]
+    fn xdg_spec_layers_read_exact_env_var_and_ignore_empty_or_relative() {
+        // Non-tautological wiring: expectations are the literal absolute
+        // paths set below (and literal home-based defaults), never values
+        // re-derived from the environment under test.
+        let env = EnvGuard::new(&[CONFIG, DATA, CACHE, STATE, "HOME"]);
+        let home = absolute("spec-home");
+        env.set("HOME", Some(OsStr::new(&home)));
+        for (variable, resolved, tail) in [
+            (
+                CONFIG,
+                xdg_config_home as fn() -> Option<PathBuf>,
+                ".config",
+            ),
+            (
+                DATA,
+                xdg_data_home as fn() -> Option<PathBuf>,
+                ".local/share",
+            ),
+            (CACHE, xdg_cache_home as fn() -> Option<PathBuf>, ".cache"),
+            (
+                STATE,
+                xdg_state_home as fn() -> Option<PathBuf>,
+                ".local/state",
+            ),
+        ] {
+            let expected_default = dirs::home_dir()
+                .expect("home resolves with HOME set")
+                .join(tail);
+            let target = absolute(&format!("{variable}-target"));
+
+            env.set(variable, Some(OsStr::new(&target)));
+            assert_eq!(
+                resolved(),
+                Some(PathBuf::from(&target)),
+                "{variable} absolute"
+            );
+
+            env.set(variable, Some(OsStr::new("")));
+            assert_eq!(
+                resolved(),
+                Some(expected_default.clone()),
+                "{variable} empty ignored"
+            );
+
+            env.set(variable, Some(OsStr::new("relative/path")));
+            assert_eq!(
+                resolved(),
+                Some(expected_default.clone()),
+                "{variable} relative ignored"
+            );
+
+            env.set(variable, None);
+            assert_eq!(
+                resolved(),
+                Some(expected_default),
+                "{variable} unset default"
+            );
+
+            // Reset for the next variable so only its own var is set.
+            env.set(variable, None);
+        }
+    }
+
+    #[test]
+    fn xdg_platform_layers_read_exact_env_var_and_ignore_empty_or_relative() {
+        let env = EnvGuard::new(&[CONFIG, DATA, CACHE, STATE, "HOME"]);
+        let home = absolute("platform-home");
+        env.set("HOME", Some(OsStr::new(&home)));
+        for (variable, resolved, platform) in [
+            (
+                CONFIG,
+                config_dir as fn() -> Option<PathBuf>,
+                dirs::config_dir as fn() -> Option<PathBuf>,
+            ),
+            (
+                DATA,
+                data_dir as fn() -> Option<PathBuf>,
+                dirs::data_dir as fn() -> Option<PathBuf>,
+            ),
+            (
+                CACHE,
+                cache_dir as fn() -> Option<PathBuf>,
+                dirs::cache_dir as fn() -> Option<PathBuf>,
+            ),
+            (
+                STATE,
+                state_dir as fn() -> Option<PathBuf>,
+                dirs::state_dir as fn() -> Option<PathBuf>,
+            ),
+        ] {
+            let target = absolute(&format!("{variable}-platform-target"));
+
+            env.set(variable, Some(OsStr::new(&target)));
+            assert_eq!(
+                resolved(),
+                Some(PathBuf::from(&target)),
+                "{variable} absolute"
+            );
+
+            env.set(variable, Some(OsStr::new("")));
+            assert_eq!(resolved(), platform(), "{variable} empty falls back");
+
+            env.set(variable, Some(OsStr::new("relative/path")));
+            assert_eq!(resolved(), platform(), "{variable} relative falls back");
+
+            env.set(variable, None);
+            assert_eq!(resolved(), platform(), "{variable} unset falls back");
         }
     }
 }

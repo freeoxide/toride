@@ -21,7 +21,7 @@ use super::model::{
     ServiceState, TemplateError, TemplatePackage, UserTemplate, cf_preset_wipe_prefixes,
     package_app, template_wipe_prefix, write_file_step,
 };
-use crate::setup_bundles::{ConfigHint, InstallAction, registry_app};
+use crate::setup_bundles::{ConfigHint, HintResult, InstallAction, registry_app};
 use crate::ssh_data::{SshdSetting, apply_sshd_setting, guard_sshd_auth_lockout};
 
 /// Injected execution seams: the real constructors live in
@@ -267,7 +267,10 @@ pub fn apply_template(
     paths: &ExecPaths,
 ) -> Result<ApplyOutcome, TemplateError> {
     let mut outcome = ApplyOutcome::default();
-    let mut state = TemplateApplyState {
+    // Re-applying an already-applied template must not wipe the rollback
+    // record: packages that now report `Present` were installed by the
+    // earlier apply, and their names stay recorded for rollback.
+    let mut state = load_prior_state(paths, &template.id).unwrap_or(TemplateApplyState {
         template_id: template.id.clone(),
         applied_at: unix_now(),
         rule_comments: Vec::new(),
@@ -278,17 +281,21 @@ pub fn apply_template(
         services_deployed: Vec::new(),
         services_enabled: Vec::new(),
         services_started: Vec::new(),
-    };
+    });
+    state.template_id.clone_from(&template.id);
+    state.applied_at = unix_now();
 
     if !template.packages.is_empty() {
         let mut apps = deps.apps()?;
         for package in &template.packages {
             match install_package(package, &mut apps) {
                 PackageResult::Installed(line) => {
-                    state.packages_installed.push(package.name.clone());
-                    state
-                        .packages_installed_ids
-                        .push(TorideId::slugify(&package.name).as_str().to_owned());
+                    if !state.packages_installed.contains(&package.name) {
+                        state.packages_installed.push(package.name.clone());
+                        state
+                            .packages_installed_ids
+                            .push(TorideId::slugify(&package.name).as_str().to_owned());
+                    }
                     outcome.packages_installed.push(line);
                 }
                 PackageResult::Present(line) => outcome.packages_present.push(line),
@@ -313,14 +320,14 @@ pub fn apply_template(
         )?;
     }
 
-    for step in &template.sshd {
-        sshd_edit_blocking(*step).map_err(|e| {
-            TemplateError::Exec(template.id.clone(), Box::new(TemplateError::Sshd(e)))
-        })?;
-        let description = step.description();
-        state.sshd_applied.push(description.clone());
-        outcome.sshd_actions.push(description);
-    }
+    apply_sshd_steps(
+        &template.sshd,
+        &template.id,
+        &mut state,
+        &mut outcome,
+        paths,
+        sshd_edit_blocking,
+    )?;
 
     for file in &template.files {
         let written = write_file_step(&file.path, &file.content)?;
@@ -338,7 +345,7 @@ pub fn apply_template(
                 manager
                     .deploy_unit(&svc.name, contents)
                     .map_err(TemplateError::from)?;
-                state.services_deployed.push(svc.name.clone());
+                push_unique(&mut state.services_deployed, svc.name.clone());
                 outcome
                     .service_actions
                     .push(format!("deployed {} (reload, enable, start)", svc.name));
@@ -354,6 +361,40 @@ pub fn apply_template(
     persist_state(&state, paths)?;
     outcome.state = Some(state);
     Ok(outcome)
+}
+
+/// Push `item` unless the list already holds it: re-applies re-record the
+/// same rule comments, units, and directives, and duplicates would make
+/// a rollback delete or undo the same entry twice.
+fn push_unique(list: &mut Vec<String>, item: String) {
+    if !list.contains(&item) {
+        list.push(item);
+    }
+}
+
+/// Apply `[[sshd]]` steps in order through the injectable `edit` seam,
+/// persisting the apply state after EACH successful edit: a failure on a
+/// later step must not lose the earlier `sshd_config` writes from the
+/// rollback record. Production passes [`sshd_edit_blocking`]; tests drive
+/// a fake editor.
+pub(crate) fn apply_sshd_steps(
+    steps: &[SshdSetting],
+    template_id: &str,
+    state: &mut TemplateApplyState,
+    outcome: &mut ApplyOutcome,
+    paths: &ExecPaths,
+    mut edit: impl FnMut(SshdSetting) -> Result<(), toride_ssh::Error>,
+) -> Result<(), TemplateError> {
+    for step in steps {
+        edit(*step).map_err(|e| {
+            TemplateError::Exec(template_id.to_string(), Box::new(TemplateError::Sshd(e)))
+        })?;
+        let description = step.description();
+        push_unique(&mut state.sshd_applied, description.clone());
+        outcome.sshd_actions.push(description);
+        persist_state(state, paths)?;
+    }
+    Ok(())
 }
 
 /// Apply one curated setup row: installs through the facade, hints through
@@ -395,17 +436,15 @@ pub fn apply_setup_row(
     for (idx, action) in actions.iter().enumerate() {
         match action {
             InstallAction::Install(_) => {}
-            InstallAction::Hint(hint) => {
-                if apply_hint_step(hint)? {
-                    outcome
-                        .hints_written
-                        .push(toride_fs::expand_tilde(&hint.path));
-                } else {
-                    outcome
-                        .hints_skipped
-                        .push(toride_fs::expand_tilde(&hint.path));
+            InstallAction::Hint(hint) => match apply_hint_step(hint) {
+                Ok(HintResult::Written { path }) => outcome.hints_written.push(path),
+                Ok(HintResult::SkippedExisting { path }) => {
+                    outcome.hints_skipped.push(path);
                 }
-            }
+                Err(error) => outcome
+                    .failed
+                    .push(format!("hint {} ({}): {error}", hint.id, hint.path)),
+            },
             InstallAction::Manual { instructions } => {
                 outcome.manual.push((*instructions).to_string());
             }
@@ -522,11 +561,8 @@ fn install_app(app: &toride_registry::App, name: &str, apps: &mut AppsBlocking) 
     }
 }
 
-fn apply_hint_step(hint: &ConfigHint) -> Result<bool, TemplateError> {
-    Ok(matches!(
-        crate::setup_bundles::apply_hint(hint).map_err(TemplateError::from)?,
-        crate::setup_bundles::HintResult::Written { .. }
-    ))
+fn apply_hint_step(hint: &ConfigHint) -> Result<HintResult, TemplateError> {
+    crate::setup_bundles::apply_hint(hint).map_err(TemplateError::from)
 }
 
 /// Backup the ufw config, wipe the managed comment prefixes, then ensure
@@ -610,7 +646,7 @@ fn apply_firewall(
                     state.backup_dir = Some(dir.display().to_string());
                 }
                 FirewallProgress::Ensured(comment) => {
-                    state.rule_comments.push(comment.to_string());
+                    push_unique(&mut state.rule_comments, comment.to_string());
                 }
             }
             persist_state(state, paths)
@@ -637,7 +673,7 @@ fn apply_service_state(
     match svc.state {
         ServiceState::Enabled => {
             manager.enable(name).map_err(TemplateError::from)?;
-            state.services_enabled.push(name.to_string());
+            push_unique(&mut state.services_enabled, name.to_string());
             outcome.service_actions.push(format!("enabled {name}"));
         }
         ServiceState::Disabled => {
@@ -646,7 +682,7 @@ fn apply_service_state(
         }
         ServiceState::Started => {
             manager.start(name).map_err(TemplateError::from)?;
-            state.services_started.push(name.to_string());
+            push_unique(&mut state.services_started, name.to_string());
             outcome.service_actions.push(format!("started {name}"));
         }
         ServiceState::Stopped => {
@@ -668,12 +704,24 @@ fn persist_state(state: &TemplateApplyState, paths: &ExecPaths) -> Result<(), Te
         .map_err(TemplateError::from)
 }
 
+/// The apply record a previous apply persisted for `template_id`, when
+/// one exists and parses: a re-apply starts from it so recorded packages,
+/// rules, units, and sshd notes survive (`Present` packages would
+/// otherwise rewrite `packages_installed` to empty). An unreadable or
+/// corrupt record is treated as no prior apply.
+fn load_prior_state(paths: &ExecPaths, template_id: &str) -> Option<TemplateApplyState> {
+    let body = std::fs::read_to_string(state_path(paths, template_id)).ok()?;
+    serde_json::from_str(&body).ok()
+}
+
 fn state_path(paths: &ExecPaths, template_id: &str) -> PathBuf {
     paths.state_dir.join(format!("{template_id}.json"))
 }
 
 /// Roll back a previously applied template: delete its firewall comments,
 /// undo enabled/started/deployed services, and remove the apply record.
+/// When a service or package undo fails the record is instead rewritten
+/// with only the remaining work, so a retry replays just the failures.
 /// Packages stay installed and `sshd_config` edits stay in place; the record
 /// names both instead. With [`RollbackOptions::uninstall_packages`] the
 /// recorded packages are additionally uninstalled through the facade —
@@ -721,21 +769,84 @@ pub fn rollback_template(
     }
 
     let manager = deps.service_manager();
+    let mut failed_deployed = std::collections::HashSet::new();
+    let mut failed_enabled = std::collections::HashSet::new();
+    let mut failed_started = std::collections::HashSet::new();
     for unit in &state.services_deployed {
-        undo_service(&manager, unit, true, true, &mut outcome);
+        undo_service(
+            &manager,
+            unit,
+            true,
+            true,
+            &mut outcome,
+            &mut failed_deployed,
+        );
     }
     for unit in &state.services_enabled {
-        undo_service(&manager, unit, false, true, &mut outcome);
+        undo_service(
+            &manager,
+            unit,
+            false,
+            true,
+            &mut outcome,
+            &mut failed_enabled,
+        );
     }
     for unit in &state.services_started {
-        undo_service(&manager, unit, true, false, &mut outcome);
+        undo_service(
+            &manager,
+            unit,
+            true,
+            false,
+            &mut outcome,
+            &mut failed_started,
+        );
     }
 
+    let mut failed_packages = std::collections::HashSet::new();
     if options.uninstall_packages {
-        uninstall_recorded_packages(&state, deps, &mut outcome);
+        uninstall_recorded_packages(&state, deps, &mut outcome, &mut failed_packages);
     }
 
-    std::fs::remove_file(&path).map_err(|e| TemplateError::Io(e.to_string()))?;
+    if outcome.service_failures.is_empty() && outcome.packages_failed.is_empty() {
+        std::fs::remove_file(&path).map_err(|e| TemplateError::Io(e.to_string()))?;
+    } else {
+        // Something could not be undone: keep a record of ONLY the
+        // remaining work so a retry (e.g. under sudo) replays just the
+        // failures instead of erroring `NoApplyState`. The firewall
+        // rules were deleted above (a deletion failure aborts via `?`
+        // before reaching here), so their comments and backup clear;
+        // `sshd_applied` notes stay (they are never undone). Packages
+        // in uninstall mode shrink to the failures; in default mode
+        // they were intentionally left installed and stay recorded.
+        let mut remaining = state.clone();
+        remaining.rule_comments.clear();
+        remaining.backup_dir = None;
+        remaining
+            .services_deployed
+            .retain(|unit| failed_deployed.contains(unit));
+        remaining
+            .services_enabled
+            .retain(|unit| failed_enabled.contains(unit));
+        remaining
+            .services_started
+            .retain(|unit| failed_started.contains(unit));
+        if options.uninstall_packages {
+            let mut names = Vec::new();
+            let mut ids = Vec::new();
+            for (idx, name) in state.packages_installed.iter().enumerate() {
+                if failed_packages.contains(name) {
+                    names.push(name.clone());
+                    if let Some(id) = state.packages_installed_ids.get(idx) {
+                        ids.push(id.clone());
+                    }
+                }
+            }
+            remaining.packages_installed = names;
+            remaining.packages_installed_ids = ids;
+        }
+        persist_state(&remaining, paths)?;
+    }
     Ok(outcome)
 }
 
@@ -749,6 +860,7 @@ fn uninstall_recorded_packages(
     state: &TemplateApplyState,
     deps: &ExecDeps,
     outcome: &mut RollbackOutcome,
+    failed_packages: &mut std::collections::HashSet<String>,
 ) {
     if state.packages_installed.is_empty() {
         return;
@@ -758,6 +870,7 @@ fn uninstall_recorded_packages(
             outcome
                 .packages_failed
                 .push(format!("{name}: the toride-apps facade failed to build"));
+            failed_packages.insert(name.clone());
         }
         return;
     };
@@ -778,6 +891,7 @@ fn uninstall_recorded_packages(
             outcome.packages_failed.push(format!(
                 "{name}: requires root; run toride under sudo to uninstall distro packages"
             ));
+            failed_packages.insert(name.clone());
             continue;
         }
         match apps.uninstall(&id, AppUninstallOptions::new().elevated(elevated)) {
@@ -789,7 +903,10 @@ fn uninstall_recorded_packages(
             Ok(UninstallAppOutcome::AlreadyAbsent) => {
                 outcome.packages_uninstalled.push(name.clone());
             }
-            Err(error) => outcome.packages_failed.push(format!("{name}: {error}")),
+            Err(error) => {
+                outcome.packages_failed.push(format!("{name}: {error}"));
+                failed_packages.insert(name.clone());
+            }
         }
     }
 }
@@ -800,20 +917,31 @@ fn undo_service(
     stop: bool,
     disable: bool,
     outcome: &mut RollbackOutcome,
+    failed_units: &mut std::collections::HashSet<String>,
 ) {
+    let mut ok = true;
     if stop {
         match manager.stop(unit) {
             Ok(()) => outcome.service_actions.push(format!("stopped {unit}")),
-            Err(e) => outcome.service_failures.push(format!("stop {unit}: {e}")),
+            Err(e) => {
+                outcome.service_failures.push(format!("stop {unit}: {e}"));
+                ok = false;
+            }
         }
     }
     if disable {
         match manager.disable(unit) {
             Ok(()) => outcome.service_actions.push(format!("disabled {unit}")),
-            Err(e) => outcome
-                .service_failures
-                .push(format!("disable {unit}: {e}")),
+            Err(e) => {
+                outcome
+                    .service_failures
+                    .push(format!("disable {unit}: {e}"));
+                ok = false;
+            }
         }
+    }
+    if !ok {
+        failed_units.insert(unit.to_string());
     }
 }
 

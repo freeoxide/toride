@@ -909,7 +909,7 @@ fn command_failed_error(spec: &toride_runner::CommandSpec, output: &CommandOutpu
         program: spec.program.clone(),
         args: toride_runner::display::redacted_args_display(spec),
         exit_code: output.exit_code,
-        stderr: output.stderr.clone(),
+        stderr: toride_runner::display::scrub_stderr(spec, &output.stderr),
     })
 }
 
@@ -1662,6 +1662,21 @@ mod tests {
             error.to_string().contains("Could not get lock"),
             "stderr tail must travel with the error: {error}"
         );
+    }
+
+    #[test]
+    fn command_failed_error_caps_oversized_stderr() {
+        let spec = command("apt-get", ["install", "brave-browser"]);
+        let big = "x".repeat(8192);
+        let output = CommandOutput::from_stderr(&big, 100);
+        let error = command_failed_error(&spec, &output);
+        match error {
+            Error::Command(toride_runner::Error::CommandFailed { stderr, .. }) => {
+                assert!(stderr.len() < big.len(), "capped: {}", stderr.len());
+                assert!(stderr.ends_with("...[stderr truncated]"), "{stderr}");
+            }
+            other => panic!("expected CommandFailed, got {other:?}"),
+        }
     }
 
     #[tokio::test]

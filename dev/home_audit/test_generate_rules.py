@@ -84,6 +84,13 @@ class ExtractionTests(unittest.TestCase):
         fix, _ = gen.extract_fix_note('```bash\nexport BOTO_CONFIG="${XDG_CONFIG_HOME}/gcloud/boto"\n```')
         self.assertEqual(fix, 'BOTO_CONFIG="$XDG_CONFIG_HOME/gcloud/boto"')
 
+    def test_unfenced_export_mid_text_extracted(self):
+        # Regression: without re.MULTILINE the unfenced fallback never
+        # matched an export line that is not at the very start of the text.
+        help_text = 'Some prose first.\n\nexport UNFENCED_HOME="$XDG_DATA_HOME/unfenced"\nTrailing prose.\n'
+        fix, _note = gen.extract_fix_note(help_text)
+        self.assertEqual(fix, 'UNFENCED_HOME="$XDG_DATA_HOME/unfenced"')
+
     def test_move_to_prose_extracted(self):
         fix, _ = gen.extract_fix_note(
             "Supported by default.\n\nYou can move the directory to _$XDG_CONFIG_HOME/composer_.\n")
@@ -127,13 +134,40 @@ class BuildRulesTests(unittest.TestCase):
         rules = self.build(programs, data)
         self.assertEqual([r["path"] for r in rules], [".dup"])
 
-    def test_duplicate_agreeing_entries_are_deterministic(self):
+    def test_duplicate_with_partial_override_fails_loudly(self):
+        # Regression: agreeing duplicates with only a group override used
+        # to silently pick entries[0] (alphabetical by source file).
         programs = [("b.json", "btool", [("$HOME/.dup", True, "```\nexport B=1\n```")]),
                     ("a.json", "atool", [("$HOME/.dup", True, "```\nexport A=1\n```")])]
-        rules = self.build(programs, overrides([".dup"], overrides_map={".dup": {"group": "shells"}}))
-        self.assertEqual(rules[0]["tool"], "atool")
-        self.assertEqual(rules[0]["fix"], "A=1")
+        for partial in ({}, {"group": "shells"}, {"group": "shells", "tool": "curated"},
+                        {"group": "shells", "fix": "curated=1"},
+                        {"group": "shells", "tool": "curated", "fix": "F=1"},
+                        {"tool": "curated", "fix": "F=1"},
+                        {"group": "shells", "tool": "curated", "verdict": "Relocatable",
+                         "fix": "F=1"}):
+            with self.subTest(partial=partial), self.assertRaises(gen.GeneratorError) as ctx:
+                self.build(programs, overrides([".dup"], overrides_map={".dup": partial} if partial else {}))
+            # The error must name every missing rendered field, so a
+            # partial override can never silently fall back to entries[0]
+            # for verdict/note/group (B1).
+            required = ("tool", "verdict", "fix", "note", "group")
+            missing = [f for f in required if f not in partial]
+            self.assertIn("missing override fields: " + ", ".join(missing),
+                          str(ctx.exception))
+            self.assertIn("a.json", str(ctx.exception))
+            self.assertIn("b.json", str(ctx.exception))
 
+    def test_duplicate_with_total_override_uses_curated_values(self):
+        # Mirrors .helm in the committed overrides.json: a duplicate path
+        # resolved by a total override (tool+fix+verdict+note+group).
+        programs = [("b.json", "btool", [("$HOME/.dup", True, "```\nexport B=1\n```")]),
+                    ("a.json", "atool", [("$HOME/.dup", True, "```\nexport A=1\n```")])]
+        total = {"group": "shells", "tool": "curated", "verdict": "Relocatable",
+                 "fix": "CURATED=1", "note": None}
+        rules = self.build(programs, overrides([".dup"], overrides_map={".dup": total}))
+        self.assertEqual(rules[0]["tool"], "curated")
+        self.assertEqual(rules[0]["fix"], "CURATED=1")
+        self.assertEqual(rules[0]["verdict"], "Relocatable")
     def test_override_verdict_wins_over_upstream(self):
         # Mirrors curated divergences: .zshenv stays Keep, .claude.json moves.
         programs = [("zsh.json", "zsh", [("$HOME/.zshenv", True, "```\nexport ZDOTDIR=1\n```")]),
@@ -186,6 +220,16 @@ class EscapingTests(unittest.TestCase):
     def test_quote_and_backslash_escaped(self):
         self.assertEqual(gen.rust_escape('A="\\path"'), 'A=\\"\\\\path\\"')
 
+    def test_tab_escaped(self):
+        # B2: a literal tab must become the two-character Rust escape
+        # \t. Rust's line continuation strips leading whitespace on the
+        # next line, so a literal tab at a wrap break would be dropped;
+        # the escape sequence is never stripped. No tabs exist in the
+        # committed overrides, so committed output is unchanged.
+        self.assertEqual(gen.rust_escape("a\tb"), r"a\tb")
+        # A literal backslash followed by "t" stays distinct from a tab.
+        self.assertEqual(gen.rust_escape(r"a\tb"), r"a\\tb")
+
     def test_newline_rejected(self):
         with self.assertRaises(gen.GeneratorError):
             gen.rust_escape("line1\nline2")
@@ -226,6 +270,103 @@ class RenderTests(unittest.TestCase):
         rendered = "\n".join(gen.render_rule(rule(".longtoken", fix=token, note=token)))
         self.assertEqual(rendered.count(token), 2, msg=rendered)  # once in fix, once in note
         self.assertNotIn(token + " " + token, rendered)
+
+    def _reconstruct_wrapped(self, lines):
+        # Undo _wrap_string_lines(8, ...) the way Rust joins continuations:
+        # each part loses its trailing " \\" / "\"," and parts rejoin with
+        # the single separator space that preceded the backslash.
+        self.assertGreater(len(lines), 1, msg=lines)
+        parts = []
+        for i, line in enumerate(lines):
+            self.assertTrue(line.startswith(" " * 8 + '"') or line.startswith(" " * 9), msg=line)
+            parts.append(line[9:-2])
+        return " ".join(parts)
+
+    def _reconstruct_rust(self, lines):
+        # Reconstruct exactly as Rust evaluates \-continuations: the
+        # backslash+newline is removed together with ALL leading
+        # whitespace (" \t\r\n") on the next line; characters before the
+        # backslash (separator space, or a tab folded onto the chunk)
+        # are kept. lines[0] carries indent+quote (9 cols at indent 8);
+        # later lines carry their continuation indent in the content,
+        # which the lstrip removes just as Rust would.
+        parts = []
+        for idx, line in enumerate(lines):
+            content = line[9:] if idx == 0 else line
+            if idx < len(lines) - 1:
+                self.assertTrue(content.endswith("\\"), msg=line)
+                content = content[:-1]
+            else:
+                self.assertTrue(content.endswith('",'), msg=line)
+                content = content[:-2]
+            if idx > 0:
+                content = content.lstrip(" \t\r\n")
+            parts.append(content)
+        return "".join(parts)
+
+    def test_wrap_preserves_leading_spaces(self):
+        rendered = "  leading spaces and then enough ordinary words to force the wrapper onto multiple lines here"
+        lines = gen._wrap_string_lines(8, rendered)
+        self.assertEqual(self._reconstruct_wrapped(lines), rendered)
+
+    def test_wrap_preserves_trailing_spaces(self):
+        rendered = "ordinary words to force wrapping onto multiple lines with a trailing run of spaces following them   "
+        lines = gen._wrap_string_lines(8, rendered)
+        self.assertEqual(self._reconstruct_wrapped(lines), rendered)
+
+    def test_wrap_preserves_consecutive_spaces(self):
+        rendered = "word  double   triple    quadruple and many more ordinary words to force wrapping across several lines for sure"
+        lines = gen._wrap_string_lines(8, rendered)
+        self.assertEqual(self._reconstruct_wrapped(lines), rendered)
+        for line in lines:
+            self.assertLessEqual(len(line), 100, msg=line)
+
+    def test_wrap_preserves_mixed_spaces_through_render_rule(self):
+        fix = "  FIX=1  and  many more ordinary words follow to make this string long enough to wrap over lines   "
+        region = "\n".join(gen.render_rule(rule(".spaced", fix=fix)))
+        # The fix argument is wrapped; every space must survive.
+        self.assertIn("  FIX=1  and", region)
+        self.assertIn("lines   ", region)
+
+    def test_wrap_preserves_tab_at_break_rust_semantics(self):
+        # B2 regression (direct _wrap_string_lines call): the break lands
+        # in the " \t" run after 86 a's at indent 8. Rust strips all
+        # leading whitespace after a continuation, so a chunk starting
+        # with the tab would lose it (and a separator space would turn
+        # it into a space). Reconstruction under real Rust semantics
+        # (lstrip of " \t\r\n" after each continuation) must reproduce
+        # the exact original string.
+        rendered = "a" * 86 + " \t" + "b" * 20
+        lines = gen._wrap_string_lines(8, rendered)
+        self.assertEqual(self._reconstruct_rust(lines), rendered)
+        for line in lines[1:]:
+            self.assertNotIn(line[9:10], (" ", "\t"), msg=line)
+
+    def test_wrap_preserves_tab_variants_rust_semantics(self):
+        variants = [
+            "a" * 86 + " \t" + "b" * 20,
+            "a" * 80 + " \t " + "b" * 30 + " " + "c" * 30,
+            "a" * 85 + "\t" + "b" * 20,
+            "word " * 20 + "\t" + "more words follow here to wrap " * 3,
+            "ordinary words to force wrapping and a tab\tinside plus trailing words   ",
+        ]
+        for rendered in variants:
+            with self.subTest(rendered=rendered[:20]):
+                lines = gen._wrap_string_lines(8, rendered)
+                self.assertEqual(self._reconstruct_rust(lines), rendered)
+
+    def test_wrap_tab_through_rust_escape_and_render_rule(self):
+        raw = "a" * 86 + " \t" + "b" * 20
+        rendered = gen.rust_escape(raw)
+        self.assertEqual(rendered, "a" * 86 + " " + r"\t" + "b" * 20)
+        lines = gen._wrap_string_lines(8, rendered)
+        # Reconstructing the escaped text must be exact; compiled Rust
+        # then interprets \t back to the original tab.
+        self.assertEqual(self._reconstruct_rust(lines), rendered)
+        # Through render_rule no literal tab reaches the output at all.
+        region = "\n".join(gen.render_rule(rule(".tabbed", fix=raw)))
+        self.assertNotIn("\t", region)
+        self.assertIn(r"\t", region)
 
     def test_header_has_full_mit_notice_and_rev(self):
         region = gen.render_region([rule(".x")], GROUPS, REV)
@@ -350,6 +491,21 @@ class CliTests(unittest.TestCase):
 
 
 class CommittedFileTests(unittest.TestCase):
+    def test_committed_overrides_are_total_for_upstream_rules(self):
+        # Pins the invariant that makes the re.MULTILINE unfenced-export
+        # fallback (and duplicate handling) drift-free for the committed
+        # RULES: every included upstream path carries a total override,
+        # so extracted tool/verdict/fix/note values are always replaced
+        # before emission.
+        data = gen.load_overrides(Path(__file__).resolve().parent / "overrides.json")
+        toride_only = set(data.get("toride_only", {}))
+        for path in data["included"]:
+            if path in toride_only:
+                continue
+            override = data.get("overrides", {}).get(path, {})
+            for field in ("tool", "verdict", "fix", "note", "group"):
+                self.assertIn(field, override, msg=f"{path} override missing {field}")
+
     def test_committed_home_audit_matches_generator_inputs(self):
         data = gen.load_overrides(Path(__file__).resolve().parent / "overrides.json")
         text = (REPO_ROOT / "crates/toride-fs/src/home_audit.rs").read_text(encoding="utf-8")

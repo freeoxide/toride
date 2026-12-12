@@ -8,6 +8,19 @@ use std::path::PathBuf;
 
 use crate::{Error, Result};
 
+use std::path::Path;
+
+/// Resolve the toride-cloud cache directory from the XDG cache root.
+///
+/// `Some(root)` maps to `<root>/toride/cloud`; `None` (no XDG cache
+/// directory could be determined) falls back to `<config_dir>/cache`,
+/// where `config_dir` is the already-resolved toride-cloud config root.
+fn resolve_cache_dir(cache_root: Option<PathBuf>, config_dir: &Path) -> PathBuf {
+    match cache_root {
+        Some(root) => root.join("toride").join("cloud"),
+        None => config_dir.join("cache"),
+    }
+}
 // ---------------------------------------------------------------------------
 // CloudPaths
 // ---------------------------------------------------------------------------
@@ -46,17 +59,18 @@ impl CloudPaths {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Other`] if the config or cache directory cannot be
-    /// determined.
+    /// Returns [`Error::Other`] only if the config directory cannot be
+    /// determined. When no cache directory resolves (for example
+    /// `XDG_CONFIG_HOME` is set in a container with no passwd entry or
+    /// `HOME`), the cache falls back to `<config>/cache` under the
+    /// cloud config directory (the pre-XDG legacy path) instead of
+    /// failing, so config loading still works.
     pub fn discover() -> Result<Self> {
         let config_dir = toride_fs::xdg::config_dir()
             .ok_or_else(|| Error::Other("cannot determine config directory".to_string()))?
             .join("toride")
             .join("cloud");
-        let cache_dir = toride_fs::xdg::cache_dir()
-            .ok_or_else(|| Error::Other("cannot determine cache directory".to_string()))?
-            .join("toride")
-            .join("cloud");
+        let cache_dir = resolve_cache_dir(toride_fs::xdg::cache_dir(), &config_dir);
 
         Self::with_dirs(config_dir, cache_dir)
     }
@@ -195,5 +209,25 @@ mod tests {
         ] {
             assert!(dir.is_dir(), "expected directory to exist: {dir:?}");
         }
+    }
+    #[test]
+    fn resolve_cache_dir_uses_xdg_cache_root_when_present() {
+        assert_eq!(
+            resolve_cache_dir(
+                Some(PathBuf::from("/cache")),
+                Path::new("/cfg/toride/cloud")
+            ),
+            PathBuf::from("/cache/toride/cloud")
+        );
+    }
+
+    #[test]
+    fn resolve_cache_dir_falls_back_under_config_dir_when_cache_missing() {
+        // Regression: XDG_CONFIG_HOME set but no cache dir resolvable
+        // (no passwd entry/HOME) must not make discover() fail.
+        assert_eq!(
+            resolve_cache_dir(None, Path::new("/cfg/toride/cloud")),
+            PathBuf::from("/cfg/toride/cloud/cache")
+        );
     }
 }

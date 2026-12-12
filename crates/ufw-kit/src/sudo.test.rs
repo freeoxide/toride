@@ -21,8 +21,11 @@ fn fail_result(stderr: &str) -> Result<CommandResult> {
 
 #[test]
 fn root_spec_is_prefixed_with_sudo_n() {
-    let fake =
-        Arc::new(FakeRunner::new().respond("sudo", &["-n", "ufw", "enable"], ok_result("enabled")));
+    let fake = Arc::new(FakeRunner::new().respond(
+        "sudo",
+        &["-n", "--", "ufw", "enable"],
+        ok_result("enabled"),
+    ));
     let runner = SudoCommandRunner::new(fake.clone());
 
     let spec = CommandSpec::ufw_root(vec!["enable".into()]);
@@ -34,7 +37,12 @@ fn root_spec_is_prefixed_with_sudo_n() {
     assert_eq!(log[0].program, "sudo");
     assert_eq!(
         log[0].args,
-        vec!["-n".to_string(), "ufw".to_string(), "enable".to_string()]
+        vec![
+            "-n".to_string(),
+            "--".to_string(),
+            "ufw".to_string(),
+            "enable".to_string()
+        ]
     );
 }
 
@@ -55,7 +63,7 @@ fn read_spec_passes_through_untouched() {
 fn non_zero_with_password_marker_maps_to_sudo_failed() {
     let fake = FakeRunner::new().respond(
         "sudo",
-        &["-n", "ufw", "enable"],
+        &["-n", "--", "ufw", "enable"],
         fail_result("sudo: a password is required"),
     );
     let runner = SudoCommandRunner::wrap(fake);
@@ -70,7 +78,7 @@ fn non_zero_with_password_marker_maps_to_sudo_failed() {
 fn non_zero_without_password_marker_passes_through() {
     let fake = FakeRunner::new().respond(
         "sudo",
-        &["-n", "ufw", "enable"],
+        &["-n", "--", "ufw", "enable"],
         fail_result("ERROR: initcaps\nSyntax error"),
     );
     let runner = SudoCommandRunner::wrap(fake);

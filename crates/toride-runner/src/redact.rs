@@ -45,13 +45,38 @@ pub(crate) fn strip_flag_value<'a>(arg: &'a str, flag: &str) -> Option<&'a str> 
     arg.strip_prefix(flag)?.strip_prefix('=')
 }
 
+/// Whether `flag` is a single-dash two-byte short flag (e.g. `-N`, `-P`, or a
+/// custom `-X` supplied via `spec.redact_flags`). Long flags (`--token`)
+/// never qualify, so they cannot be mis-parsed as attached short flags.
+pub(crate) fn is_short_flag(flag: &str) -> bool {
+    flag.starts_with('-') && !flag.starts_with("--") && flag.len() == 2
+}
+
+/// Return the attached value of a short flag in its valid POSIX/OpenSSH
+/// attached form (`-Nsecret`, `-Poldpass`), without allocating.
+///
+/// Returns `None` for long flags, for the exact flag alone (`-N`, whose
+/// value arrives as the next argument), and for the already-handled
+/// `-N=secret` equals form.
+pub(crate) fn strip_attached_short_value<'a>(arg: &'a str, flag: &str) -> Option<&'a str> {
+    if !is_short_flag(flag) {
+        return None;
+    }
+    let suffix = arg.strip_prefix(flag)?;
+    if suffix.is_empty() || suffix.starts_with('=') {
+        return None;
+    }
+    Some(suffix)
+}
+
 /// Redact sensitive values from a list of command arguments.
 ///
 /// Any argument that appears in `flags` causes the *next* argument to be
 /// replaced with `"***"`. Flag-value pairs joined by `=` (e.g.
 /// `--password=secret`) are redacted to `--password=***`; a bare `--flag=`
 /// with an empty inline value is treated as a standalone sensitive flag, so
-/// the argument after it (the real secret) is redacted.
+/// the argument after it (the real secret) is redacted. Single-dash short
+/// flags also redact the attached form (`-Nsecret` becomes `-N***`).
 ///
 /// # Examples
 ///
@@ -87,6 +112,11 @@ pub fn redact_args(args: &[String], flags: &[&str]) -> Vec<String> {
                 } else {
                     result.push(format!("{flag}=***"));
                 }
+                handled = true;
+                break;
+            }
+            if strip_attached_short_value(arg, flag).is_some() {
+                result.push(format!("{flag}***"));
                 handled = true;
                 break;
             }
@@ -234,5 +264,57 @@ mod tests {
             "secret after empty `--token=` must be redacted"
         );
         assert_eq!(result[3], "ok");
+    }
+
+    /// Attached short-flag forms (-Nsecret, -Poldpass) are valid
+    /// POSIX/OpenSSH argv and must not leak the passphrase into displays.
+    #[test]
+    fn redact_attached_short_flags() {
+        let args: Vec<String> = vec![
+            "ssh-keygen".into(),
+            "-Nnewpassphrase".into(),
+            "-Poldpass".into(),
+            "ok".into(),
+        ];
+        let result = redact_args(&args, REDACT_FLAGS);
+        assert_eq!(result[1], "-N***", "-Nsecret must be redacted");
+        assert_eq!(result[2], "-P***", "-Poldpass must be redacted");
+        assert_eq!(result[3], "ok", "next arg after attached form preserved");
+    }
+
+    /// A custom short flag supplied by the caller redacts its attached form.
+    #[test]
+    fn redact_custom_attached_short_flag() {
+        let args: Vec<String> = vec!["tool".into(), "-Kmysecret".into(), "ok".into()];
+        let result = redact_args(&args, &["-K"]);
+        assert_eq!(result[1], "-K***");
+        assert_eq!(result[2], "ok");
+    }
+
+    /// Long flags and unrelated short flags are not mis-parsed as attached
+    /// short flags, and the existing separate/equals forms keep behavior.
+    #[test]
+    fn attached_short_flag_does_not_misparse_long_or_other_flags() {
+        let args: Vec<String> = vec![
+            "tool".into(),
+            "--Nsecret".into(),
+            "-Xsecret".into(),
+            "--tokensecret".into(),
+        ];
+        let result = redact_args(&args, REDACT_FLAGS);
+        assert_eq!(result, args, "long/other flags must pass through");
+
+        let equals: Vec<String> = vec!["ssh-keygen".into(), "-N=secret".into()];
+        assert_eq!(redact_args(&equals, REDACT_FLAGS)[1], "-N=***");
+
+        let separate: Vec<String> =
+            vec!["ssh-keygen".into(), "-N".into(), String::new(), "ok".into()];
+        let separate = redact_args(&separate, REDACT_FLAGS);
+        assert_eq!(separate[1], "-N");
+        assert_eq!(separate[2], "***", "empty separate value still redacted");
+        assert_eq!(separate[3], "ok");
+
+        let separate_value: Vec<String> = vec!["ssh-keygen".into(), "-N".into(), "hunter2".into()];
+        assert_eq!(redact_args(&separate_value, REDACT_FLAGS)[2], "***");
     }
 }

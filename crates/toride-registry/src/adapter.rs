@@ -407,7 +407,12 @@ fn bun_op(package: &str, version: Option<&str>, lifecycle: Lifecycle) -> Planned
             "-g".to_owned(),
             joined_spec(package, version, "@"),
         ],
-        Lifecycle::Update => global_scoped("update", package),
+        Lifecycle::Update => vec![
+            "update".to_owned(),
+            "-g".to_owned(),
+            "--latest".to_owned(),
+            package.to_owned(),
+        ],
         Lifecycle::Uninstall => global_scoped("remove", package),
     };
     PlannedOp::Command {
@@ -1686,10 +1691,11 @@ mod tests {
                 args: vec![
                     "update".to_owned(),
                     "-g".to_owned(),
+                    "--latest".to_owned(),
                     "typescript".to_owned()
                 ],
             },
-            "bun's update is its own verb over the bare package"
+            "bun update needs --latest or a pinned package is a silent no-op"
         );
 
         let mut cargo = stub_app("ripgrep", SourceKind::Distro);

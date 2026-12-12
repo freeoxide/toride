@@ -96,7 +96,7 @@ pub(crate) struct SshStateCache {
     keys: Mutex<Option<KeysCacheSlot>>,
     config_hosts: Mutex<Option<Stamped<FileStamp, Vec<ConfigHostEntry>>>>,
     forwarding: Mutex<Option<ForwardingCacheSlot>>,
-    sshd: Mutex<Option<Stamped<FileStamp, SshdSnapshot>>>,
+    sshd: Mutex<Option<Stamped<SshdStamp, SshdSnapshot>>>,
     tmp_scan: Mutex<Option<TmpScanMemo>>,
 }
 
@@ -106,6 +106,15 @@ pub(crate) struct SshStateCache {
 struct TmpScanMemo {
     dir: FileStamp,
     walked_at: std::time::Instant,
+    /// Whether the walk that produced `entries` started strictly more than
+    /// `TMP_STAMP_CONFIRM_MARGIN_MS` after the directory mtime in `dir`. When
+    /// true, no `ssh-*` creation could have raced that walk within the
+    /// filesystem coarse-mtime tick and still carry the same stamp, so an
+    /// unchanged stamp proves the memoized entries are complete. When
+    /// false (the walk raced recent directory churn), an unchanged stamp
+    /// proves nothing and one confirming re-walk after the rescan interval
+    /// is owed before the stamp may be trusted idle.
+    stamp_proven: bool,
     entries: Vec<(PathBuf, Option<FileStamp>)>,
 }
 
@@ -120,11 +129,37 @@ thread_local! {
 }
 
 fn tmp_rescan_interval_elapsed(walked_at: std::time::Instant) -> bool {
+    walked_at.elapsed() + tmp_rescan_age_offset()
+        >= std::time::Duration::from_millis(TMP_RESCAN_INTERVAL_MS)
+}
+
+/// Test-only age added to elapsed-time and stamp-age judgements so tests
+/// can simulate the rescan interval passing without sleeping; zero in
+/// production builds.
+fn tmp_rescan_age_offset() -> std::time::Duration {
     #[cfg(test)]
-    let age_offset = std::time::Duration::from_millis(TMP_RESCAN_AGE_MS.with(std::cell::Cell::get));
+    {
+        std::time::Duration::from_millis(TMP_RESCAN_AGE_MS.with(std::cell::Cell::get))
+    }
     #[cfg(not(test))]
-    let age_offset = std::time::Duration::ZERO;
-    walked_at.elapsed() + age_offset >= std::time::Duration::from_millis(TMP_RESCAN_INTERVAL_MS)
+    {
+        std::time::Duration::ZERO
+    }
+}
+
+/// Coarse-mtime safety margin (see `TmpScanMemo::stamp_proven`): comfortably
+/// above the ~4ms mtime tick granularity of Linux filesystems, comfortably
+/// below the 500ms rescan interval a confirming walk waits.
+const TMP_STAMP_CONFIRM_MARGIN_MS: u128 = 50;
+
+/// Effective current time as nanoseconds since the Unix epoch, including
+/// the test-only age offset, for comparison against directory mtimes.
+fn effective_now_ns() -> u128 {
+    let now = std::time::SystemTime::now();
+    let effective = now + tmp_rescan_age_offset();
+    effective
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
 }
 
 type CertCacheSlot =
@@ -133,6 +168,12 @@ type CertCacheSlot =
 type KeysCacheSlot = Stamped<Vec<(PathBuf, Option<FileStamp>)>, Vec<SshKeyEntry>>;
 
 type ForwardingCacheSlot = Stamped<Vec<(PathBuf, Option<FileStamp>)>, Vec<ForwardSessionEntry>>;
+
+/// Composite stamp for the cached sshd snapshot: the main config, every
+/// resolved Include target, and the directory behind every Include glob
+/// (plus the sibling `sshd_config.d` directory), each with its stamp. Any
+/// edit, addition, or removal among them changes the vec.
+type SshdStamp = Vec<(PathBuf, Option<FileStamp>)>;
 
 /// Parsed `sshd_config` state shared by the grading map and the access card.
 struct SshdSnapshot {
@@ -358,7 +399,9 @@ pub fn apply_sshd_setting(
 /// authentication method (the UI-layer lockout discipline for directive
 /// toggles, mirroring [`would_lock_out`]): turning one auth method off while
 /// the other is already off would lock out every remote login. Values unset
-/// in the config count as enabled (both methods default to `yes`).
+/// in the include-expanded config count as enabled (both methods default
+/// to `yes`), and `Include` drop-ins are expanded relative to `/etc/ssh`
+/// so a directive set only in `sshd_config.d/*.conf` still counts.
 ///
 /// # Errors
 ///
@@ -368,12 +411,40 @@ pub fn guard_sshd_auth_lockout(
     ast: &ConfigAst,
     setting: SshdSetting,
 ) -> Result<(), toride_ssh::Error> {
-    let other_key = match setting {
-        SshdSetting::PasswordAuthentication(YesNo::No) => "PubkeyAuthentication",
-        SshdSetting::PubkeyAuthentication(YesNo::No) => "PasswordAuthentication",
+    guard_sshd_auth_lockout_in_dir(ast, setting, Path::new("/etc/ssh"))
+}
+
+/// [`guard_sshd_auth_lockout`] with relative `Include` globs resolved
+/// against `base_dir` (the directory containing `sshd_config`, matching how
+/// OpenSSH resolves them). Production callers go through
+/// [`guard_sshd_auth_lockout`], which pins `/etc/ssh`; tests point it at a
+/// tempdir fixture.
+fn guard_sshd_auth_lockout_in_dir(
+    ast: &ConfigAst,
+    setting: SshdSetting,
+    base_dir: &Path,
+) -> Result<(), toride_ssh::Error> {
+    let (other_key, other_key_lower) = match setting {
+        SshdSetting::PasswordAuthentication(YesNo::No) => {
+            ("PubkeyAuthentication", "pubkeyauthentication")
+        }
+        SshdSetting::PubkeyAuthentication(YesNo::No) => {
+            ("PasswordAuthentication", "passwordauthentication")
+        }
         _ => return Ok(()),
     };
-    let other_off = sshd::get_global_directive(ast, other_key).and_then(YesNo::from_sshd_value)
+    // Expand `Include` drop-ins before judging the other method: on Ubuntu
+    // 22.04+, Debian 12+ and RHEL/Fedora 9+, `/etc/ssh/sshd_config` begins
+    // with `Include /etc/ssh/sshd_config.d/*.conf`, where a file such as
+    // `50-cloud-init.conf` sets `PasswordAuthentication no` while the main
+    // file leaves it commented out. Consulting only the main-file AST would
+    // miss that and bless disabling the last remaining auth method. The
+    // merge honours first-obtained-wins, matching `sshd_config(5)`.
+    let merged = merge_sshd_directives_from_ast(ast, base_dir);
+    let other_off = merged
+        .map
+        .get(other_key_lower)
+        .and_then(|v| YesNo::from_sshd_value(v))
         == Some(YesNo::No);
     if other_off {
         Err(toride_ssh::Error::SshdConfigInvalid(format!(
@@ -1836,8 +1907,8 @@ async fn collect_forwarding(mgr: &toride_ssh::SshManager) -> Result<Vec<ForwardS
 /// `/tmp`'s own mtime flips on every unrelated tempdir create or remove,
 /// which would defeat the forwarding cache on any active host. Walking a
 /// busy `/tmp` is not free, so the walk is memoized in `cache` behind one
-/// `/tmp` stat: only a changed directory stamp triggers a re-walk, and the
-/// memoized entries make unrelated churn invisible to the stamp.
+/// `/tmp` stat (see `memoized_tmp_candidates` for the rescan discipline),
+/// and the memoized entries make unrelated churn invisible to the stamp.
 fn forwarding_stamp(
     paths: Option<&toride_ssh::SshPaths>,
     cache: &SshStateCache,
@@ -1875,11 +1946,33 @@ fn memoized_tmp_candidates(dir: &Path, cache: &SshStateCache) -> Vec<(PathBuf, O
         return Vec::new();
     };
     let mut slot = cache.tmp_scan.lock().expect("tmp scan memo mutex poisoned");
-    if let Some(memo) = slot.as_ref()
-        && (memo.dir == dir_stamp || !tmp_rescan_interval_elapsed(memo.walked_at))
-    {
-        return memo.entries.clone();
+    if let Some(memo) = slot.as_ref() {
+        if !tmp_rescan_interval_elapsed(memo.walked_at) {
+            // Within the rescan interval: never re-walk, whatever the
+            // directory stamp says, so unrelated churn cannot force
+            // constant full walks of a busy /tmp.
+            return memo.entries.clone();
+        }
+        if memo.dir == dir_stamp && memo.stamp_proven {
+            // The interval has elapsed, but the stamp is unchanged and
+            // the walk behind the memo provably started after the
+            // directory mtime (see TMP_STAMP_CONFIRM_MARGIN_MS): /tmp
+            // has been idle since before that walk, so the memoized
+            // entries are complete and no re-walk is owed.
+            return memo.entries.clone();
+        }
+        // Otherwise a re-walk is owed. In particular an unchanged stamp
+        // does NOT prove idleness when stamp_proven is false: an ssh-*
+        // socket created in the same coarse mtime tick as the memoized
+        // walk (and the same 4KiB directory-size bucket) leaves the
+        // stamp equal by coincidence, and trusting it here kept such
+        // sockets invisible forever. This confirming walk starts at
+        // least one interval after the directory mtime, so it comes
+        // out stamp_proven and closes the same-tick window.
     }
+    let walk_started_ns = effective_now_ns();
+    let stamp_proven = walk_started_ns.saturating_sub(dir_stamp.mtime_ns)
+        > TMP_STAMP_CONFIRM_MARGIN_MS * 1_000_000;
     let mut entries = Vec::new();
     if let Ok(read) = std::fs::read_dir(dir) {
         for entry in read.flatten() {
@@ -1896,6 +1989,7 @@ fn memoized_tmp_candidates(dir: &Path, cache: &SshStateCache) -> Vec<(PathBuf, O
     *slot = Some(TmpScanMemo {
         dir: dir_stamp,
         walked_at: std::time::Instant::now(),
+        stamp_proven,
         entries: entries.clone(),
     });
     entries
@@ -2018,36 +2112,132 @@ async fn collect_certificates_cached(
 }
 
 fn cached_sshd_snapshot(cache: &SshStateCache) -> Arc<SshdSnapshot> {
-    let sshd_path = Path::new("/etc/ssh/sshd_config");
-    if let Some(stamp) = stamp_path(sshd_path) {
-        let hit = {
-            let slot = cache.sshd.lock().expect("sshd cache mutex poisoned");
-            slot.as_ref()
-                .filter(|cached| cached.stamp == stamp)
-                .map(|cached| Arc::clone(&cached.value))
-        };
-        if let Some(snapshot) = hit {
-            return snapshot;
-        }
-        let snapshot = Arc::new(sshd_snapshot_from(sshd_path));
-        *cache.sshd.lock().expect("sshd cache mutex poisoned") = Some(Stamped {
-            stamp,
-            value: Arc::clone(&snapshot),
-        });
+    cached_sshd_snapshot_at(cache, Path::new("/etc/ssh/sshd_config"))
+}
+
+/// Snapshot cache keyed on the composite stamp of the main config and
+/// every file its Include directives pull in (see `sshd_config_stamp`), so
+/// editing, adding, or removing a drop-in under `sshd_config.d` invalidates
+/// the cached grading/access state instead of serving it stale forever.
+/// Relative Include globs resolve against the main file's directory,
+/// matching how `sshd_config` itself resolves them.
+fn cached_sshd_snapshot_at(cache: &SshStateCache, main_path: &Path) -> Arc<SshdSnapshot> {
+    let stamp = sshd_config_stamp(main_path);
+    let hit = {
+        let slot = cache.sshd.lock().expect("sshd cache mutex poisoned");
+        slot.as_ref()
+            .filter(|cached| cached.stamp == stamp)
+            .map(|cached| Arc::clone(&cached.value))
+    };
+    if let Some(snapshot) = hit {
         return snapshot;
     }
-    Arc::new(sshd_snapshot_from(sshd_path))
+    let snapshot = Arc::new(sshd_snapshot_from(main_path));
+    *cache.sshd.lock().expect("sshd cache mutex poisoned") = Some(Stamped {
+        stamp,
+        value: Arc::clone(&snapshot),
+    });
+    snapshot
+}
+
+/// Composite stamp over the main config, the sibling `sshd_config.d`
+/// directory, and - recursively, following the same first-file walk the
+/// merge performs - every resolved Include target and each Include
+/// pattern's parent directory. The resolved target list is rebuilt on
+/// every call, so a newly added drop-in changes the stamp even when the
+/// directory mtime/size happen to land in the same coarse tick.
+fn sshd_config_stamp(main_path: &Path) -> SshdStamp {
+    let mut stamp: SshdStamp = vec![(main_path.to_path_buf(), stamp_path(main_path))];
+    let base_dir = main_path.parent().unwrap_or_else(|| Path::new("/etc/ssh"));
+    if let Some(drop_dir) = main_path.parent().map(|p| p.join("sshd_config.d")) {
+        push_stamp(&mut stamp, drop_dir.clone(), stamp_path(&drop_dir));
+    }
+    if let Ok(contents) = std::fs::read_to_string(main_path) {
+        let mut seen = std::collections::HashSet::new();
+        collect_include_stamps(&contents, base_dir, &mut stamp, &mut seen);
+    }
+    stamp.sort();
+    stamp.dedup();
+    stamp
+}
+
+fn push_stamp(stamp: &mut SshdStamp, path: PathBuf, file_stamp: Option<FileStamp>) {
+    if !stamp.iter().any(|(p, _)| p == &path) {
+        stamp.push((path, file_stamp));
+    }
+}
+
+fn collect_include_stamps(
+    contents: &str,
+    base_dir: &Path,
+    stamp: &mut SshdStamp,
+    seen: &mut std::collections::HashSet<PathBuf>,
+) {
+    use toride_ssh::config::ast::{ConfigNode, parse};
+    let ast = parse(contents);
+    for node in &ast.nodes {
+        let ConfigNode::Directive(d) = node else {
+            continue;
+        };
+        if !d.keyword.eq_ignore_ascii_case("include") {
+            continue;
+        }
+        for pattern in d.value.split_whitespace() {
+            let resolved = resolve_include_path(pattern, base_dir);
+            for dir in include_glob_dirs(&resolved) {
+                push_stamp(stamp, dir.clone(), stamp_path(&dir));
+            }
+            for file in glob_include(&resolved) {
+                push_stamp(stamp, file.clone(), stamp_path(&file));
+                let canon = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+                if !seen.insert(canon) {
+                    continue;
+                }
+                if let Ok(inner) = std::fs::read_to_string(&file) {
+                    collect_include_stamps(&inner, base_dir, stamp, seen);
+                }
+            }
+        }
+    }
+}
+
+/// Directories whose stamps detect drop-ins being added or removed for an
+/// Include pattern: the pattern's parent directory, plus the literal
+/// (non-glob) prefix directory for patterns with wildcards in later
+/// components (including recursive patterns).
+fn include_glob_dirs(pattern: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(parent) = pattern.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        dirs.push(parent.to_path_buf());
+    }
+    let mut prefix = PathBuf::new();
+    for component in pattern.components() {
+        let text = component.as_os_str().to_string_lossy();
+        if text.contains('*') || text.contains('?') || text.contains('[') {
+            break;
+        }
+        prefix.push(component.as_os_str());
+    }
+    if prefix.is_dir() && !dirs.iter().any(|d| d == &prefix) {
+        dirs.push(prefix);
+    }
+    dirs
 }
 
 fn sshd_snapshot_from(path: &Path) -> SshdSnapshot {
     let contents = std::fs::read_to_string(path).unwrap_or_default();
+    // Relative Include globs resolve against the main file's directory:
+    // /etc/ssh in production, the fixture directory in tests.
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("/etc/ssh"));
     let MergedSshdDirectives {
         map,
         allow_users,
         deny_users,
         allow_groups,
         deny_groups,
-    } = merge_sshd_directives(&contents, Path::new("/etc/ssh"));
+    } = merge_sshd_directives(&contents, base_dir);
     let access = access_info_from_parts(&map, allow_users, deny_users, allow_groups, deny_groups);
     SshdSnapshot { map, access }
 }
@@ -2338,16 +2528,35 @@ fn merge_sshd_file(
     merged: &mut MergedSshdDirectives,
     seen: &mut std::collections::HashSet<std::path::PathBuf>,
 ) {
-    use toride_ssh::config::ast::{ConfigNode, parse};
+    let ast = toride_ssh::config::ast::parse(contents);
+    merge_sshd_ast(&ast, base_dir, merged, seen);
+}
+
+/// Include-expanded merge starting from an already-parsed AST (the main
+/// file), shared by `merge_sshd_directives` and the lockout guard: both
+/// must judge directives by the same first-obtained-wins stream.
+fn merge_sshd_directives_from_ast(ast: &ConfigAst, base_dir: &Path) -> MergedSshdDirectives {
+    let mut merged = MergedSshdDirectives::default();
+    let mut seen = std::collections::HashSet::new();
+    merge_sshd_ast(ast, base_dir, &mut merged, &mut seen);
+    merged
+}
+
+fn merge_sshd_ast(
+    ast: &ConfigAst,
+    base_dir: &Path,
+    merged: &mut MergedSshdDirectives,
+    seen: &mut std::collections::HashSet<std::path::PathBuf>,
+) {
+    use toride_ssh::config::ast::ConfigNode;
     use toride_ssh::config::sshd::{
         get_allow_groups, get_allow_users, get_deny_groups, get_deny_users,
     };
 
-    let ast = parse(contents);
-    merged.allow_users.extend(get_allow_users(&ast));
-    merged.deny_users.extend(get_deny_users(&ast));
-    merged.allow_groups.extend(get_allow_groups(&ast));
-    merged.deny_groups.extend(get_deny_groups(&ast));
+    merged.allow_users.extend(get_allow_users(ast));
+    merged.deny_users.extend(get_deny_users(ast));
+    merged.allow_groups.extend(get_allow_groups(ast));
+    merged.deny_groups.extend(get_deny_groups(ast));
 
     for node in &ast.nodes {
         let ConfigNode::Directive(d) = node else {
@@ -3830,6 +4039,70 @@ jS17uJqeK1rdQxFmtieIPp+gBl1QAAAAkPTsdRb/dX+52v+LSgi2fzPxv2q2iJd8uKr2Ee
     }
 
     #[test]
+    fn sshd_snapshot_cache_invalidates_when_dropin_edited() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dropdir = dir.path().join("sshd_config.d");
+        std::fs::create_dir_all(&dropdir).expect("mkdir dropin");
+        let dropin = dropdir.join("50-cloud-init.conf");
+        std::fs::write(&dropin, "PasswordAuthentication no\n").expect("write dropin");
+        let main = dir.path().join("sshd_config");
+        std::fs::write(&main, "Include sshd_config.d/*.conf\n").expect("write main");
+
+        let cache = SshStateCache::new();
+        let first = cached_sshd_snapshot_at(&cache, &main);
+        assert_eq!(
+            first.map.get("passwordauthentication"),
+            Some(&"no".to_string())
+        );
+        // Length-changing rewrite so the stamp moves even on a coarse tick.
+        std::fs::write(
+            &dropin,
+            "PasswordAuthentication yes\nPermitEmptyPasswords no\n",
+        )
+        .expect("edit dropin");
+        let second = cached_sshd_snapshot_at(&cache, &main);
+        assert!(
+            !Arc::ptr_eq(&first, &second),
+            "edited drop-in must invalidate the cached snapshot"
+        );
+        assert_eq!(
+            second.map.get("passwordauthentication"),
+            Some(&"yes".to_string())
+        );
+    }
+
+    #[test]
+    fn sshd_snapshot_cache_invalidates_when_dropin_added() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dropdir = dir.path().join("sshd_config.d");
+        std::fs::create_dir_all(&dropdir).expect("mkdir dropin");
+        let main = dir.path().join("sshd_config");
+        std::fs::write(&main, "Include sshd_config.d/*.conf\n").expect("write main");
+
+        let cache = SshStateCache::new();
+        let first = cached_sshd_snapshot_at(&cache, &main);
+        assert!(
+            !first.map.contains_key("passwordauthentication"),
+            "no drop-in yet: {:?}",
+            first.map
+        );
+        std::fs::write(
+            dropdir.join("50-cloud-init.conf"),
+            "PasswordAuthentication no\n",
+        )
+        .expect("write dropin");
+        let second = cached_sshd_snapshot_at(&cache, &main);
+        assert!(
+            !Arc::ptr_eq(&first, &second),
+            "added drop-in must invalidate the cached snapshot"
+        );
+        assert_eq!(
+            second.map.get("passwordauthentication"),
+            Some(&"no".to_string())
+        );
+    }
+
+    #[test]
     fn ssh_dir_candidates_carry_per_file_stamps() {
         let fixture = tempfile::tempdir().expect("tempdir");
         let ssh_dir = fixture.path().join(".ssh");
@@ -3886,6 +4159,38 @@ jS17uJqeK1rdQxFmtieIPp+gBl1QAAAAkPTsdRb/dX+52v+LSgi2fzPxv2q2iJd8uKr2Ee
             before, after_new,
             "a new ssh-* candidate must change the stamp"
         );
+    }
+
+    #[test]
+    fn tmp_candidate_rescans_after_interval_even_when_dir_stamp_unchanged() {
+        // Deterministic same-tick regression: craft a memo whose stamp
+        // equals the current directory stamp (as happens when a socket
+        // is created within the same coarse mtime tick and directory
+        // size bucket as the walk) but whose entries predate a new
+        // ssh-* file. After the rescan interval the memo must not be
+        // trusted on stamp equality alone.
+        let tmp = tempfile::tempdir().expect("tempdir standing in for /tmp");
+        std::fs::write(tmp.path().join("ssh-one"), b"x").expect("write ssh- candidate");
+        let cache = SshStateCache::new();
+        let before = memoized_tmp_candidates(tmp.path(), &cache);
+        assert_eq!(before.len(), 1);
+
+        std::fs::write(tmp.path().join("ssh-two"), b"x").expect("write second candidate");
+        let current_stamp = stamp_path(tmp.path()).expect("dir stamp");
+        *cache.tmp_scan.lock().expect("tmp scan memo mutex poisoned") = Some(TmpScanMemo {
+            dir: current_stamp,
+            walked_at: std::time::Instant::now(),
+            stamp_proven: false,
+            entries: before.clone(),
+        });
+        TMP_RESCAN_AGE_MS.with(|age| age.set(TMP_RESCAN_INTERVAL_MS + 10));
+        let after_new = memoized_tmp_candidates(tmp.path(), &cache);
+        TMP_RESCAN_AGE_MS.with(|age| age.set(0));
+        assert_ne!(
+            before, after_new,
+            "same-stamp candidate must be picked up after the interval"
+        );
+        assert_eq!(after_new.len(), 2);
     }
 
     #[test]
@@ -4940,6 +5245,62 @@ jS17uJqeK1rdQxFmtieIPp+gBl1QAAAAkPTsdRb/dX+52v+LSgi2fzPxv2q2iJd8uKr2Ee
             guard_sshd_auth_lockout(&ast, setting)
                 .expect("non-authentication directives cannot lock out auth");
         }
+    }
+
+    #[test]
+    fn guard_sshd_auth_lockout_honours_include_dropins() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dropdir = dir.path().join("sshd_config.d");
+        std::fs::create_dir_all(&dropdir).expect("mkdir dropin");
+        let dropin = dropdir.join("50-cloud-init.conf");
+
+        // 1. Drop-in only sets PasswordAuthentication no (uppercase value
+        // pins case-insensitivity): disabling pubkey must refuse although
+        // the main file never mentions password authentication.
+        std::fs::write(&dropin, "PasswordAuthentication NO\n").expect("write dropin");
+        let ast = sshd_ast("Include sshd_config.d/*.conf\n");
+        let err = guard_sshd_auth_lockout_in_dir(
+            &ast,
+            SshdSetting::PubkeyAuthentication(YesNo::No),
+            dir.path(),
+        )
+        .expect_err("drop-in password-auth off must refuse pubkey off");
+        assert!(
+            matches!(&err, toride_ssh::Error::SshdConfigInvalid(m) if m.contains("already no")),
+            "{err:?}"
+        );
+
+        // 2. Symmetric: drop-in only sets PubkeyAuthentication no.
+        std::fs::write(&dropin, "PubkeyAuthentication no\n").expect("write dropin");
+        let err = guard_sshd_auth_lockout_in_dir(
+            &ast,
+            SshdSetting::PasswordAuthentication(YesNo::No),
+            dir.path(),
+        )
+        .expect_err("drop-in pubkey-auth off must refuse password-auth off");
+        assert!(matches!(&err, toride_ssh::Error::SshdConfigInvalid(_)));
+
+        // 3. Main file obtains PasswordAuthentication yes BEFORE the
+        // Include: first-obtained-wins shadows the drop-in, pubkey off
+        // is allowed.
+        std::fs::write(&dropin, "PasswordAuthentication no\n").expect("write dropin");
+        let ast = sshd_ast("PasswordAuthentication yes\nInclude sshd_config.d/*.conf\n");
+        guard_sshd_auth_lockout_in_dir(
+            &ast,
+            SshdSetting::PubkeyAuthentication(YesNo::No),
+            dir.path(),
+        )
+        .expect("main-file yes before the Include wins");
+
+        // 4. Main file sets yes only AFTER the Include: the drop-in no
+        // is obtained first and wins.
+        let ast = sshd_ast("Include sshd_config.d/*.conf\nPasswordAuthentication yes\n");
+        guard_sshd_auth_lockout_in_dir(
+            &ast,
+            SshdSetting::PubkeyAuthentication(YesNo::No),
+            dir.path(),
+        )
+        .expect_err("drop-in no before the main-file yes wins");
     }
 
     /// `execute_op` drives `sshd::edit` and the setter refusal must surface as

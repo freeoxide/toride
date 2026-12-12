@@ -934,6 +934,46 @@ mod tests {
         crate::test_env::lock_blocking()
     }
 
+    /// RAII guard for HOME mutations: restores the exact prior
+    /// Option<OsString> on drop (including panic unwind), instead of
+    /// leaking a mutated or removed HOME into sibling tests. Declare
+    /// it after the env lock so HOME is restored while the lock is held.
+    struct HomeGuard {
+        prior: Option<std::ffi::OsString>,
+    }
+
+    impl HomeGuard {
+        fn set(value: &str) -> Self {
+            let prior = std::env::var_os("HOME");
+            // SAFETY: test-only; env_test_lock ensures serial execution.
+            unsafe {
+                std::env::set_var("HOME", value);
+            }
+            Self { prior }
+        }
+
+        fn unset() -> Self {
+            let prior = std::env::var_os("HOME");
+            // SAFETY: test-only; env_test_lock ensures serial execution.
+            unsafe {
+                std::env::remove_var("HOME");
+            }
+            Self { prior }
+        }
+    }
+
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            // SAFETY: test-only; env_test_lock ensures serial execution.
+            unsafe {
+                match &self.prior {
+                    Some(value) => std::env::set_var("HOME", value),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+    }
+
     /// Drive a `FormModal` whose first field is a required text input to
     /// Submitted: type the value, Tab to the button row, Enter on Add.
     fn submit_form_with_value(tab: &mut AgentTab, value: &str) {
@@ -977,10 +1017,7 @@ mod tests {
     #[test]
     fn remove_key_submit_pushes_agent_remove_key_op_with_resolved_path() {
         let _lock = env_test_lock();
-        // SAFETY: test-only; env_test_lock ensures serial execution.
-        unsafe {
-            std::env::set_var("HOME", "/home/alice");
-        }
+        let _home = HomeGuard::set("/home/alice");
         let mut tab = AgentTab::new();
         tab.set_data(sample_status(), sample_keys()); // [id_ed25519, id_rsa]
         tab.selected = 0;
@@ -1016,10 +1053,7 @@ mod tests {
     #[test]
     fn remove_key_cancel_does_not_push_op() {
         let _lock = env_test_lock();
-        // SAFETY: test-only; env_test_lock ensures serial execution.
-        unsafe {
-            std::env::set_var("HOME", "/home/alice");
-        }
+        let _home = HomeGuard::set("/home/alice");
         let mut tab = AgentTab::new();
         tab.set_data(sample_status(), sample_keys());
         tab.handle_key(KeyCode::Char('d'));
@@ -1039,10 +1073,7 @@ mod tests {
     #[test]
     fn resolve_agent_key_path_rejects_traversal_and_separators() {
         let _lock = env_test_lock();
-        // SAFETY: test-only; env_test_lock ensures serial execution.
-        unsafe {
-            std::env::set_var("HOME", "/home/alice");
-        }
+        let _home = HomeGuard::set("/home/alice");
         // Happy path: bare filename resolves to $HOME/.ssh/<name>.
         assert_eq!(
             resolve_agent_key_path("id_ed25519").as_deref(),
@@ -1067,10 +1098,7 @@ mod tests {
     #[test]
     fn resolve_agent_key_path_returns_none_when_home_unset() {
         let _lock = env_test_lock();
-        // SAFETY: test-only; env_test_lock ensures serial execution.
-        unsafe {
-            std::env::remove_var("HOME");
-        }
+        let _home = HomeGuard::unset();
         assert!(
             resolve_agent_key_path("id_ed25519").is_none(),
             "no HOME → no guessed path"

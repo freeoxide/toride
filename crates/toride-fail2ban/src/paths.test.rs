@@ -1,21 +1,62 @@
 use super::*;
+use std::ffi::OsString;
 use std::fs;
+use std::sync::{Mutex, MutexGuard};
 use tempfile::TempDir;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+/// RAII guard holding the env lock, the temp dir backing the custom XDG
+/// roots, and the previous `XDG_CONFIG_HOME`/`XDG_DATA_HOME` values.
+///
+/// The lock is held for the guard's whole lifetime, serializing every
+/// test that mutates process-global env vars against the others, and the
+/// previous values are restored on drop -- including panic unwinding.
+struct XdgGuard {
+    _tmp: TempDir,
+    _lock: MutexGuard<'static, ()>,
+    saved_config: Option<OsString>,
+    saved_data: Option<OsString>,
+}
+
+impl Drop for XdgGuard {
+    #[allow(
+        unsafe_code,
+        reason = "edition 2024 makes set_var unsafe; tests mutate the env under ENV_LOCK"
+    )]
+    fn drop(&mut self) {
+        match &self.saved_config {
+            Some(value) => unsafe { std::env::set_var("XDG_CONFIG_HOME", value) },
+            None => unsafe { std::env::remove_var("XDG_CONFIG_HOME") },
+        }
+        match &self.saved_data {
+            Some(value) => unsafe { std::env::set_var("XDG_DATA_HOME", value) },
+            None => unsafe { std::env::remove_var("XDG_DATA_HOME") },
+        }
+    }
+}
 
 #[allow(
     unsafe_code,
-    reason = "edition 2024 makes set_var unsafe; tests mutate the env before spawning threads"
+    reason = "edition 2024 makes set_var unsafe; tests mutate the env under ENV_LOCK"
 )]
-fn with_custom_xdg() -> TempDir {
+fn with_custom_xdg() -> XdgGuard {
+    let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let saved_config = std::env::var_os("XDG_CONFIG_HOME");
+    let saved_data = std::env::var_os("XDG_DATA_HOME");
     let tmp = TempDir::new().expect("failed to create temp dir");
     let base = tmp.path();
     unsafe {
         std::env::set_var("XDG_CONFIG_HOME", base.join("config"));
         std::env::set_var("XDG_DATA_HOME", base.join("data"));
     }
-    tmp
+    XdgGuard {
+        _tmp: tmp,
+        _lock: lock,
+        saved_config,
+        saved_data,
+    }
 }
-
 #[test]
 fn resolve_returns_ok() {
     let _tmp = with_custom_xdg();

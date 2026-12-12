@@ -369,6 +369,11 @@ impl Ufw {
     /// Delete rules whose comment contains `comment`, highest number first;
     /// returns the number of rules deleted.
     pub fn delete_rules_by_comment(&self, comment: &str) -> Result<u32> {
+        if comment.is_empty() {
+            return Err(Error::Validation(
+                "delete_rules_by_comment requires a non-empty comment".into(),
+            ));
+        }
         let status = self.status_numbered()?;
 
         let mut matching: Vec<u32> = status

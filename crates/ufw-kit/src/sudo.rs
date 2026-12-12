@@ -56,8 +56,9 @@ impl CommandRunner for SudoCommandRunner {
             return self.inner.run(spec);
         }
 
-        let mut args = Vec::with_capacity(spec.args.len() + 2);
+        let mut args = Vec::with_capacity(spec.args.len() + 3);
         args.push("-n".to_string());
+        args.push("--".to_string());
         args.push(spec.program.clone());
         args.extend(spec.args.iter().cloned());
 

@@ -180,7 +180,9 @@ impl TemplatesCollector {
         match &mut self.rx {
             Some(rx) => {
                 let result = rx.await.ok();
-                if let Some((ref bundle, used_cache)) = result {
+                if let Some((ref bundle, used_cache)) = result
+                    && bundle.available
+                {
                     self.cached_findings = Some(bundle.findings.clone());
                     if !used_cache {
                         self.findings_fresh_at = Some(std::time::Instant::now());
@@ -473,6 +475,32 @@ mod tests {
         // Vec on a host where every target tool is installed).
         assert!(collector.cached_findings.is_some());
         assert!(collector.findings_fresh_at.is_some());
+    }
+
+    /// A degraded (panic) bundle carries empty findings; caching it and
+    /// arming the TTL would flip the next tick back to `available` with
+    /// every recipe falsely "ready" for 60s.
+    #[tokio::test]
+    async fn unavailable_bundle_is_not_cached_and_does_not_arm_ttl() {
+        let (tx, rx) = oneshot::channel();
+        let mut collector = TemplatesCollector::new();
+        collector.rx = Some(rx);
+        let bundle = empty_bundle_with_reason("templates data collection panicked: boom".into());
+        tx.send((bundle, false)).unwrap();
+
+        let polled = collector
+            .poll()
+            .await
+            .expect("the panic bundle is delivered");
+        assert!(!polled.available);
+        assert!(
+            collector.cached_findings.is_none(),
+            "a degraded bundle's findings must never be cached"
+        );
+        assert!(
+            collector.findings_fresh_at.is_none(),
+            "a degraded bundle must not arm the findings TTL"
+        );
     }
 
     #[test]

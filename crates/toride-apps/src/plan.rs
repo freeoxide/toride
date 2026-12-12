@@ -48,7 +48,7 @@
 //!    routing refusals always outrank version refusals; distro and direct
 //!    methods take no version operand (the direct URL already addresses
 //!    the artifact) and refuse one the same way
-//!    ([`Error::VersionNotSelectable`]). A bun or pnpm package name that
+//!    ([`Error::VersionNotSelectable`]). A bun, pnpm or npm package name that
 //!    is not spelled like `name` or `@scope/name` is refused the same way
 //!    ([`Error::InvalidPackage`]), before its version is looked at.
 
@@ -1159,7 +1159,7 @@ struct Resolved {
 ///   routed method cannot express;
 /// - [`Error::InvalidVersion`] when `options` carries a version that
 ///   cannot be spelled into any native address at all;
-/// - [`Error::InvalidPackage`] when a bun or pnpm method's package is not
+/// - [`Error::InvalidPackage`] when a bun, pnpm or npm method's package is not
 ///   spelled like an npm package name.
 pub fn plan_install(app: &App, target: &Target, options: &InstallOptions) -> Result<InstallPlan> {
     if app.availability == Availability::Disabled {
@@ -1552,19 +1552,21 @@ fn resolve_distro(
 
 /// npm arm: global CLI-tool scope (`-g`: the npm backend's managed
 /// scope), the version spelled as the `@`-joined spec npm itself
-/// addresses.
+/// addresses. The package has to be spelled like an npm package name
+/// first: anything else could be read on the command line as a flag.
 fn resolve_npm(
     app: &App,
     action: Action<'_>,
     package: &str,
     pin: Option<&str>,
 ) -> Result<Resolved> {
+    ensure_package_name(app, package)?;
     let operation = match action {
         Action::Install { version } => {
             let version = pinned_version(app, version, pin)?;
             if let Some(version) = version.as_ref() {
                 ensure_spellable_version(app, version)?;
-                ensure_bare_operand(app, "package", package, version, "@")?;
+                ensure_exact_version(app, version)?;
             }
             Operation::NpmInstall {
                 package: package.to_owned(),
@@ -2510,8 +2512,11 @@ mod tests {
             &InstallOptions::new().version(Some(Version::new("5.4.5"))),
         )
         .unwrap_err();
-        assert!(matches!(error, Error::InvalidVersion { .. }), "{error:?}");
-        assert!(error.to_string().contains("already names"), "{error}");
+        assert!(
+            matches!(error, Error::InvalidPackage { .. }),
+            "a spec in the name's place is refused as a package name, before the version: {error:?}"
+        );
+        assert!(error.to_string().contains("typescript@5"), "{error}");
         let error = plan_install(
             &app_with(npm_method("@types/node@1.0.0", None)),
             &macos(),
@@ -2519,12 +2524,12 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            matches!(error, Error::InvalidVersion { .. }),
+            matches!(error, Error::InvalidPackage { .. }),
             "a later @ is a spec even on a scoped name: {error:?}"
         );
         assert!(
-            error.to_string().contains("@types/node@1.0.0@22.0.0"),
-            "the refusal names the invalid join: {error}"
+            error.to_string().contains("@types/node@1.0.0"),
+            "the refusal names the invalid package: {error}"
         );
     }
 
@@ -2557,6 +2562,115 @@ mod tests {
             "the uninstall addresses the name, never the versioned spec"
         );
         assert_eq!(plan.backend, BackendId::Npm);
+    }
+
+    #[test]
+    fn a_npm_package_that_is_not_a_name_never_reaches_argv() {
+        for package in [
+            "--registry=http://evil",
+            "--registry=http://127.0.0.1:9/",
+            "cowsay.tgz",
+            "file:/tmp/x",
+            "file:/tmp/evil",
+            "cowsay@1.5.0",
+            "cowsay --trust",
+            "../cowsay",
+            "",
+            "@evil/tool.tar.gz",
+        ] {
+            let app = app_with(npm_method(package, None));
+            let error = plan_install(&app, &macos(), &InstallOptions::default()).unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidPackage { .. }),
+                "{package:?}: {error:?}"
+            );
+            let error = plan_uninstall(&app, &macos(), &UninstallOptions::default()).unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidPackage { .. }),
+                "{package:?}: {error:?}"
+            );
+        }
+        for package in [
+            "cowsay",
+            "@scope/pkg",
+            "@types/node",
+            "@anthropic-ai/claude-code",
+            "JSONStream",
+        ] {
+            let plan = plan_install(
+                &app_with(npm_method(package, None)),
+                &macos(),
+                &InstallOptions::default(),
+            )
+            .unwrap_or_else(|error| panic!("{package:?} is a package name: {error}"));
+            assert_eq!(
+                plan.operation.argv(),
+                ["npm", "install", "-g", package],
+                "{package:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_npm_version_that_is_not_an_exact_spelling_is_refused() {
+        for version in [
+            "latest",
+            "file:/tmp/x",
+            "file:/tmp/evil-pkg",
+            "^1.5.0",
+            "1.0",
+            "3",
+            "3.0.x",
+            "",
+            "https://registry.example/cowsay-1.5.0.tgz",
+            "github:evil/cowsay",
+            "npm:other@1.0.0",
+            "1.5.0 --registry=x",
+        ] {
+            let error = plan_install(
+                &app_with(npm_method("cowsay", Some(version))),
+                &macos(),
+                &InstallOptions::default(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidVersion { .. }),
+                "{version:?}: {error:?}"
+            );
+            let error = plan_install(
+                &app_with(npm_method("cowsay", None)),
+                &macos(),
+                &InstallOptions::new().version(Some(Version::new(version))),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidVersion { .. }),
+                "{version:?}: {error:?}"
+            );
+        }
+        for version in ["1.2.3", "1.2.3-beta.1", "1.2.3+build.5", "1.5.0", "0.0.0"] {
+            let plan = plan_install(
+                &app_with(npm_method("cowsay", Some(version))),
+                &macos(),
+                &InstallOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                plan.operation.argv(),
+                ["npm", "install", "-g", &format!("cowsay@{version}")],
+                "{version:?}"
+            );
+        }
+        let plan = plan_install(
+            &app_with(npm_method("@scope/pkg", Some("1.2.3"))),
+            &macos(),
+            &InstallOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.operation.argv(),
+            ["npm", "install", "-g", "@scope/pkg@1.2.3"]
+        );
     }
 
     fn bun_method(package: &str, version: Option<&str>) -> InstallMethod {

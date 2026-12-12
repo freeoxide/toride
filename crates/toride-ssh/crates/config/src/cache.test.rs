@@ -283,3 +283,173 @@ fn global_entrypoints_share_cached_entries() {
         "the global cache must serve the same content buffer for an unchanged file"
     );
 }
+
+#[test]
+fn load_cached_content_evicts_on_not_found() {
+    let cache = SharedCache::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config");
+    std::fs::write(&path, "Host h\n    Port 22\n").unwrap();
+    cache.load_cached_content(&path).unwrap();
+    assert!(cache.contains(&path));
+
+    std::fs::remove_file(&path).unwrap();
+    let err = cache
+        .load_cached_content(&path)
+        .expect_err("missing config must err");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    assert!(
+        !cache.contains(&path),
+        "a NotFound probe must evict the stale entry (content path)"
+    );
+}
+
+#[test]
+fn content_after_ast_preserves_cached_ast() {
+    let cache = SharedCache::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config");
+    cache.clear(&path);
+    std::fs::write(&path, "Host alpha\n").expect("write fixture");
+
+    let ast = cache.load_cached_ast(&path).expect("ast load");
+    let content = cache.load_cached_content(&path).expect("content load");
+    assert_eq!(content.as_str(), "Host alpha\n");
+
+    let ast_again = cache.load_cached_ast(&path).expect("ast reload");
+    assert!(
+        Arc::ptr_eq(&ast, &ast_again),
+        "a content load must not clobber the already-parsed AST"
+    );
+}
+
+#[test]
+fn invalidate_drops_cached_entry() {
+    let cache = SharedCache::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config");
+    std::fs::write(&path, "Host alpha\n").expect("write fixture");
+
+    let first = cache.load_cached_ast(&path).expect("parse");
+    assert!(cache.contains(&path));
+
+    cache.invalidate(&path);
+    assert!(!cache.contains(&path), "invalidate must drop the entry");
+
+    let second = cache
+        .load_cached_ast(&path)
+        .expect("re-parse after invalidate");
+    assert!(
+        !Arc::ptr_eq(&first, &second),
+        "after invalidation the file must be re-parsed"
+    );
+    assert_eq!(second.nodes.len(), 1);
+}
+
+#[test]
+fn global_invalidate_drops_cached_entry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config");
+    std::fs::write(&path, "Host alpha\n").expect("write fixture");
+
+    let first = load_cached_ast(&path).expect("parse");
+    super::invalidate(&path);
+    let second = load_cached_ast(&path).expect("re-parse after global invalidate");
+    assert!(
+        !Arc::ptr_eq(&first, &second),
+        "the module-level invalidate must drop the global entry"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn same_mtime_same_length_atomic_replacement_invalidates_cache() {
+    use std::os::unix::fs::MetadataExt;
+
+    let cache = SharedCache::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config");
+    std::fs::write(&path, "Host alpha\n").expect("write fixture");
+
+    let first_content = cache.load_cached_content(&path).expect("content load");
+    let first_ast = cache.load_cached_ast(&path).expect("ast load");
+
+    let original = std::fs::metadata(&path).expect("stat original");
+    let original_mtime = original.modified().expect("original mtime");
+
+    // Stage a same-length replacement with a *new inode* but the exact same
+    // mtime and length, then atomically rename it over the config. Under
+    // the old `(mtime, len)`-only stamp this collided and served stale bytes;
+    // the Unix `(dev, ino)` stamp component must distinguish it.
+    let staging = dir.path().join("config.staging");
+    std::fs::write(&staging, "Host bravo\n").expect("write staging");
+    {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&staging)
+            .expect("open staging");
+        file.set_modified(original_mtime)
+            .expect("force staging mtime to the original");
+    }
+    let staged = std::fs::metadata(&staging).expect("stat staging");
+    assert_eq!(staged.len(), original.len(), "forced same-length collision");
+    assert_eq!(
+        staged.modified().expect("staging mtime"),
+        original_mtime,
+        "forced same-mtime collision"
+    );
+    assert_ne!(
+        staged.ino(),
+        original.ino(),
+        "an atomic replace must carry a different inode"
+    );
+    std::fs::rename(&staging, &path).expect("atomic replace");
+
+    let second_content = cache.load_cached_content(&path).expect("content reload");
+    assert_eq!(second_content.as_str(), "Host bravo\n");
+    assert!(
+        !Arc::ptr_eq(&first_content, &second_content),
+        "same mtime/length but new inode must miss the cache"
+    );
+    let second_ast = cache.load_cached_ast(&path).expect("ast reload");
+    assert!(!Arc::ptr_eq(&first_ast, &second_ast));
+    let host = second_ast
+        .nodes
+        .iter()
+        .find_map(|n| match n {
+            crate::ast::ConfigNode::HostBlock(b) => b.patterns.first().cloned(),
+            _ => None,
+        })
+        .expect("host block present");
+    assert_eq!(host, "bravo");
+}
+
+#[test]
+fn poisoned_mutex_recovers_by_clearing_the_cache() {
+    let cache = std::sync::Arc::new(SharedCache::new());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config");
+    std::fs::write(&path, "Host alpha\n").expect("write fixture");
+    cache.load_cached_ast(&path).expect("prime cache");
+    assert!(cache.contains(&path));
+
+    let poison_cache = Arc::clone(&cache);
+    let handle = std::thread::spawn(move || {
+        let _guard = poison_cache.lock_map();
+        panic!("simulated panic while holding the cache lock");
+    });
+    assert!(handle.join().is_err(), "the poisoning thread must panic");
+
+    // Recovery, not a crash: the poisoned map was cleared and the file is
+    // simply re-read. (A std mutex stays poisoned for its lifetime, so each
+    // recovered lock clears again and the cache stays cold-but-correct;
+    // loads must keep serving the right bytes.)
+    let ast = cache
+        .load_cached_ast(&path)
+        .expect("load after poisoning must recover, not panic");
+    assert_eq!(ast.nodes.len(), 1);
+    let ast_again = cache
+        .load_cached_ast(&path)
+        .expect("second load after poisoning must also recover");
+    assert_eq!(ast_again.nodes.len(), 1);
+}

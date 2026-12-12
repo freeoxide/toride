@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use super::ast::{self, ConfigAst, ConfigNode};
+use super::ast::{ConfigAst, ConfigNode};
 use super::cache;
 use toride_ssh_core::Error;
 use toride_ssh_core::Result;
@@ -242,7 +242,7 @@ fn resolve_pass(
 /// Load a config file and recursively inline all Include directives.
 ///
 /// Runs entirely on the calling (blocking) thread: file loads go through
-/// [`cache::load_cached_content`] and glob walks are synchronous directory
+/// [`cache::load_cached_ast`] and glob walks are synchronous directory
 /// scans. Cycle detection tracks the active include *path* (pushed on
 /// descend, popped on return), so a diamond include: the same file reached
 /// through two different branches: resolves fine and only a true ancestor
@@ -270,15 +270,19 @@ fn load_and_flatten(path: &Path, stack: &mut Vec<PathBuf>) -> Result<ConfigAst> 
 ///
 /// Only called with `path` already pushed onto `stack`.
 fn load_and_flatten_descend(path: &Path, stack: &mut Vec<PathBuf>) -> Result<ConfigAst> {
-    let content = match cache::load_cached_content(path) {
-        Ok(content) => content,
+    // Reuse the cached AST directly (equivalent to `load_cached_content` +
+    // `ast::parse`, and it populates the AST cache for other callers). The
+    // AST carries no line numbers, so include splicing below is unaffected;
+    // clone the shared parse because splicing mutates the node list.
+    let cached_ast = match cache::load_cached_ast(path) {
+        Ok(cached_ast) => cached_ast,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(ConfigAst { nodes: Vec::new() });
         }
         Err(e) => return Err(e.into()),
     };
 
-    let mut flat = ast::parse(&content);
+    let mut flat = (*cached_ast).clone();
 
     // Inline includes in one pass: each Include directive's glob is
     // expanded and the recursively-loaded nodes spliced in place;

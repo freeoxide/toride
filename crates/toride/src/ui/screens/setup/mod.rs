@@ -75,6 +75,8 @@ fn method_label(method: &InstallMethod) -> &'static str {
         InstallMethod::Pipx { .. } => "pipx",
         InstallMethod::Uv { .. } => "uv",
         InstallMethod::Mise { .. } => "mise",
+        InstallMethod::Bun { .. } => "bun",
+        InstallMethod::Pnpm { .. } => "pnpm",
         InstallMethod::Distro { .. } => "distro package",
         _ => "install",
     }
@@ -995,6 +997,24 @@ mod tests {
         c.set_offers(offers);
         let id = c.row_at(c.sel).expect("selection resolves").id;
         assert_eq!(id, "rust-lld", "first offered Free row of the bundle wins");
+    }
+
+    #[test]
+    fn method_label_names_bun_and_pnpm() {
+        assert_eq!(
+            method_label(&InstallMethod::Bun {
+                package: "typescript".to_string(),
+                version: None,
+            }),
+            "bun"
+        );
+        assert_eq!(
+            method_label(&InstallMethod::Pnpm {
+                package: "typescript".to_string(),
+                version: Some("5.4.5".to_string()),
+            }),
+            "pnpm"
+        );
     }
 
     #[test]

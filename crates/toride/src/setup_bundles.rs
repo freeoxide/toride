@@ -2262,6 +2262,12 @@ pub fn record_ids(spec: &InstallSpec) -> Option<NativeIds> {
             package: package.clone(),
         }),
         InstallMethod::Mise { tool, .. } => Some(NativeIds::Mise { tool: tool.clone() }),
+        InstallMethod::Bun { package, .. } => Some(NativeIds::Bun {
+            package: package.clone(),
+        }),
+        InstallMethod::Pnpm { package, .. } => Some(NativeIds::Pnpm {
+            package: package.clone(),
+        }),
         _ => None,
     }
 }
@@ -3053,6 +3059,36 @@ mod tests {
             Some(NativeIds::Distro {
                 package: "composer".to_owned(),
                 family: DistroFamily::Debian,
+            })
+        );
+    }
+
+    #[test]
+    fn record_ids_cover_bun_and_pnpm_methods() {
+        let bun = InstallSpec {
+            name: "typescript",
+            method: InstallMethod::Bun {
+                package: "typescript".to_string(),
+                version: Some("5.4.5".to_string()),
+            },
+        };
+        assert_eq!(
+            record_ids(&bun),
+            Some(NativeIds::Bun {
+                package: "typescript".to_owned(),
+            })
+        );
+        let pnpm = InstallSpec {
+            name: "typescript",
+            method: InstallMethod::Pnpm {
+                package: "typescript".to_string(),
+                version: None,
+            },
+        };
+        assert_eq!(
+            record_ids(&pnpm),
+            Some(NativeIds::Pnpm {
+                package: "typescript".to_owned(),
             })
         );
     }

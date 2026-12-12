@@ -306,3 +306,26 @@ async fn concurrent_edits_do_not_lose_writes() {
     }
     assert!(content.contains("Host seed\n"));
 }
+
+#[tokio::test]
+async fn save_invalidates_cached_entry() {
+    let (dir, svc) = setup_config("Host alpha\n    User alice\n");
+
+    // Prime the shared cache through a normal load.
+    let before = svc.load().await.expect("prime cache");
+    assert_eq!(before.nodes.len(), 1);
+
+    let updated = crate::ast::parse("Host alpha\nHost beta\n");
+    svc.save(&updated).await.expect("save updated config");
+
+    // `save` must invalidate the cache entry it just replaced on disk, so
+    // the next load serves the saved bytes rather than the stale parse.
+    let after = svc.load().await.expect("load after save");
+    assert_eq!(after.nodes.len(), 2, "saved content must be served");
+    assert!(
+        !std::sync::Arc::ptr_eq(&before, &after),
+        "a save must not keep serving the pre-save cached AST"
+    );
+
+    drop(dir);
+}

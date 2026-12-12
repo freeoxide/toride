@@ -1,7 +1,7 @@
 //! Non-interactive `sudo -n` elevation wrapper.
 //!
 //! [`SudoRunner`] implements [`Runner`] by running every spec under
-//! `sudo -n`: the wrapped command's program and arguments become sudo's
+//! `sudo -n --`: the wrapped command's program and arguments become sudo's
 //! arguments, and all other spec fields (env, stdin, cwd, timeout,
 //! output mode, redaction) are carried through unchanged. `-n` never
 //! prompts — when no cached credential exists, sudo fails fast and the
@@ -52,8 +52,11 @@ fn is_password_failure(stderr: &str) -> bool {
 
 impl Runner for SudoRunner {
     fn run(&self, spec: &CommandSpec) -> Result<CommandOutput> {
-        let mut args = Vec::with_capacity(spec.args.len() + 2);
+        let mut args = Vec::with_capacity(spec.args.len() + 3);
         args.push("-n".to_string());
+        // "--" stops sudo option parsing so a program name starting with
+        // '-' can never be taken as a sudo flag.
+        args.push("--".to_string());
         args.push(spec.program.clone());
         args.extend(spec.args.iter().cloned());
 
@@ -65,7 +68,14 @@ impl Runner for SudoRunner {
 
         let output = self.inner.run(&elevated)?;
         if !output.success && is_password_failure(&output.stderr) {
-            return Err(Error::SudoFailed(output.stderr.trim().to_string()));
+            // Classify on the raw stderr first, then scrub (when the
+            // spec requests redaction) and cap exactly like every other
+            // error path, so a secret echoed by sudo cannot leak or
+            // blow up the error size through this variant.
+            let scrubbed = crate::display::scrub_stderr(&elevated, &output.stderr)
+                .trim()
+                .to_string();
+            return Err(Error::SudoFailed(scrubbed));
         }
         Ok(output)
     }
@@ -82,7 +92,7 @@ mod tests {
     #[test]
     fn every_spec_is_prefixed_with_sudo_n() {
         let fake = Arc::new(crate::FakeRunner::new().respond(
-            CommandSpec::new("sudo").args(["-n", "systemctl", "enable", "nginx"]),
+            CommandSpec::new("sudo").args(["-n", "--", "systemctl", "enable", "nginx"]),
             ok(""),
         ));
         let runner = SudoRunner::new(fake.clone());
@@ -94,7 +104,14 @@ mod tests {
         let calls = fake.calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].program, "sudo");
-        assert_eq!(calls[0].args, vec!["-n", "systemctl", "enable", "nginx"]);
+        assert_eq!(
+            calls[0].args,
+            vec!["-n", "--", "systemctl", "enable", "nginx"]
+        );
+        // "--" must precede the wrapped program so a leading '-' in the
+        // program name can never be parsed as a sudo flag.
+        assert_eq!(calls[0].args[1], "--");
+        assert_eq!(calls[0].args[2], "systemctl");
     }
 
     #[test]
@@ -102,7 +119,7 @@ mod tests {
         let fake = Arc::new(
             crate::FakeRunner::new().strict().respond(
                 CommandSpec::new("sudo")
-                    .args(["-n", "systemctl", "daemon-reload"])
+                    .args(["-n", "--", "systemctl", "daemon-reload"])
                     .stdin_null(true)
                     .env("LC_ALL", "C"),
                 ok(""),
@@ -120,7 +137,7 @@ mod tests {
     #[test]
     fn password_failure_maps_to_sudo_failed() {
         let fake = Arc::new(crate::FakeRunner::new().respond(
-            CommandSpec::new("sudo").args(["-n", "ufw", "enable"]),
+            CommandSpec::new("sudo").args(["-n", "--", "ufw", "enable"]),
             CommandOutput::new(
                 String::new(),
                 "sudo: a password is required".to_string(),
@@ -138,7 +155,7 @@ mod tests {
     #[test]
     fn other_non_zero_exits_pass_through() {
         let fake = Arc::new(crate::FakeRunner::new().respond(
-            CommandSpec::new("sudo").args(["-n", "ufw", "badverb"]),
+            CommandSpec::new("sudo").args(["-n", "--", "ufw", "badverb"]),
             CommandOutput::new(String::new(), "ERROR: Bad syntax".to_string(), Some(1)),
         ));
         let runner = SudoRunner::new(fake);
@@ -148,5 +165,82 @@ mod tests {
 
         assert!(!output.success);
         assert!(output.stderr.contains("Bad syntax"));
+    }
+
+    #[test]
+    fn sudo_failed_scrubs_secrets_when_redact_enabled() {
+        let secret = "sudo-secret-token-value";
+        let stderr = format!("sudo: a password is required; rejected {secret}");
+        // FIFO response avoids exact-match brittleness on the elevated spec.
+        let fake = Arc::new(crate::FakeRunner::new().push_response(CommandOutput::new(
+            String::new(),
+            stderr,
+            Some(1),
+        )));
+        let runner = SudoRunner::new(fake.clone());
+
+        let spec = CommandSpec::new("ufw")
+            .args(["enable", "--token", secret])
+            .redact(true);
+        let err = runner.run(&spec).unwrap_err();
+
+        let calls = fake.calls();
+        assert_eq!(
+            calls[0].args[1], "--",
+            "sudo must get -- before program: {:?}",
+            calls[0].args
+        );
+        assert_eq!(calls[0].args[2], "ufw");
+
+        match err {
+            Error::SudoFailed(message) => {
+                assert!(message.contains("password is required"), "{message}");
+                assert!(
+                    !message.contains(secret),
+                    "secret leaked into SudoFailed: {message}"
+                );
+                assert!(message.contains("***"), "{message}");
+            }
+            other => panic!("expected SudoFailed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sudo_failed_caps_oversized_stderr() {
+        let mut stderr =
+            String::from("sudo: a password is required; rejected sudo-secret-token-value\n");
+        stderr.push_str(&"x".repeat(crate::display::STDERR_CAP_BYTES + 1000));
+        let fake = Arc::new(crate::FakeRunner::new().push_response(CommandOutput::new(
+            String::new(),
+            stderr,
+            Some(1),
+        )));
+        let runner = SudoRunner::new(fake);
+
+        let spec = CommandSpec::new("ufw")
+            .args(["enable", "--token", "sudo-secret-token-value"])
+            .redact(true);
+        let err = runner.run(&spec).unwrap_err();
+
+        match err {
+            Error::SudoFailed(message) => {
+                assert!(
+                    !message.contains("sudo-secret-token-value"),
+                    "secret leaked into capped SudoFailed: {message:.120}..."
+                );
+                assert!(
+                    message.len()
+                        <= crate::display::STDERR_CAP_BYTES
+                            + crate::display::STDERR_TRUNCATION_MARKER.len(),
+                    "SudoFailed stderr not capped: {} bytes",
+                    message.len()
+                );
+                assert!(
+                    message.ends_with(crate::display::STDERR_TRUNCATION_MARKER),
+                    "capped SudoFailed must carry the truncation marker"
+                );
+            }
+            other => panic!("expected SudoFailed, got {other:?}"),
+        }
     }
 }

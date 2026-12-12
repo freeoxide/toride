@@ -290,7 +290,7 @@ impl HomebrewBackend {
         args.push("--json=v2");
         let spec = command(BREW, args);
         let output = self.runner.run(spec.clone()).await?;
-        classify_outdated_probe(&spec, output)
+        classify_outdated_probe(&spec, &output)
     }
 
     /// The sync twin of [`HomebrewBackend::outdated`]: same probe, same
@@ -307,7 +307,7 @@ impl HomebrewBackend {
         args.push("--json=v2");
         let spec = command(BREW, args);
         let output = self.runner.run_sync(spec.clone())?;
-        classify_outdated_probe(&spec, output)
+        classify_outdated_probe(&spec, &output)
     }
 
     /// The version brew currently offers for the `kind`-scoped `token`
@@ -950,16 +950,16 @@ fn classify_version_probe(result: Result<CommandOutput>) -> Result<Option<String
 
 fn classify_outdated_probe(
     spec: &toride_runner::CommandSpec,
-    output: toride_runner::CommandOutput,
+    output: &toride_runner::CommandOutput,
 ) -> Result<Vec<OutdatedEntry>> {
     if output.success || output.exit_code == Some(1) {
         return parse_outdated_output(&output.stdout);
     }
     Err(Error::Command(toride_runner::Error::CommandFailed {
         program: spec.program.clone(),
-        args: spec.args.join(" "),
+        args: toride_runner::display::redacted_args_display(spec),
         exit_code: output.exit_code,
-        stderr: output.stderr,
+        stderr: toride_runner::display::scrub_stderr(spec, &output.stderr),
     }))
 }
 

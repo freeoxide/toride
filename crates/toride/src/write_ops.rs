@@ -91,6 +91,11 @@ pub struct WriteOpError {
 pub struct WriteOutcome {
     /// One-line summary for the toast.
     pub summary: String,
+    /// Whether every step of the op succeeded. `false` when a setup row or
+    /// template apply/rollback recorded per-step failures: the caller
+    /// surfaces an error toast and routes the outcome as a failure instead
+    /// of marking the row installed.
+    pub ok: bool,
 }
 
 impl WriteOp {
@@ -154,6 +159,7 @@ fn execute_blocking(op: WriteOp, ranges: &CloudflareRanges) -> Result<WriteOutco
             tag: tag.clone(),
         });
     };
+    let cloudflare_wipe = cloudflare_wipe_flags_for_op(&op);
     let result = match op {
         WriteOp::SetupRow { row_id, actions } => {
             let outcome = apply_setup_row(&row_id, &actions, &deps, &paths)
@@ -199,6 +205,7 @@ fn execute_blocking(op: WriteOp, ranges: &CloudflareRanges) -> Result<WriteOutco
                     actions.len(),
                     backup.display()
                 ),
+                ok: true,
             }
         }
         WriteOp::FirewallDeleteRules { comments, label } => {
@@ -211,6 +218,7 @@ fn execute_blocking(op: WriteOp, ranges: &CloudflareRanges) -> Result<WriteOutco
             }
             WriteOutcome {
                 summary: format!("{label}: {deleted} rule(s) deleted"),
+                ok: true,
             }
         }
         WriteOp::CloudflareSsh {
@@ -218,20 +226,14 @@ fn execute_blocking(op: WriteOp, ranges: &CloudflareRanges) -> Result<WriteOutco
             include_proxy,
             label,
         } => {
-            let mut rules = cloudflare_ssh_lockdown(ranges, &admin)
-                .map_err(ufw_error(&tag, &label))?
-                .rules
-                .into_iter()
-                .map(|rule| (rule.comment.clone().unwrap_or_default(), rule))
-                .collect::<Vec<_>>();
-            if include_proxy {
-                rules.extend(cloudflare_rules(ranges, &tag, &label)?);
-            }
-            cloudflare_apply(&rules, true, &label, &tag, ranges, &deps, &paths)?
+            let rules = cloudflare_ssh_rules(ranges, &admin, include_proxy, &tag, &label)?;
+            let wipe = cloudflare_wipe.expect("a Cloudflare SSH op carries its wipe flags");
+            cloudflare_apply(&rules, wipe, &label, &tag, ranges, &deps, &paths)?
         }
         WriteOp::CloudflareProxy { label } => {
             let rules = cloudflare_rules(ranges, &tag, &label)?;
-            cloudflare_apply(&rules, false, &label, &tag, ranges, &deps, &paths)?
+            let wipe = cloudflare_wipe.expect("a Cloudflare proxy op carries its wipe flags");
+            cloudflare_apply(&rules, wipe, &label, &tag, ranges, &deps, &paths)?
         }
     };
     Ok(result)
@@ -250,20 +252,77 @@ fn cloudflare_rules(
         .collect())
 }
 
+/// The `(wipe_ssh, wipe_proxy)` flags a Cloudflare op applies with: an SSH
+/// lockdown wipes only SSH rules unless it also (re-)applies the proxy
+/// preset, and a proxy apply wipes only proxy rules. Deriving the proxy
+/// wipe from `include_proxy` is load-bearing: wiping `toride:cf-proxy:`
+/// without re-adding those rules would silently drop every 80/443 rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CloudflareWipe {
+    wipe_ssh: bool,
+    wipe_proxy: bool,
+}
+
+fn cloudflare_wipe_flags_for_op(op: &WriteOp) -> Option<CloudflareWipe> {
+    match op {
+        WriteOp::CloudflareSsh { include_proxy, .. } => Some(CloudflareWipe {
+            wipe_ssh: true,
+            wipe_proxy: *include_proxy,
+        }),
+        WriteOp::CloudflareProxy { .. } => Some(CloudflareWipe {
+            wipe_ssh: false,
+            wipe_proxy: true,
+        }),
+        _ => None,
+    }
+}
+
+/// Comment prefixes a Cloudflare apply wipes before ensuring its rules,
+/// in wipe order: SSH first (when `wipe_ssh`), then proxy (when
+/// `wipe_proxy`). A flag left `false` leaves that namespace untouched.
+fn cloudflare_wipe_prefixes(wipe: CloudflareWipe) -> Vec<String> {
+    let mut prefixes = Vec::new();
+    if wipe.wipe_ssh {
+        prefixes.push(ufw_kit::cloudflare::CF_SSH_COMMENT_PREFIX.to_string());
+    }
+    if wipe.wipe_proxy {
+        prefixes.push(ufw_kit::cloudflare::CF_PROXY_COMMENT_PREFIX.to_string());
+    }
+    prefixes
+}
+
+/// The rules a Cloudflare SSH lockdown apply ensures: the SSH lockdown
+/// preset always, plus the proxy preset when `include_proxy` is set (the
+/// only case where the apply also wipes the proxy namespace).
+fn cloudflare_ssh_rules(
+    ranges: &CloudflareRanges,
+    admin: &[ipnet::IpNet],
+    include_proxy: bool,
+    tag: &str,
+    label: &str,
+) -> Result<Vec<(String, RuleSpec)>, WriteOpError> {
+    let mut rules = cloudflare_ssh_lockdown(ranges, admin)
+        .map_err(ufw_error(tag, label))?
+        .rules
+        .into_iter()
+        .map(|rule| (rule.comment.clone().unwrap_or_default(), rule))
+        .collect::<Vec<_>>();
+    if include_proxy {
+        rules.extend(cloudflare_rules(ranges, tag, label)?);
+    }
+    Ok(rules)
+}
+
 fn cloudflare_apply(
     rules: &[(String, RuleSpec)],
-    ssh_too: bool,
+    wipe: CloudflareWipe,
     label: &str,
     tag: &str,
     ranges: &CloudflareRanges,
     deps: &ExecDeps,
     paths: &ExecPaths,
 ) -> Result<WriteOutcome, WriteOpError> {
-    let mut prefixes = Vec::new();
-    if ssh_too {
-        prefixes.push(ufw_kit::cloudflare::CF_SSH_COMMENT_PREFIX.to_string());
-    }
-    prefixes.push(ufw_kit::cloudflare::CF_PROXY_COMMENT_PREFIX.to_string());
+    let prefixes = cloudflare_wipe_prefixes(wipe);
     let (wiped, actions, backup) = apply_managed_firewall_rules(rules, &prefixes, deps, paths)
         .map_err(write_error(tag, label))?;
     let source = match ranges.source {
@@ -277,6 +336,7 @@ fn cloudflare_apply(
             source,
             backup.display()
         ),
+        ok: true,
     })
 }
 
@@ -331,7 +391,10 @@ fn summarize_setup_row(
             abbreviate_home(path)
         );
     }
-    WriteOutcome { summary }
+    WriteOutcome {
+        summary,
+        ok: failed.is_empty(),
+    }
 }
 
 fn summarize_template_apply(
@@ -349,7 +412,10 @@ fn summarize_template_apply(
         summary.push_str(", package FAILED: ");
         summary.push_str(first);
     }
-    WriteOutcome { summary }
+    WriteOutcome {
+        summary,
+        ok: outcome.packages_failed.is_empty(),
+    }
 }
 
 fn summarize_template_rollback(
@@ -380,7 +446,10 @@ fn summarize_template_rollback(
             outcome.packages_left.len()
         );
     }
-    WriteOutcome { summary }
+    WriteOutcome {
+        summary,
+        ok: outcome.service_failures.is_empty() && outcome.packages_failed.is_empty(),
+    }
 }
 
 #[cfg(test)]
@@ -404,6 +473,7 @@ mod tests {
 
     #[test]
     fn a_written_hint_names_its_file() {
+        let _guard = crate::test_env::lock_blocking();
         let home = dirs::home_dir().expect("home dir known in tests");
         let rc = home.join(".zshrc");
         assert_eq!(
@@ -414,6 +484,7 @@ mod tests {
 
     #[test]
     fn a_skipped_hint_says_the_file_exists() {
+        let _guard = crate::test_env::lock_blocking();
         let home = dirs::home_dir().expect("home dir known in tests");
         let rc = home.join(".bashrc");
         assert_eq!(
@@ -425,5 +496,142 @@ mod tests {
     #[test]
     fn a_row_without_hints_keeps_its_short_summary() {
         assert_eq!(row(&[], &[]), "qol-direnv: 1 installed, 0 already present");
+    }
+
+    fn ssh_op(include_proxy: bool) -> WriteOp {
+        WriteOp::CloudflareSsh {
+            admin: Vec::new(),
+            include_proxy,
+            label: "Cloudflare SSH lockdown".to_string(),
+        }
+    }
+
+    fn wipe_prefixes_for(op: &WriteOp) -> Vec<String> {
+        let wipe = cloudflare_wipe_flags_for_op(op).expect("cloudflare ops carry wipe flags");
+        cloudflare_wipe_prefixes(wipe)
+    }
+
+    /// Regression: an SSH-only lockdown must wipe `toride:cf-ssh:*` and
+    /// must NEVER delete existing `toride:cf-proxy:*` (80/443) rules.
+    #[test]
+    fn cloudflare_ssh_without_proxy_never_wipes_proxy_rules() {
+        let op = ssh_op(false);
+        let prefixes = wipe_prefixes_for(&op);
+        assert_eq!(
+            prefixes,
+            vec![ufw_kit::cloudflare::CF_SSH_COMMENT_PREFIX.to_string()]
+        );
+        assert!(
+            !prefixes
+                .iter()
+                .any(|p| p == ufw_kit::cloudflare::CF_PROXY_COMMENT_PREFIX)
+        );
+
+        let ranges = ufw_kit::cloudflare::embedded_fallback();
+        let admin = vec!["203.0.113.7/32".parse::<ipnet::IpNet>().unwrap()];
+        let rules = cloudflare_ssh_rules(&ranges, &admin, false, "tag", "label").unwrap();
+        assert_eq!(rules.len(), ranges.v4.len() + admin.len());
+        assert!(rules.iter().all(|(comment, _)| comment
+            .starts_with(ufw_kit::cloudflare::CF_SSH_COMMENT_PREFIX)));
+        assert!(
+            !rules
+                .iter()
+                .any(|(comment, _)| comment
+                    .starts_with(ufw_kit::cloudflare::CF_PROXY_COMMENT_PREFIX))
+        );
+    }
+
+    /// With the proxy preset included, the SSH lockdown wipes and
+    /// re-adds BOTH namespaces.
+    #[test]
+    fn cloudflare_ssh_with_proxy_wipes_and_readds_both() {
+        let op = ssh_op(true);
+        let prefixes = wipe_prefixes_for(&op);
+        assert_eq!(
+            prefixes,
+            vec![
+                ufw_kit::cloudflare::CF_SSH_COMMENT_PREFIX.to_string(),
+                ufw_kit::cloudflare::CF_PROXY_COMMENT_PREFIX.to_string(),
+            ]
+        );
+
+        let ranges = ufw_kit::cloudflare::embedded_fallback();
+        let admin = vec!["203.0.113.7/32".parse::<ipnet::IpNet>().unwrap()];
+        let rules = cloudflare_ssh_rules(&ranges, &admin, true, "tag", "label").unwrap();
+        let ssh_rules = rules
+            .iter()
+            .filter(|(comment, _)| comment.starts_with(ufw_kit::cloudflare::CF_SSH_COMMENT_PREFIX))
+            .count();
+        let proxy_rules = rules
+            .iter()
+            .filter(|(comment, _)| {
+                comment.starts_with(ufw_kit::cloudflare::CF_PROXY_COMMENT_PREFIX)
+            })
+            .count();
+        assert_eq!(ssh_rules, ranges.v4.len() + admin.len());
+        assert_eq!(proxy_rules, ranges.v4.len() * 2);
+    }
+
+    #[test]
+    fn cloudflare_proxy_op_wipes_only_proxy_rules() {
+        let op = WriteOp::CloudflareProxy {
+            label: "Cloudflare proxy".to_string(),
+        };
+        assert_eq!(
+            wipe_prefixes_for(&op),
+            vec![ufw_kit::cloudflare::CF_PROXY_COMMENT_PREFIX.to_string()]
+        );
+    }
+
+    #[test]
+    fn setup_row_outcome_is_not_ok_when_a_package_failed() {
+        let outcome = summarize_setup_row("row", &[], &[], &["direnv: boom".to_string()], &[], &[]);
+        assert!(!outcome.ok, "a failed package must not read as success");
+    }
+
+    #[test]
+    fn setup_row_outcome_is_not_ok_when_a_hint_failed() {
+        let outcome = summarize_setup_row(
+            "row",
+            &["direnv".to_string()],
+            &[],
+            &["hint ~/.zshrc: No such file or directory".to_string()],
+            &[],
+            &[],
+        );
+        assert!(!outcome.ok, "a failed hint must not read as success");
+    }
+
+    #[test]
+    fn setup_row_outcome_is_ok_when_nothing_failed() {
+        let outcome = summarize_setup_row("row", &["direnv".to_string()], &[], &[], &[], &[]);
+        assert!(outcome.ok);
+    }
+
+    #[test]
+    fn template_apply_outcome_is_not_ok_when_a_package_failed() {
+        let outcome = crate::user_templates::ApplyOutcome {
+            packages_failed: vec!["ripgrep: boom".to_string()],
+            ..crate::user_templates::ApplyOutcome::default()
+        };
+        assert!(!summarize_template_apply("tpl", &outcome).ok);
+    }
+
+    #[test]
+    fn template_rollback_outcome_is_not_ok_when_a_service_failed() {
+        let outcome = crate::user_templates::RollbackOutcome {
+            service_failures: vec!["stop fake.service: boom".to_string()],
+            ..crate::user_templates::RollbackOutcome::default()
+        };
+        assert!(!summarize_template_rollback("tpl", &outcome, false).ok);
+    }
+
+    #[test]
+    fn template_rollback_outcome_is_not_ok_when_a_package_uninstall_failed() {
+        let outcome = crate::user_templates::RollbackOutcome {
+            packages_failed: vec!["ripgrep: boom".to_string()],
+            ..crate::user_templates::RollbackOutcome::default()
+        };
+        assert!(!summarize_template_rollback("tpl", &outcome, true).ok);
     }
 }

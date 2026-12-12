@@ -891,6 +891,42 @@ fn check_privacy_redaction(system: &SystemStatus, mode: PrivacyMode) -> Vec<Doct
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
+    use std::sync::MutexGuard;
+
+    /// RAII guard holding the lock and restoring the previous `PATH` on
+    /// drop, including panic unwinding, so a failed assertion cannot
+    /// leave `PATH` empty for the rest of the test process.
+    struct PathGuard {
+        _lock: MutexGuard<'static, ()>,
+        saved: Option<OsString>,
+    }
+
+    impl Drop for PathGuard {
+        #[allow(
+            unsafe_code,
+            reason = "edition 2024 makes set_var unsafe; tests mutate PATH under PATH_LOCK"
+        )]
+        fn drop(&mut self) {
+            match &self.saved {
+                Some(value) => unsafe { std::env::set_var("PATH", value) },
+                None => unsafe { std::env::remove_var("PATH") },
+            }
+        }
+    }
+
+    #[allow(
+        unsafe_code,
+        reason = "edition 2024 makes set_var unsafe; tests mutate PATH under PATH_LOCK"
+    )]
+    fn cleared_path() -> PathGuard {
+        let lock = crate::PATH_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let saved = std::env::var_os("PATH");
+        unsafe { std::env::set_var("PATH", "") };
+        PathGuard { _lock: lock, saved }
+    }
 
     #[test]
     fn check_returns_non_empty_report() {
@@ -1442,17 +1478,13 @@ mod tests {
 
     #[test]
     fn check_with_no_ssh_binary_produces_fail() {
-        // Save and clear PATH so `which("ssh")` cannot find the binary.
-        let original_path = std::env::var("PATH").unwrap_or_default();
-        // SAFETY: test-only env mutation; single-threaded test runner.
-        unsafe { std::env::set_var("PATH", "") };
+        // Clear PATH so `which("ssh")` cannot find the binary. The guard
+        // holds PATH_LOCK for the whole test and restores the previous
+        // PATH on drop, including when an assertion panics.
+        let _path = cleared_path();
 
         let report = DoctorReport::check_with(&happy_system(), &happy_daemon(), &happy_ssh());
         assert_eq!(find_check(&report, "ssh.binary").status, CheckStatus::Fail);
-
-        // Restore PATH.
-        // SAFETY: test-only env mutation; single-threaded test runner.
-        unsafe { std::env::set_var("PATH", &original_path) };
     }
 
     #[test]

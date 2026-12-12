@@ -2,7 +2,7 @@
 //! shims, and the attached backends' own listing probes: merged by
 //! canonical path, never silently picked among.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
@@ -280,7 +280,7 @@ impl MultiSourceDetector {
         // ${XDG_DATA_HOME:-~/.local/share}/mise (mise.jdx.dev/directories.html).
         #[cfg(unix)]
         let (xdg_data_home, default_base) = (
-            std::env::var_os("XDG_DATA_HOME"),
+            toride_fs::xdg::xdg_data_home().map(PathBuf::into_os_string),
             dirs::home_dir().map(|home| home.join(".local/share")),
         );
         #[cfg(not(unix))]
@@ -731,15 +731,18 @@ fn mise_shim_dir_from(
     xdg_data_home: Option<std::ffi::OsString>,
     default_base: Option<PathBuf>,
 ) -> Option<Utf8PathBuf> {
-    if let Some(shims) = shims_dir {
+    if let Some(shims) = shims_dir.filter(|value| !value.is_empty()) {
         return Utf8PathBuf::from_path_buf(PathBuf::from(shims)).ok();
     }
-    if let Some(data) = data_dir {
+    if let Some(data) = data_dir.filter(|value| !value.is_empty()) {
         return Utf8PathBuf::from_path_buf(PathBuf::from(data))
             .ok()
             .map(|dir| dir.join("shims"));
     }
-    let base = xdg_data_home.map(PathBuf::from).or(default_base);
+    let base = xdg_data_home
+        .filter(|value| !value.is_empty() && Path::new(value).is_absolute())
+        .map(PathBuf::from)
+        .or(default_base);
     base.and_then(|base| Utf8PathBuf::from_path_buf(base).ok())
         .map(|base| base.join("mise/shims"))
 }
@@ -1480,6 +1483,71 @@ mod tests {
             "the Windows default base is %LOCALAPPDATA%, joined the same way"
         );
         assert_eq!(mise_shim_dir_from(None, None, None, None), None);
+    }
+
+    #[test]
+    fn mise_shim_dir_from_ignores_empty_and_relative_xdg_values() {
+        let default_base = Some(PathBuf::from("/home/u/.local/share"));
+        assert_eq!(
+            mise_shim_dir_from(
+                None,
+                None,
+                Some(std::ffi::OsString::from("")),
+                default_base.clone()
+            ),
+            Some(Utf8PathBuf::from("/home/u/.local/share/mise/shims")),
+            "empty XDG_DATA_HOME falls back to the default base"
+        );
+        assert_eq!(
+            mise_shim_dir_from(
+                None,
+                None,
+                Some(std::ffi::OsString::from("rel/data")),
+                default_base.clone()
+            ),
+            Some(Utf8PathBuf::from("/home/u/.local/share/mise/shims")),
+            "relative XDG_DATA_HOME falls back to the default base"
+        );
+        assert_eq!(
+            mise_shim_dir_from(None, None, Some(std::ffi::OsString::from("rel/data")), None),
+            None,
+            "relative XDG with no default is no path at all"
+        );
+        assert_eq!(
+            mise_shim_dir_from(
+                Some(std::ffi::OsString::from("")),
+                Some(std::ffi::OsString::from("/data/mise")),
+                Some(std::ffi::OsString::from("/xdg/data")),
+                default_base.clone()
+            ),
+            Some(Utf8PathBuf::from("/data/mise/shims")),
+            "empty MISE_SHIMS_DIR falls through to MISE_DATA_DIR"
+        );
+        assert_eq!(
+            mise_shim_dir_from(
+                Some(std::ffi::OsString::from("")),
+                None,
+                Some(std::ffi::OsString::from("/xdg/data")),
+                default_base.clone()
+            ),
+            Some(Utf8PathBuf::from("/xdg/data/mise/shims")),
+            "empty MISE_SHIMS_DIR falls through to XDG_DATA_HOME"
+        );
+        assert_eq!(
+            mise_shim_dir_from(
+                None,
+                Some(std::ffi::OsString::from("")),
+                Some(std::ffi::OsString::from("/xdg/data")),
+                default_base.clone()
+            ),
+            Some(Utf8PathBuf::from("/xdg/data/mise/shims")),
+            "empty MISE_DATA_DIR falls through to XDG_DATA_HOME"
+        );
+        assert_eq!(
+            mise_shim_dir_from(None, Some(std::ffi::OsString::from("")), None, default_base),
+            Some(Utf8PathBuf::from("/home/u/.local/share/mise/shims")),
+            "empty MISE_DATA_DIR falls through to the default base"
+        );
     }
 
     #[test]

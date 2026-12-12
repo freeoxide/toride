@@ -35,6 +35,16 @@ pub use system::{
 };
 pub use units::{Bytes, Celsius, Hertz, Rpm, Volts, Watts};
 
+/// Serializes tests that read or mutate the process PATH.
+///
+/// The doctor test that clears PATH holds this lock for its whole
+/// duration (see doctor tests), and capabilities tests that compare
+/// detection results against `which()` on PATH acquire it too, so a
+/// reader can never observe the cleared-PATH window and vice versa.
+/// Test-only: production code never touches PATH mutation.
+#[cfg(test)]
+pub(crate) static PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Top-level aggregated status snapshot.
 ///
 /// Each sub-status is independent: a failure in one subsystem does not

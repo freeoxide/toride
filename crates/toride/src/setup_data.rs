@@ -119,6 +119,7 @@ impl SetupCollector {
                 let result = rx.await.ok();
                 if let Some((ref bundle, used_cache)) = result
                     && !used_cache
+                    && bundle.available
                 {
                     self.cached_bundle = Some(std::sync::Arc::clone(bundle));
                     self.bundle_fresh_at = Some(std::time::Instant::now());
@@ -461,6 +462,31 @@ mod tests {
         let _ = collector.poll().await;
         assert!(collector.cached_bundle.is_some());
         assert!(collector.bundle_fresh_at.is_some());
+    }
+
+    /// A degraded (panic) bundle must never enter the cache or arm the
+    /// TTL: the next tick has to re-walk instead of re-serving the panic.
+    #[tokio::test]
+    async fn unavailable_bundle_is_not_cached_and_does_not_arm_ttl() {
+        let (tx, rx) = oneshot::channel();
+        let mut collector = SetupCollector::new();
+        collector.rx = Some(rx);
+        let bundle = empty_bundle_with_reason("setup data collection panicked: boom".into());
+        tx.send((std::sync::Arc::new(bundle), false)).unwrap();
+
+        let polled = collector
+            .poll()
+            .await
+            .expect("the panic bundle is delivered");
+        assert!(!polled.available);
+        assert!(
+            collector.cached_bundle.is_none(),
+            "a degraded bundle must never be cached"
+        );
+        assert!(
+            collector.bundle_fresh_at.is_none(),
+            "a degraded bundle must not arm the TTL cache"
+        );
     }
 
     #[test]
