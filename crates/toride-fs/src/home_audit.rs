@@ -1130,7 +1130,10 @@ mod tests {
         assert_eq!(kind(".viminfo"), Some(EntryKind::Symlink));
     }
 
-    #[cfg(unix)]
+    // macOS APFS rejects non-UTF-8 filenames at the filesystem layer
+    // (`EILSEQ`), so such an entry can only be created on Unix
+    // filesystems that permit arbitrary byte names.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn audit_keeps_an_entry_whose_name_is_not_utf8() {
         use std::os::unix::ffi::OsStringExt;
