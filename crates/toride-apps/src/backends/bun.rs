@@ -13,8 +13,9 @@
 //!
 //! `bun pm -g ls` prints a text tree, not JSON: a header line, then one
 //! `├── name@version` or `└── name@version` row per global package. On a bun
-//! with nothing installed globally it exits 1 instead, which reads as an
-//! empty listing. `bun info` runs with `--global` so it needs no project
+//! with nothing installed globally older bun exits 1 instead, while
+//! bun 1.4+ exits 0 printing only a `node_modules (0 installed)` header;
+//! both read as an empty listing. `bun info` runs with `--global` so it needs no project
 //! directory, but it does need the global `package.json` the first
 //! `bun add -g` writes.
 //!
@@ -71,14 +72,14 @@ impl BunBackend {
 
     async fn installed_apps(&self) -> Result<Vec<InstalledApp>> {
         let spec = command(BUN, ["pm", "-g", "ls"]);
-        let output = self.runner.run(spec).await?;
-        listing_from_bun_output(&output)
+        let output = self.runner.run(spec.clone()).await?;
+        listing_from_bun_output(&spec, &output)
     }
 
     fn installed_apps_sync(&self) -> Result<Vec<InstalledApp>> {
         let spec = command(BUN, ["pm", "-g", "ls"]);
-        let output = self.runner.run_sync(spec)?;
-        listing_from_bun_output(&output)
+        let output = self.runner.run_sync(spec.clone())?;
+        listing_from_bun_output(&spec, &output)
     }
 }
 
@@ -239,7 +240,10 @@ impl Backend for BunBackend {
     }
 }
 
-fn listing_from_bun_output(output: &toride_runner::CommandOutput) -> Result<Vec<InstalledApp>> {
+fn listing_from_bun_output(
+    spec: &toride_runner::CommandSpec,
+    output: &toride_runner::CommandOutput,
+) -> Result<Vec<InstalledApp>> {
     if output.success {
         return parse_bun_list(&output.stdout);
     }
@@ -249,7 +253,7 @@ fn listing_from_bun_output(output: &toride_runner::CommandOutput) -> Result<Vec<
     Err(Error::Command(toride_runner::Error::Other(format!(
         "bun pm -g ls exited {:?}: {}",
         output.exit_code,
-        output.stderr.trim()
+        toride_runner::display::scrub_stderr(spec, output.stderr.trim())
     ))))
 }
 
@@ -284,12 +288,32 @@ fn parse_bun_list(stdout: &str) -> Result<Vec<InstalledApp>> {
         }
     }
     if !stdout.trim().is_empty() && apps.is_empty() {
+        if is_empty_global_listing(stdout) {
+            return Ok(Vec::new());
+        }
         return Err(output_parse_error(
             "bun pm -g ls",
             format_args!("no package rows in {stdout:?}"),
         ));
     }
     Ok(apps)
+}
+
+/// Whether every non-empty line is a Bun 1.4+ empty-global header:
+/// a `node_modules (0 installed)` / `node_modules (0)` line with no tree
+/// rows at all. Strict on purpose: a header claiming a non-zero count
+/// (or any other banner) with zero parsed rows is a changed shape, not
+/// an empty listing.
+fn is_empty_global_listing(stdout: &str) -> bool {
+    fn is_empty_global_header(line: &str) -> bool {
+        let line = line.trim();
+        line.ends_with("node_modules (0 installed)") || line.ends_with("node_modules (0)")
+    }
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .all(is_empty_global_header)
 }
 
 fn parse_bun_versions(stdout: &str) -> Result<Vec<Version>> {
@@ -300,6 +324,9 @@ fn parse_bun_versions(stdout: &str) -> Result<Vec<Version>> {
             .into_iter()
             .filter_map(|item| item.as_str().map(Version::new))
             .collect()),
+        serde_json::Value::String(version) if !version.is_empty() => {
+            Ok(vec![Version::new(version)])
+        }
         other => Err(output_parse_error(
             "bun info versions --json",
             format_args!("expected a JSON array of versions, got {other}"),
@@ -493,6 +520,26 @@ mod tests {
     #[test]
     fn parse_bun_list_answers_empty_for_nothing_installed_and_errors_on_an_unknown_shape() {
         assert_eq!(parse_bun_list("").unwrap(), Vec::new());
+        assert_eq!(
+            parse_bun_list("/home/u/.bun/install/global node_modules (0 installed)\n").unwrap(),
+            Vec::new(),
+            "Bun 1.4+ exit-0 empty global header is an empty listing"
+        );
+        assert_eq!(
+            parse_bun_list("/home/u/.bun/install/global node_modules (0)\n").unwrap(),
+            Vec::new()
+        );
+        for stdout in [
+            "some random banner\n",
+            "/home/u/.bun/install/global node_modules (2 installed)\n",
+            "/home/u/.bun/install/global node_modules (3 installed)\n",
+        ] {
+            let error = parse_bun_list(stdout).unwrap_err();
+            assert!(
+                matches!(error, Error::Command(toride_runner::Error::OutputParse(_))),
+                "strict empty-global check: {stdout:?}: {error:?}"
+            );
+        }
         let error = parse_bun_list("bun pm ls: some future banner\n").unwrap_err();
         assert!(
             matches!(error, Error::Command(toride_runner::Error::OutputParse(_))),
@@ -529,6 +576,66 @@ mod tests {
             "a bun that never installed globally has no package.json either"
         );
         fake.assert_called_with(&list_spec());
+    }
+
+    #[tokio::test]
+    async fn list_installed_reads_bun14_exit0_empty_global_header_as_empty_async_and_sync() {
+        let header = "/home/u/.bun/install/global node_modules (0 installed)\n";
+        let fake = FakeRunner::new()
+            .strict()
+            .respond(list_spec(), CommandOutput::from_stdout(header))
+            .respond(list_spec(), CommandOutput::from_stdout(header));
+        let backend = backend(&fake);
+        assert_eq!(
+            backend.list_installed(ListQuery::all()).await.unwrap(),
+            Vec::<InstalledApp>::new()
+        );
+        assert_eq!(
+            backend.list_installed_sync(ListQuery::all()).unwrap(),
+            Vec::<InstalledApp>::new()
+        );
+        fake.assert_called_with(&list_spec());
+    }
+
+    #[tokio::test]
+    async fn list_installed_rejects_unrecognized_and_nonzero_headers_async_and_sync() {
+        for stdout in [
+            "some random banner\n",
+            "/home/u/.bun/install/global node_modules (2 installed)\n",
+        ] {
+            let fake = FakeRunner::new()
+                .strict()
+                .respond(list_spec(), CommandOutput::from_stdout(stdout))
+                .respond(list_spec(), CommandOutput::from_stdout(stdout));
+            let backend = backend(&fake);
+            let error = backend.list_installed(ListQuery::all()).await.unwrap_err();
+            assert!(
+                matches!(error, Error::Command(toride_runner::Error::OutputParse(_))),
+                "{stdout:?}: {error:?}"
+            );
+            let error = backend.list_installed_sync(ListQuery::all()).unwrap_err();
+            assert!(
+                matches!(error, Error::Command(toride_runner::Error::OutputParse(_))),
+                "{stdout:?}: {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn list_installed_caps_oversized_stderr_in_its_error() {
+        let big = "x".repeat(8192);
+        let fake = FakeRunner::new()
+            .strict()
+            .respond(list_spec(), CommandOutput::from_stderr(&big, 1));
+        let backend = backend(&fake);
+        let error = backend.list_installed(ListQuery::all()).await.unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.len() < big.len(),
+            "oversized stderr is capped: {}",
+            text.len()
+        );
+        assert!(text.contains("...[stderr truncated]"), "{text}");
     }
 
     #[tokio::test]
@@ -586,7 +693,12 @@ mod tests {
             [Version::new("1.0.0"), Version::new("1.5.0")],
             "bun prints one version per line, a single version included"
         );
-        for document in ["\"1.0.0\"", "{\"1.0.0\":true}", "not json"] {
+        assert_eq!(
+            parse_bun_versions("\"1.0.0\"").unwrap(),
+            [Version::new("1.0.0")],
+            "a bare JSON string is a single version, like pnpm/npm"
+        );
+        for document in ["\"\"", "{\"1.0.0\":true}", "not json"] {
             let error = parse_bun_versions(document).unwrap_err();
             assert!(
                 matches!(error, Error::Command(toride_runner::Error::OutputParse(_))),

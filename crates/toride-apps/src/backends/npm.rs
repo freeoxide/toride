@@ -5,8 +5,12 @@
 //! the shared [`CommandRunner`] seam and answers list/version queries from
 //! npm's own JSON output. The backend manages the **global** scope (`-g`),
 //! project-local dependencies belong to a project's package manager runs,
-//! not to an app layer: while the operation's `global` flag stays the
-//! caller's decision per operation.
+//! not to an app layer.
+//!
+//! A package that is not spelled like an npm package name and a version
+//! that is not an exact spelling are refused here too: a hand-built plan
+//! or a manifest record can carry one past the planner, and npm would
+//! read it as a flag, a tarball, or a file: source.
 //!
 //! [`Operation::NpmInstall`]: crate::Operation::NpmInstall
 //! [`Operation::NpmUninstall`]: crate::Operation::NpmUninstall
@@ -20,7 +24,7 @@ use crate::backend::{
     ensure_update_allowed,
 };
 use crate::error::{Error, Result};
-use crate::plan::{Operation, Target};
+use crate::plan::{Operation, Target, is_exact_version, is_npm_package_name};
 use crate::runner::{CommandRunner, command};
 
 const NPM: &str = "npm";
@@ -53,14 +57,14 @@ impl NpmBackend {
 
     async fn installed_apps(&self) -> Result<Vec<InstalledApp>> {
         let spec = command(NPM, ["list", "--global", "--depth=0", "--json"]);
-        let output = self.runner.run(spec).await?;
-        listing_from_npm_output(&output)
+        let output = self.runner.run(spec.clone()).await?;
+        listing_from_npm_output(&spec, &output)
     }
 
     fn installed_apps_sync(&self) -> Result<Vec<InstalledApp>> {
         let spec = command(NPM, ["list", "--global", "--depth=0", "--json"]);
-        let output = self.runner.run_sync(spec)?;
-        listing_from_npm_output(&output)
+        let output = self.runner.run_sync(spec.clone())?;
+        listing_from_npm_output(&spec, &output)
     }
 }
 
@@ -76,9 +80,19 @@ impl Backend for NpmBackend {
 
     async fn install(&self, request: InstallRequest<'_>) -> Result<InstallOutcome> {
         ensure_install_allowed(&request)?;
-        let Operation::NpmInstall { .. } = &request.plan.operation else {
+        let Operation::NpmInstall {
+            package,
+            version,
+            global,
+        } = &request.plan.operation
+        else {
             return Err(misrouted_operation(&request.plan.operation));
         };
+        ensure_global(&request.plan.operation, *global)?;
+        ensure_package_name(package)?;
+        if let Some(version) = version {
+            ensure_exact_version(version)?;
+        }
         self.runner
             .run_checked(request.plan.operation.command_spec())
             .await?;
@@ -90,9 +104,11 @@ impl Backend for NpmBackend {
 
     async fn uninstall(&self, request: UninstallRequest<'_>) -> Result<UninstallOutcome> {
         ensure_uninstall_allowed(&request)?;
-        let Operation::NpmUninstall { .. } = &request.plan.operation else {
+        let Operation::NpmUninstall { package, global } = &request.plan.operation else {
             return Err(misrouted_operation(&request.plan.operation));
         };
+        ensure_global(&request.plan.operation, *global)?;
+        ensure_package_name(package)?;
         self.runner
             .run_checked(request.plan.operation.command_spec())
             .await?;
@@ -103,9 +119,11 @@ impl Backend for NpmBackend {
 
     async fn update(&self, request: UpdateRequest<'_>) -> Result<()> {
         ensure_update_allowed(&request)?;
-        let Operation::NpmUpdate { .. } = &request.plan.operation else {
+        let Operation::NpmUpdate { package, global } = &request.plan.operation else {
             return Err(misrouted_operation(&request.plan.operation));
         };
+        ensure_global(&request.plan.operation, *global)?;
+        ensure_package_name(package)?;
         self.runner
             .run_checked(request.plan.operation.command_spec())
             .await?;
@@ -122,12 +140,14 @@ impl Backend for NpmBackend {
     }
 
     async fn available_versions(&self, id: &str) -> Result<Vec<Version>> {
+        ensure_package_name(id)?;
         let spec = command(NPM, ["view", id, "versions", "--json"]);
         let output = self.runner.run_checked(spec).await?;
         parse_npm_versions(&output.stdout)
     }
 
     async fn available_version(&self, id: &str) -> Result<Option<Version>> {
+        ensure_package_name(id)?;
         let spec = command(NPM, ["view", id, "version"]);
         let output = self.runner.run_checked(spec).await?;
         parse_npm_latest(&output.stdout)
@@ -135,9 +155,19 @@ impl Backend for NpmBackend {
 
     fn install_sync(&self, request: InstallRequest<'_>) -> Result<InstallOutcome> {
         ensure_install_allowed(&request)?;
-        let Operation::NpmInstall { .. } = &request.plan.operation else {
+        let Operation::NpmInstall {
+            package,
+            version,
+            global,
+        } = &request.plan.operation
+        else {
             return Err(misrouted_operation(&request.plan.operation));
         };
+        ensure_global(&request.plan.operation, *global)?;
+        ensure_package_name(package)?;
+        if let Some(version) = version {
+            ensure_exact_version(version)?;
+        }
         self.runner
             .run_checked_sync(request.plan.operation.command_spec())?;
         Ok(InstallOutcome {
@@ -148,9 +178,11 @@ impl Backend for NpmBackend {
 
     fn uninstall_sync(&self, request: UninstallRequest<'_>) -> Result<UninstallOutcome> {
         ensure_uninstall_allowed(&request)?;
-        let Operation::NpmUninstall { .. } = &request.plan.operation else {
+        let Operation::NpmUninstall { package, global } = &request.plan.operation else {
             return Err(misrouted_operation(&request.plan.operation));
         };
+        ensure_global(&request.plan.operation, *global)?;
+        ensure_package_name(package)?;
         self.runner
             .run_checked_sync(request.plan.operation.command_spec())?;
         Ok(UninstallOutcome {
@@ -160,9 +192,11 @@ impl Backend for NpmBackend {
 
     fn update_sync(&self, request: UpdateRequest<'_>) -> Result<()> {
         ensure_update_allowed(&request)?;
-        let Operation::NpmUpdate { .. } = &request.plan.operation else {
+        let Operation::NpmUpdate { package, global } = &request.plan.operation else {
             return Err(misrouted_operation(&request.plan.operation));
         };
+        ensure_global(&request.plan.operation, *global)?;
+        ensure_package_name(package)?;
         self.runner
             .run_checked_sync(request.plan.operation.command_spec())?;
         Ok(())
@@ -177,19 +211,24 @@ impl Backend for NpmBackend {
     }
 
     fn available_versions_sync(&self, id: &str) -> Result<Vec<Version>> {
+        ensure_package_name(id)?;
         let spec = command(NPM, ["view", id, "versions", "--json"]);
         let output = self.runner.run_checked_sync(spec)?;
         parse_npm_versions(&output.stdout)
     }
 
     fn available_version_sync(&self, id: &str) -> Result<Option<Version>> {
+        ensure_package_name(id)?;
         let spec = command(NPM, ["view", id, "version"]);
         let output = self.runner.run_checked_sync(spec)?;
         parse_npm_latest(&output.stdout)
     }
 }
 
-fn listing_from_npm_output(output: &toride_runner::CommandOutput) -> Result<Vec<InstalledApp>> {
+fn listing_from_npm_output(
+    spec: &toride_runner::CommandSpec,
+    output: &toride_runner::CommandOutput,
+) -> Result<Vec<InstalledApp>> {
     if output.stdout.trim().is_empty() {
         if output.success {
             return Ok(Vec::new());
@@ -197,7 +236,7 @@ fn listing_from_npm_output(output: &toride_runner::CommandOutput) -> Result<Vec<
         return Err(Error::Command(toride_runner::Error::Other(format!(
             "npm list --global exited {:?} with no JSON document: {}",
             output.exit_code,
-            output.stderr.trim()
+            toride_runner::display::scrub_stderr(spec, output.stderr.trim())
         ))));
     }
     parse_npm_list(&output.stdout)
@@ -261,6 +300,42 @@ fn misrouted_operation(operation: &Operation) -> Error {
     Error::Command(toride_runner::Error::Other(format!(
         "npm backend cannot execute non-npm operation: {operation:?}"
     )))
+}
+
+/// Refuse a package that is not spelled like an npm package name before it
+/// reaches argv. The planner refuses these first, but a hand-built plan or
+/// a manifest record can still carry one.
+fn ensure_package_name(package: &str) -> Result<()> {
+    if is_npm_package_name(package) {
+        return Ok(());
+    }
+    Err(Error::Command(toride_runner::Error::Other(format!(
+        "npm backend refuses package `{package}`: not spelled like `name` or `@scope/name`, so on a command line it could be read as a flag, a path, an archive or several words"
+    ))))
+}
+
+/// Refuse an operation outside the global scope: npm install without -g
+/// writes into whatever directory the process runs in. The planner only
+/// spells global ones.
+fn ensure_global(operation: &Operation, global: bool) -> Result<()> {
+    if global {
+        return Ok(());
+    }
+    Err(Error::Command(toride_runner::Error::Other(format!(
+        "npm backend manages the global scope only and refuses {operation:?}"
+    ))))
+}
+
+/// Refuse a version that is not an exact spelling: npm reads a range, a tag
+/// or a `file:`/`https:` specifier where a version belongs.
+fn ensure_exact_version(version: &Version) -> Result<()> {
+    if is_exact_version(version.as_str()) {
+        return Ok(());
+    }
+    Err(Error::Command(toride_runner::Error::Other(format!(
+        "npm backend refuses version `{}`: not an exact spelling such as `1.5.0`, so on a command line it could be read as a flag, a range, a tag or a `file:`/`https:` source",
+        version.as_str()
+    ))))
 }
 
 fn output_parse_error(npm_command: &str, cause: impl std::fmt::Display) -> Error {
@@ -459,6 +534,244 @@ mod tests {
             matches!(error, Error::Command(toride_runner::Error::Other(_))),
             "{error:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn every_verb_refuses_a_package_that_is_not_a_name_before_dispatching() {
+        let fake = FakeRunner::new().strict();
+        let backend = backend(&fake);
+        let target = target();
+        for package in [
+            "--registry=http://evil",
+            "--registry=http://127.0.0.1:9/",
+            "cowsay.tgz",
+            "file:/tmp/x",
+            "file:/tmp/evil",
+            "cowsay@1.5.0",
+            "cowsay --trust",
+            "../cowsay",
+            "",
+        ] {
+            for error in [
+                backend
+                    .install(InstallRequest::new(
+                        &install_plan(Operation::NpmInstall {
+                            package: package.to_owned(),
+                            version: None,
+                            global: true,
+                        }),
+                        &target,
+                    ))
+                    .await
+                    .unwrap_err(),
+                backend
+                    .install_sync(InstallRequest::new(
+                        &install_plan(Operation::NpmInstall {
+                            package: package.to_owned(),
+                            version: None,
+                            global: true,
+                        }),
+                        &target,
+                    ))
+                    .unwrap_err(),
+                backend
+                    .uninstall(UninstallRequest::new(
+                        &uninstall_plan(Operation::NpmUninstall {
+                            package: package.to_owned(),
+                            global: true,
+                        }),
+                        &target,
+                    ))
+                    .await
+                    .unwrap_err(),
+                backend
+                    .uninstall_sync(UninstallRequest::new(
+                        &uninstall_plan(Operation::NpmUninstall {
+                            package: package.to_owned(),
+                            global: true,
+                        }),
+                        &target,
+                    ))
+                    .unwrap_err(),
+                backend
+                    .update(UpdateRequest::new(
+                        &update_plan(Operation::NpmUpdate {
+                            package: package.to_owned(),
+                            global: true,
+                        }),
+                        &target,
+                    ))
+                    .await
+                    .unwrap_err(),
+                backend
+                    .update_sync(UpdateRequest::new(
+                        &update_plan(Operation::NpmUpdate {
+                            package: package.to_owned(),
+                            global: true,
+                        }),
+                        &target,
+                    ))
+                    .unwrap_err(),
+                backend.available_versions(package).await.unwrap_err(),
+                backend.available_version(package).await.unwrap_err(),
+                backend.available_versions_sync(package).unwrap_err(),
+                backend.available_version_sync(package).unwrap_err(),
+            ] {
+                assert!(
+                    matches!(error, Error::Command(toride_runner::Error::Other(_))),
+                    "{package:?}: {error:?}"
+                );
+            }
+        }
+        assert!(fake.calls().is_empty(), "no refusal may dispatch");
+    }
+
+    #[tokio::test]
+    async fn install_refuses_a_version_that_is_not_exact_before_dispatching() {
+        let fake = FakeRunner::new().strict();
+        let backend = backend(&fake);
+        let target = target();
+        for version in [
+            "latest",
+            "file:/tmp/x",
+            "^1.5.0",
+            "1.0",
+            "3.0.x",
+            "",
+            "https://registry.example/cowsay-1.5.0.tgz",
+            "npm:other@1.0.0",
+        ] {
+            for error in [
+                backend
+                    .install(InstallRequest::new(
+                        &install_plan(Operation::NpmInstall {
+                            package: "cowsay".to_owned(),
+                            version: Some(Version::new(version)),
+                            global: true,
+                        }),
+                        &target,
+                    ))
+                    .await
+                    .unwrap_err(),
+                backend
+                    .install_sync(InstallRequest::new(
+                        &install_plan(Operation::NpmInstall {
+                            package: "cowsay".to_owned(),
+                            version: Some(Version::new(version)),
+                            global: true,
+                        }),
+                        &target,
+                    ))
+                    .unwrap_err(),
+            ] {
+                assert!(
+                    matches!(error, Error::Command(toride_runner::Error::Other(_))),
+                    "{version:?}: {error:?}"
+                );
+                assert!(
+                    error.to_string().contains(version) || version.is_empty(),
+                    "{error}"
+                );
+            }
+        }
+        assert!(fake.calls().is_empty(), "no refusal may dispatch");
+    }
+
+    #[tokio::test]
+    async fn every_verb_refuses_global_false_before_dispatching() {
+        let fake = FakeRunner::new().strict();
+        let backend = backend(&fake);
+        let target = target();
+        for error in [
+            backend
+                .install(InstallRequest::new(
+                    &install_plan(Operation::NpmInstall {
+                        package: "cowsay".to_owned(),
+                        version: None,
+                        global: false,
+                    }),
+                    &target,
+                ))
+                .await
+                .unwrap_err(),
+            backend
+                .install_sync(InstallRequest::new(
+                    &install_plan(Operation::NpmInstall {
+                        package: "cowsay".to_owned(),
+                        version: None,
+                        global: false,
+                    }),
+                    &target,
+                ))
+                .unwrap_err(),
+            backend
+                .uninstall(UninstallRequest::new(
+                    &uninstall_plan(Operation::NpmUninstall {
+                        package: "cowsay".to_owned(),
+                        global: false,
+                    }),
+                    &target,
+                ))
+                .await
+                .unwrap_err(),
+            backend
+                .uninstall_sync(UninstallRequest::new(
+                    &uninstall_plan(Operation::NpmUninstall {
+                        package: "cowsay".to_owned(),
+                        global: false,
+                    }),
+                    &target,
+                ))
+                .unwrap_err(),
+            backend
+                .update(UpdateRequest::new(
+                    &update_plan(Operation::NpmUpdate {
+                        package: "cowsay".to_owned(),
+                        global: false,
+                    }),
+                    &target,
+                ))
+                .await
+                .unwrap_err(),
+            backend
+                .update_sync(UpdateRequest::new(
+                    &update_plan(Operation::NpmUpdate {
+                        package: "cowsay".to_owned(),
+                        global: false,
+                    }),
+                    &target,
+                ))
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, Error::Command(toride_runner::Error::Other(_))),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("global scope only"), "{error}");
+        }
+        assert!(fake.calls().is_empty(), "no refusal may dispatch");
+    }
+
+    #[tokio::test]
+    async fn install_accepts_scoped_names_and_exact_versions() {
+        let spec = command("npm", ["install", "-g", "@scope/pkg@1.2.3-beta.1"]);
+        let fake = FakeRunner::new().strict().respond(
+            spec.clone(),
+            toride_runner::CommandOutput::from_stdout("added"),
+        );
+        let backend = backend(&fake);
+        backend
+            .install(InstallRequest::new(
+                &install_plan(Operation::NpmInstall {
+                    package: "@scope/pkg".to_owned(),
+                    version: Some(Version::new("1.2.3-beta.1")),
+                    global: true,
+                }),
+                &target(),
+            ))
+            .await
+            .unwrap();
+        fake.assert_called_with(&spec);
     }
 
     #[tokio::test]
