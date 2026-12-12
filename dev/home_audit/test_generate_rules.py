@@ -84,6 +84,13 @@ class ExtractionTests(unittest.TestCase):
         fix, _ = gen.extract_fix_note('```bash\nexport BOTO_CONFIG="${XDG_CONFIG_HOME}/gcloud/boto"\n```')
         self.assertEqual(fix, 'BOTO_CONFIG="$XDG_CONFIG_HOME/gcloud/boto"')
 
+    def test_unfenced_export_mid_text_extracted(self):
+        # Regression: without re.MULTILINE the unfenced fallback never
+        # matched an export line that is not at the very start of the text.
+        help_text = 'Some prose first.\n\nexport UNFENCED_HOME="$XDG_DATA_HOME/unfenced"\nTrailing prose.\n'
+        fix, _note = gen.extract_fix_note(help_text)
+        self.assertEqual(fix, 'UNFENCED_HOME="$XDG_DATA_HOME/unfenced"')
+
     def test_move_to_prose_extracted(self):
         fix, _ = gen.extract_fix_note(
             "Supported by default.\n\nYou can move the directory to _$XDG_CONFIG_HOME/composer_.\n")
@@ -127,13 +134,27 @@ class BuildRulesTests(unittest.TestCase):
         rules = self.build(programs, data)
         self.assertEqual([r["path"] for r in rules], [".dup"])
 
-    def test_duplicate_agreeing_entries_are_deterministic(self):
+    def test_duplicate_with_partial_override_fails_loudly(self):
+        # Regression: agreeing duplicates with only a group override used
+        # to silently pick entries[0] (alphabetical by source file).
         programs = [("b.json", "btool", [("$HOME/.dup", True, "```\nexport B=1\n```")]),
                     ("a.json", "atool", [("$HOME/.dup", True, "```\nexport A=1\n```")])]
-        rules = self.build(programs, overrides([".dup"], overrides_map={".dup": {"group": "shells"}}))
-        self.assertEqual(rules[0]["tool"], "atool")
-        self.assertEqual(rules[0]["fix"], "A=1")
+        for partial in ({}, {"group": "shells"}, {"group": "shells", "tool": "curated"},
+                        {"group": "shells", "fix": "curated=1"}):
+            with self.subTest(partial=partial), self.assertRaises(gen.GeneratorError):
+                self.build(programs, overrides([".dup"], overrides_map={".dup": partial} if partial else {}))
 
+    def test_duplicate_with_total_override_uses_curated_values(self):
+        # Mirrors .helm in the committed overrides.json: a duplicate path
+        # resolved by a total override (tool+fix+verdict+note+group).
+        programs = [("b.json", "btool", [("$HOME/.dup", True, "```\nexport B=1\n```")]),
+                    ("a.json", "atool", [("$HOME/.dup", True, "```\nexport A=1\n```")])]
+        total = {"group": "shells", "tool": "curated", "verdict": "Relocatable",
+                 "fix": "CURATED=1", "note": None}
+        rules = self.build(programs, overrides([".dup"], overrides_map={".dup": total}))
+        self.assertEqual(rules[0]["tool"], "curated")
+        self.assertEqual(rules[0]["fix"], "CURATED=1")
+        self.assertEqual(rules[0]["verdict"], "Relocatable")
     def test_override_verdict_wins_over_upstream(self):
         # Mirrors curated divergences: .zshenv stays Keep, .claude.json moves.
         programs = [("zsh.json", "zsh", [("$HOME/.zshenv", True, "```\nexport ZDOTDIR=1\n```")]),
@@ -226,6 +247,41 @@ class RenderTests(unittest.TestCase):
         rendered = "\n".join(gen.render_rule(rule(".longtoken", fix=token, note=token)))
         self.assertEqual(rendered.count(token), 2, msg=rendered)  # once in fix, once in note
         self.assertNotIn(token + " " + token, rendered)
+
+    def _reconstruct_wrapped(self, lines):
+        # Undo _wrap_string_lines(8, ...) the way Rust joins continuations:
+        # each part loses its trailing " \\" / "\"," and parts rejoin with
+        # the single separator space that preceded the backslash.
+        self.assertGreater(len(lines), 1, msg=lines)
+        parts = []
+        for i, line in enumerate(lines):
+            self.assertTrue(line.startswith(" " * 8 + '"') or line.startswith(" " * 9), msg=line)
+            parts.append(line[9:-2])
+        return " ".join(parts)
+
+    def test_wrap_preserves_leading_spaces(self):
+        rendered = "  leading spaces and then enough ordinary words to force the wrapper onto multiple lines here"
+        lines = gen._wrap_string_lines(8, rendered)
+        self.assertEqual(self._reconstruct_wrapped(lines), rendered)
+
+    def test_wrap_preserves_trailing_spaces(self):
+        rendered = "ordinary words to force wrapping onto multiple lines with a trailing run of spaces following them   "
+        lines = gen._wrap_string_lines(8, rendered)
+        self.assertEqual(self._reconstruct_wrapped(lines), rendered)
+
+    def test_wrap_preserves_consecutive_spaces(self):
+        rendered = "word  double   triple    quadruple and many more ordinary words to force wrapping across several lines for sure"
+        lines = gen._wrap_string_lines(8, rendered)
+        self.assertEqual(self._reconstruct_wrapped(lines), rendered)
+        for line in lines:
+            self.assertLessEqual(len(line), 100, msg=line)
+
+    def test_wrap_preserves_mixed_spaces_through_render_rule(self):
+        fix = "  FIX=1  and  many more ordinary words follow to make this string long enough to wrap over lines   "
+        region = "\n".join(gen.render_rule(rule(".spaced", fix=fix)))
+        # The fix argument is wrapped; every space must survive.
+        self.assertIn("  FIX=1  and", region)
+        self.assertIn("lines   ", region)
 
     def test_header_has_full_mit_notice_and_rev(self):
         region = gen.render_region([rule(".x")], GROUPS, REV)
@@ -350,6 +406,21 @@ class CliTests(unittest.TestCase):
 
 
 class CommittedFileTests(unittest.TestCase):
+    def test_committed_overrides_are_total_for_upstream_rules(self):
+        # Pins the invariant that makes the re.MULTILINE unfenced-export
+        # fallback (and duplicate handling) drift-free for the committed
+        # RULES: every included upstream path carries a total override,
+        # so extracted tool/verdict/fix/note values are always replaced
+        # before emission.
+        data = gen.load_overrides(Path(__file__).resolve().parent / "overrides.json")
+        toride_only = set(data.get("toride_only", {}))
+        for path in data["included"]:
+            if path in toride_only:
+                continue
+            override = data.get("overrides", {}).get(path, {})
+            for field in ("tool", "verdict", "fix", "note", "group"):
+                self.assertIn(field, override, msg=f"{path} override missing {field}")
+
     def test_committed_home_audit_matches_generator_inputs(self):
         data = gen.load_overrides(Path(__file__).resolve().parent / "overrides.json")
         text = (REPO_ROOT / "crates/toride-fs/src/home_audit.rs").read_text(encoding="utf-8")

@@ -57,6 +57,18 @@ fn platform_asset_keyword() -> Option<String> {
     Some(format!("{os}-{arch}"))
 }
 
+/// Join `home` with `.local/bin`, converting to [`Utf8PathBuf`].
+///
+/// A non-UTF-8 home directory is a [`MiseError::BootstrapFailed`] error,
+/// never an empty path: silently falling back to `""` would extract the
+/// downloaded binary into the current working directory.
+#[cfg_attr(not(feature = "bootstrap"), allow(dead_code))]
+fn home_local_bin(home: &std::path::Path) -> MiseResult<Utf8PathBuf> {
+    Utf8PathBuf::from_path_buf(home.join(".local/bin")).map_err(|e| MiseError::BootstrapFailed {
+        reason: format!("home directory is not valid UTF-8: {}", e.display()),
+    })
+}
+
 /// Attempt to install the `mise` binary using the given method.
 ///
 /// # Errors
@@ -91,7 +103,7 @@ pub async fn install_mise(
 
 #[cfg(feature = "bootstrap")]
 mod github {
-    use super::{BootstrapOptions, platform_asset_keyword};
+    use super::{BootstrapOptions, home_local_bin, platform_asset_keyword};
     use crate::error::{MiseError, MiseResult};
     use camino::Utf8PathBuf;
 
@@ -425,11 +437,12 @@ mod github {
 
         let target_dir = match &opts.target_dir {
             Some(d) => d.clone(),
-            None => dirs::home_dir()
-                .map(|h| Utf8PathBuf::from_path_buf(h.join(".local/bin")).unwrap_or_default())
-                .ok_or_else(|| MiseError::BootstrapFailed {
+            None => {
+                let home = dirs::home_dir().ok_or_else(|| MiseError::BootstrapFailed {
                     reason: "cannot determine home directory for default target".into(),
-                })?,
+                })?;
+                home_local_bin(&home)?
+            }
         };
 
         let bin_path =
@@ -615,6 +628,27 @@ mod tests {
             panic!("expected BootstrapHint error");
         };
         assert!(message.contains("2025.4.0"));
+    }
+
+    #[test]
+    fn home_local_bin_joins_utf8_home() {
+        let home = std::path::PathBuf::from("/home/user");
+        assert_eq!(
+            home_local_bin(&home).expect("utf-8 home converts"),
+            Utf8PathBuf::from("/home/user/.local/bin")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn home_local_bin_rejects_non_utf8_home_instead_of_returning_empty() {
+        use std::os::unix::ffi::OsStringExt;
+        let home = std::path::PathBuf::from(std::ffi::OsString::from_vec(vec![0xff, b'a']));
+        let err = home_local_bin(&home).unwrap_err();
+        assert!(
+            matches!(err, MiseError::BootstrapFailed { .. }),
+            "non-UTF-8 home must fail closed, got {err:?}"
+        );
     }
 
     #[test]

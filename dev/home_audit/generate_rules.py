@@ -107,7 +107,14 @@ def extract_fix_note(help_text):
     Prefers a fenced `export VAR=...` line, then `move ... to $XDG_...`
     prose. Returns (None, note) when no single-line fix is present.
     """
-    export_re = re.compile(r"^\s*export\s+([A-Za-z_][A-Za-z0-9_]*=.*)$")
+    # re.MULTILINE so the unfenced fallback below can match an `export`
+    # line in mid-text; without it `^` only anchors at the string start
+    # and that branch is dead. Enabling it cannot drift the committed
+    # RULES: every included upstream path in overrides.json carries a
+    # total override (tool/verdict/fix/note/group), so the extracted
+    # values this branch produces are always overwritten before emission
+    # (pinned by test_committed_overrides_are_total_for_upstream_rules).
+    export_re = re.compile(r"^\s*export\s+([A-Za-z_][A-Za-z0-9_]*=.*)$", re.MULTILINE)
     for line in _fenced_lines(help_text):
         m = export_re.match(line)
         if m:
@@ -253,8 +260,22 @@ def build_rules(overrides_data, by_path):
                 raise GeneratorError(
                     f"included path {path!r} not found upstream; add it to "
                     "toride_only or remove it from included")
-            rule = extract_rule(entries[0])
             override = overrides.get(path)
+            if len(entries) > 1 and path not in excluded:
+                # Duplicates are otherwise resolved by silently picking
+                # entries[0] (alphabetical by source file). Require a
+                # total tool/fix override so the choice is curated, not
+                # alphabetical -- unless the path is explicitly resolved
+                # in excluded_duplicates above.
+                if not override or "tool" not in override or "fix" not in override:
+                    where = ", ".join(
+                        f"{e['source_file']} ({e['name']})" for e in entries)
+                    raise GeneratorError(
+                        f"duplicate upstream entries for included path {path!r} "
+                        f"({where}) require a total tool/fix override or an "
+                        "excluded_duplicates entry; refusing to pick entries[0] "
+                        "alphabetically")
+            rule = extract_rule(entries[0])
             if override:
                 for field in ("tool", "verdict", "fix", "note", "group"):
                     if field in override:
@@ -270,25 +291,78 @@ def build_rules(overrides_data, by_path):
 def _wrap_string_lines(indent, rendered):
     """Render one quoted string argument, breaking at spaces if >100 cols.
 
-    `rendered` is the escaped content without quotes. Breaks use Rust\n    line continuations (`\\` + newline), which join without the following\n    indentation, so the string value is unchanged.
+    `rendered` is the escaped content without quotes. Breaks use Rust
+    line continuations (`\\` + newline), which join without the following
+    indentation, so the string value is unchanged. Spaces are preserved
+    faithfully: leading, trailing, and consecutive spaces survive. A
+    break consumes exactly one space (the separator rendered before the
+    backslash); when breaking inside a run of spaces, the break is taken
+    at the last space of the run so the continuation line never starts
+    with a space (Rust strips leading whitespace after a continuation,
+    which would silently drop it).
     """
     prefix = " " * indent
     if indent + len(rendered) + 2 + 1 <= MAX_WIDTH:
         return [f'{prefix}"{rendered}",']
-    words = rendered.split(" ")
+    if not rendered.strip(" "):
+        # All spaces: breaking would put spaces at the start of a
+        # continuation line, where Rust strips them. Emit verbatim.
+        return [f'{prefix}"{rendered}",']
     cont_prefix = " " * (indent + 1)
-    parts, current = [], ""
-    for word in words:
-        limit = MAX_WIDTH - 2  # room for ` \\` or `",`
-        cur_prefix = len(prefix) + 1 if not parts else len(cont_prefix)
-        candidate = word if not current else current + " " + word
-        if current and cur_prefix + len(candidate) > limit:
-            parts.append(current)
-            current = word
-        else:
-            current = candidate
-    if current:
-        parts.append(current)
+    # Room for the closing `",` or the continuation ` \\` (2 chars) on top
+    # of the indent and opening quote (indent + 1 chars).
+    max_content = MAX_WIDTH - 2 - (indent + 1)
+    parts = []
+    start = 0
+    text_len = len(rendered)
+    while True:
+        remaining = rendered[start:]
+        if parts and not remaining.strip(" "):
+            # Trailing spaces only: fold them (plus the separator space)
+            # into the previous part instead of starting a continuation
+            # line with spaces Rust would strip.
+            parts[-1] += " " + remaining
+            break
+        if len(remaining) <= max_content:
+            parts.append(remaining)
+            break
+        # Largest break index within the width limit. The chunk is
+        # rendered[start:break]; the single space at `break` is the
+        # separator. Prefer the last space of a run (next char is not a
+        # space) so the next chunk starts with a non-space.
+        limit = start + max_content
+        chosen = None
+        fallback = None
+        for i in range(start + 1, min(limit + 1, text_len - 1)):
+            if rendered[i] != " ":
+                continue
+            fallback = i
+            if rendered[i + 1] != " ":
+                chosen = i
+        if chosen is None and fallback is not None:
+            # Only a space run crossing the limit is in reach: keep all
+            # but the last space of the run on this line (the line may
+            # exceed the width; faithfulness wins, as for a long token).
+            run_end = fallback
+            while run_end + 1 < text_len and rendered[run_end + 1] == " ":
+                run_end += 1
+            chosen = run_end
+        if chosen is None:
+            # No space in reach: the next token alone exceeds the width.
+            # Emit it whole on its own (over-long) line, preserving any
+            # following space run except its last space on this line.
+            space_at = rendered.find(" ", start)
+            if space_at < 0:
+                parts.append(remaining)
+                break
+            run_end = space_at
+            while run_end + 1 < text_len and rendered[run_end + 1] == " ":
+                run_end += 1
+            parts.append(rendered[start:run_end])
+            start = run_end + 1
+            continue
+        parts.append(rendered[start:chosen])
+        start = chosen + 1
     if len(parts) == 1:
         # Single token longer than the width: it cannot be broken at a
         # space, so emit it verbatim once on its own (over-long) line.
@@ -298,7 +372,6 @@ def _wrap_string_lines(indent, rendered):
     lines += [f"{cont_prefix}{part} \\" for part in parts[1:-1]]
     lines.append(f'{cont_prefix}{parts[-1]}",')
     return lines
-
 
 def render_rule(rule):
     path = rust_escape(rule["path"])

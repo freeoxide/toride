@@ -49,6 +49,69 @@
     reason = "all Result fns carry # Errors docs"
 )]
 
+#[cfg(test)]
+pub(crate) mod test_env {
+    //! Shared lock serializing tests that read or mutate process-global
+    //! environment variables, plus an RAII guard restoring saved values.
+
+    use std::ffi::{OsStr, OsString};
+    use std::sync::{Mutex, MutexGuard};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Holds the crate-wide env lock and restores every saved variable on
+    /// drop (including during panic unwinding).
+    pub struct EnvGuard {
+        _lock: MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    impl EnvGuard {
+        /// Acquire the env lock and snapshot `vars` for later restoration.
+        pub fn new(vars: &[&'static str]) -> Self {
+            let lock = ENV_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let saved = vars
+                .iter()
+                .map(|&name| (name, std::env::var_os(name)))
+                .collect();
+            Self { _lock: lock, saved }
+        }
+
+        /// Set `name` to `value`, or remove it when `value` is `None`.
+        #[allow(
+            unsafe_code,
+            reason = "edition 2024 makes set_var unsafe; the guard holds the crate env lock"
+        )]
+        #[allow(
+            clippy::unused_self,
+            reason = "the guard proves the env lock is held; mutation itself needs no fields"
+        )]
+        pub fn set(&self, name: &'static str, value: Option<&OsStr>) {
+            match value {
+                Some(value) => unsafe { std::env::set_var(name, value) },
+                None => unsafe { std::env::remove_var(name) },
+            }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        #[allow(
+            unsafe_code,
+            reason = "edition 2024 makes set_var unsafe; the guard holds the crate env lock"
+        )]
+        fn drop(&mut self) {
+            for (name, value) in self.saved.iter().rev() {
+                match value {
+                    Some(value) => unsafe { std::env::set_var(name, value) },
+                    None => unsafe { std::env::remove_var(name) },
+                }
+            }
+        }
+    }
+}
+
 pub mod atomic;
 pub mod error;
 pub mod expand;
