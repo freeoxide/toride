@@ -522,7 +522,9 @@ pub const MAX_AUTH_TRIES_LIMIT: u32 = 100;
 ///
 /// Upserts the first global occurrence (later occurrences are consolidated into
 /// it: OpenSSH uses first-obtained-wins, so they are dead config) or appends
-/// the directive before the first `Match`/`Host` block when absent.
+/// the directive before the first top-level `Include`/`Match`/`Host` block
+/// when absent (an existing occurrence shadowed by an `Include` is likewise
+/// relocated before it).
 /// `Match`-scoped lines are untouched. The [`YesNo`] type is the allowlist, so
 /// an invalid spelling is unrepresentable.
 ///
@@ -663,7 +665,27 @@ pub fn set_port(ast: &mut ConfigAst, port: u16, listener_verified: bool) -> Resu
     let value = port.to_string();
     match indices.first() {
         Some(&first) => {
-            if let ConfigNode::Directive(d) = &mut ast.nodes[first]
+            // Keep the authoritative `Port` line ahead of a top-level
+            // `Include`, mirroring `upsert_global_single_value`: a `Port`
+            // after the drop-ins is at best confusing (and list-order
+            // dependent for readers), so relocate it before the first
+            // `Include` rather than leaving it shadowed behind them.
+            if matches!(first_include_index(ast), Some(include_idx) if include_idx < first) {
+                let ConfigNode::Directive(mut relocated) = ast.nodes[first].clone() else {
+                    return Err(toride_ssh_core::Error::SshdConfigInvalid(
+                        "refusing to edit Port: internal error reading the global occurrence"
+                            .to_owned(),
+                    ));
+                };
+                if relocated.value != value {
+                    relocated.value.clone_from(&value);
+                    relocated.comment = None;
+                }
+                ast.nodes.remove(first);
+                let include_pos = first_include_index(ast).unwrap_or(ast.nodes.len());
+                ast.nodes
+                    .insert(include_pos, ConfigNode::Directive(relocated));
+            } else if let ConfigNode::Directive(d) = &mut ast.nodes[first]
                 && d.value != value
             {
                 d.value = value;
@@ -895,8 +917,34 @@ fn apply_action_to_users(users: &mut Vec<String>, user: &str, action: Action) {
     }
 }
 
+/// Returns `true` for a top-level `Include` directive.
+///
+/// Only top-level nodes are considered: an `Include` nested inside a
+/// `Match`/`Host` block is block-scoped and does not pull drop-ins into the
+/// global section ahead of the directives edited here.
+fn is_include_directive(node: &ConfigNode) -> bool {
+    matches!(node, ConfigNode::Directive(d) if d.keyword.eq_ignore_ascii_case("Include"))
+}
+
+/// Index of the first top-level `Include` directive, if any.
+///
+/// OpenSSH `sshd_config(5)` uses first-obtained-wins semantics, and modern
+/// distributions (Ubuntu 22.04+, Debian 12+, RHEL/Fedora 9+) start
+/// `sshd_config` with `Include /etc/ssh/sshd_config.d/*.conf`. A global
+/// directive placed *after* that line is silently shadowed by any drop-in
+/// setting the same keyword, so authoritative directives must land before
+/// the first `Include`.
+fn first_include_index(ast: &ConfigAst) -> Option<usize> {
+    ast.nodes.iter().position(is_include_directive)
+}
+
 /// Append a new global `<key> <value>` directive, placed before the first
-/// `Match`/`Host` block (or at the end if there are none).
+/// top-level `Include`, `Match`/`Host` block, or at the end if there are none
+/// (whichever comes first).
+///
+/// Placing the directive before a top-of-file `Include` is load-bearing:
+/// under first-obtained-wins semantics, a drop-in setting the same keyword
+/// would otherwise shadow the newly appended directive.
 fn append_global_directive(ast: &mut ConfigAst, key: &str, value: &str) {
     let directive = ConfigNode::Directive(Box::new(DirectiveData {
         keyword: key.to_owned(),
@@ -909,7 +957,10 @@ fn append_global_directive(ast: &mut ConfigAst, key: &str, value: &str) {
     let insert_pos = ast
         .nodes
         .iter()
-        .position(|n| matches!(n, ConfigNode::HostBlock(_) | ConfigNode::MatchBlock(_)))
+        .position(|n| {
+            matches!(n, ConfigNode::HostBlock(_) | ConfigNode::MatchBlock(_))
+                || is_include_directive(n)
+        })
         .unwrap_or(ast.nodes.len());
 
     ast.nodes.insert(insert_pos, directive);
@@ -933,9 +984,15 @@ fn global_directive_indices(ast: &ConfigAst, key: &str) -> Vec<usize> {
 /// (keeping its separator and indentation), and later occurrences are deleted:
 /// these keywords are first-obtained-wins in OpenSSH, so occurrences 2..N are
 /// dead config and the merge is lossless from the daemon's perspective. When
-/// no global occurrence exists, one is appended before the first `Match`/`Host`
-/// block via [`append_global_directive`]. `Match`-scoped occurrences are never
-/// touched.
+/// no global occurrence exists, one is appended before the first top-level
+/// `Include`/`Match`/`Host` block via [`append_global_directive`].
+/// `Match`-scoped occurrences are never touched.
+///
+/// When a top-level `Include` precedes the first existing occurrence, that
+/// occurrence is shadowed by any drop-in setting the same keyword, so it is
+/// *relocated* before the first `Include` (with the new value) and the stale
+/// in-place line is removed rather than edited where it sits. When no
+/// `Include` precedes the occurrence, the in-place update is unchanged.
 ///
 /// The first occurrence's inline comment is dropped whenever the value changes
 /// (it would otherwise describe a stale value) and is left untouched on an
@@ -969,6 +1026,38 @@ fn upsert_global_single_value(ast: &mut ConfigAst, key: &str, value: &str) -> Re
             "{key} appears {} times in sshd_config; consolidating into the first occurrence",
             indices.len()
         );
+    }
+
+    // A top-level `Include` before the first occurrence shadows it under
+    // first-obtained-wins semantics: editing it in place would leave the
+    // authoritative value behind the drop-ins. Relocate the (updated)
+    // directive before the first `Include` instead, dropping every stale
+    // occurrence. Without a preceding `Include`, fall through to the
+    // byte-preserving in-place update below.
+    if matches!(first_include_index(ast), Some(include_idx) if include_idx < first) {
+        tracing::warn!(
+            "{key} follows a top-level Include in sshd_config; moving it before the Include so it is not shadowed by drop-ins"
+        );
+        let ConfigNode::Directive(mut relocated) = ast.nodes[first].clone() else {
+            return Err(toride_ssh_core::Error::SshdConfigInvalid(format!(
+                "refusing to edit {key}: internal error reading the first global occurrence"
+            )));
+        };
+        if relocated.value != value {
+            value.clone_into(&mut relocated.value);
+            relocated.comment = None;
+        }
+        // Remove every existing occurrence (reverse keeps indices valid),
+        // then re-insert the updated directive right before the `Include`.
+        // Leading comments/blank lines before the `Include` stay ahead of
+        // both, so the inserted line renders cleanly on its own line.
+        for &i in indices.iter().rev() {
+            ast.nodes.remove(i);
+        }
+        let include_pos = first_include_index(ast).unwrap_or(ast.nodes.len());
+        ast.nodes
+            .insert(include_pos, ConfigNode::Directive(relocated));
+        return Ok(());
     }
 
     if let ConfigNode::Directive(d) = &mut ast.nodes[first]
@@ -1514,15 +1603,64 @@ mod tests {
     // We point TORIDE_SSHD_EDIT_LOCK at a temp file so edit() acquires a
     // real flock we clean up, exercising the actual lock path.
 
+    // --- `TORIDE_SSHD_EDIT_LOCK` env-mutation serialization -----------------
+    //
+    // The tests below mutate the process-global `TORIDE_SSHD_EDIT_LOCK` env
+    // var while the default test harness runs tests in parallel threads, so
+    // concurrent set/remove calls race (and are UB-adjacent under edition
+    // 2024's unsafe env API). A static mutex held for the whole test, plus an
+    // RAII guard restoring the previous value on `Drop` (even on panic),
+    // serializes them — the same pattern as `resolve.test.rs`'s `ENV_LOCK`.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn acquire_env_lock() -> std::sync::MutexGuard<'static, ()> {
+        // Ignore poisoning so a panicking test does not cascade-fail others.
+        ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// RAII guard holding [`ENV_LOCK`] and restoring `TORIDE_SSHD_EDIT_LOCK`
+    /// to its previous value on drop.
+    struct SshdEditLockEnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        original: Option<std::ffi::OsString>,
+    }
+
+    impl SshdEditLockEnvGuard {
+        fn set(path: &std::path::Path) -> Self {
+            let lock = acquire_env_lock();
+            let original = std::env::var_os(SSHD_EDIT_LOCK_ENV);
+            // SAFETY: `ENV_LOCK` is held for the guard's whole lifetime,
+            // serializing env mutation across the test process.
+            unsafe {
+                std::env::set_var(SSHD_EDIT_LOCK_ENV, path);
+            }
+            Self {
+                _lock: lock,
+                original,
+            }
+        }
+    }
+
+    impl Drop for SshdEditLockEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: this guard only exists while `ENV_LOCK` is held (the
+            // `_lock` field drops after `Drop::drop` runs), so the restore
+            // also happens under the lock, and runs even on panic unwind.
+            unsafe {
+                match &self.original {
+                    Some(val) => std::env::set_var(SSHD_EDIT_LOCK_ENV, val),
+                    None => std::env::remove_var(SSHD_EDIT_LOCK_ENV),
+                }
+            }
+        }
+    }
+
     fn drive_edit_on_runtime(rt: &tokio::runtime::Runtime) {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let lock = dir.path().join("sshd-edit-async.lock");
-        // SAFETY: tests are single-threaded by convention here; the env var is
-        // process-global but scoped to this test's lifetime and restored on
-        // exit. edition-2024 makes set_var unsafe.
-        unsafe {
-            std::env::set_var(SSHD_EDIT_LOCK_ENV, &lock);
-        }
+        let _env_guard = SshdEditLockEnvGuard::set(&lock);
 
         // The closure records that it actually ran (proving edit() reached and
         // executed the critical section, not just the lock acquire).
@@ -1540,10 +1678,8 @@ mod tests {
             .await
         });
 
-        // SAFETY: restore env (best-effort) on the way out.
-        unsafe {
-            std::env::remove_var(SSHD_EDIT_LOCK_ENV);
-        }
+        // `_env_guard` restores the previous env value on drop (and releases
+        // `ENV_LOCK`) at the end of this helper, including on panic.
 
         // The save() step is expected to fail on a host without sshd/root
         // (SshdNotFound / SudoFailed / Io). That is NOT the bug. The bug was a
@@ -1878,6 +2014,140 @@ mod tests {
         assert_lossless_pin(|a| set_password_authentication(a, YesNo::No), input, input);
     }
 
+    // --- top-of-file `Include` (first-obtained-wins shadowing) ------------
+    //
+    // Ubuntu 22.04+/Debian 12+/RHEL 9+ `sshd_config` starts with
+    // `Include /etc/ssh/sshd_config.d/*.conf`. Because OpenSSH uses
+    // first-obtained-wins, an authoritative directive placed after that line
+    // is silently shadowed by any drop-in setting the same keyword.
+
+    #[test]
+    fn set_inserts_before_top_of_file_include() {
+        let mut a = ast("Include /etc/ssh/sshd_config.d/*.conf\nPort 22\n");
+        set_password_authentication(&mut a, YesNo::No).unwrap();
+        let out = a.to_string_lossless();
+        assert_eq!(
+            out,
+            "PasswordAuthentication no\nInclude /etc/ssh/sshd_config.d/*.conf\nPort 22\n"
+        );
+        assert_eq!(
+            get_global_directive(&a, "PasswordAuthentication"),
+            Some("no")
+        );
+        assert!(
+            out.find("PasswordAuthentication").unwrap() < out.find("Include").unwrap(),
+            "directive must precede the Include: {out}"
+        );
+    }
+
+    #[test]
+    fn set_inserts_before_include_after_leading_comments_and_before_match() {
+        assert_lossless_pin(
+            |a| set_password_authentication(a, YesNo::No),
+            "# header\n\nInclude /etc/ssh/sshd_config.d/*.conf\nMatch User foo\n    \
+             PasswordAuthentication yes\n",
+            "# header\n\nPasswordAuthentication no\nInclude /etc/ssh/sshd_config.d/*.conf\n\
+             Match User foo\n    PasswordAuthentication yes\n",
+        );
+    }
+
+    #[test]
+    fn set_relocates_directive_shadowed_by_top_include() {
+        let mut a = ast("Include /etc/ssh/sshd_config.d/*.conf\nPasswordAuthentication yes\n");
+        set_password_authentication(&mut a, YesNo::No).unwrap();
+        let out = a.to_string_lossless();
+        assert_eq!(
+            out,
+            "PasswordAuthentication no\nInclude /etc/ssh/sshd_config.d/*.conf\n"
+        );
+        assert_eq!(
+            out.matches("PasswordAuthentication").count(),
+            1,
+            "no stale occurrence left behind: {out}"
+        );
+        assert!(!out.contains("PasswordAuthentication yes"));
+        assert_eq!(
+            get_global_directive(&a, "PasswordAuthentication"),
+            Some("no")
+        );
+    }
+
+    #[test]
+    fn set_relocates_idempotent_directive_shadowed_by_top_include() {
+        // The value already matches, but sitting after the `Include` it is
+        // still shadowable by a drop-in, so it must move (keeping its
+        // still-accurate inline comment).
+        assert_lossless_pin(
+            |a| set_password_authentication(a, YesNo::No),
+            "Include /etc/ssh/sshd_config.d/*.conf\nPasswordAuthentication no #hardened\n",
+            "PasswordAuthentication no #hardened\nInclude /etc/ssh/sshd_config.d/*.conf\n",
+        );
+    }
+
+    #[test]
+    fn set_updates_in_place_when_directive_precedes_include() {
+        // No relocation when the first occurrence already wins over the
+        // drop-ins: the in-place, byte-preserving update must stay.
+        assert_lossless_pin(
+            |a| set_password_authentication(a, YesNo::No),
+            "Port 22\nPasswordAuthentication yes\nInclude /etc/ssh/sshd_config.d/*.conf\n",
+            "Port 22\nPasswordAuthentication no\nInclude /etc/ssh/sshd_config.d/*.conf\n",
+        );
+        // A dead duplicate after the `Include` consolidates into the first
+        // (pre-Include) occurrence.
+        assert_lossless_pin(
+            |a| set_password_authentication(a, YesNo::No),
+            "PasswordAuthentication yes\nInclude /etc/ssh/sshd_config.d/*.conf\n\
+             PasswordAuthentication yes\n",
+            "PasswordAuthentication no\nInclude /etc/ssh/sshd_config.d/*.conf\n",
+        );
+    }
+
+    #[test]
+    fn set_relocates_other_single_value_directives_shadowed_by_include() {
+        assert_lossless_pin(
+            |a| set_permit_root_login(a, PermitRootLogin::No),
+            "Include /etc/ssh/sshd_config.d/*.conf\nPermitRootLogin yes\nMatch User foo\n    \
+             PermitRootLogin yes\n",
+            "PermitRootLogin no\nInclude /etc/ssh/sshd_config.d/*.conf\nMatch User foo\n    \
+             PermitRootLogin yes\n",
+        );
+        // Multiple shadowed occurrences consolidate to the single relocated line.
+        assert_lossless_pin(
+            |a| set_max_auth_tries(a, 3),
+            "Include /etc/ssh/sshd_config.d/*.conf\nMaxAuthTries 6\nMaxAuthTries 2\n",
+            "MaxAuthTries 3\nInclude /etc/ssh/sshd_config.d/*.conf\n",
+        );
+    }
+
+    #[test]
+    fn set_port_relocates_shadowed_directive_before_include() {
+        assert_lossless_pin(
+            |a| set_port(a, 2222, true),
+            "Include /etc/ssh/sshd_config.d/*.conf\nPort 22\n",
+            "Port 2222\nInclude /etc/ssh/sshd_config.d/*.conf\n",
+        );
+    }
+
+    #[test]
+    fn append_via_add_user_inserts_before_top_include() {
+        let mut a = ast("Include /etc/ssh/sshd_config.d/*.conf\n");
+        add_user_to_allow(&mut a, "alice").unwrap();
+        assert_eq!(
+            a.to_string_lossless(),
+            "AllowUsers alice\nInclude /etc/ssh/sshd_config.d/*.conf\n"
+        );
+    }
+
+    #[test]
+    fn set_inserts_before_lowercase_include() {
+        assert_lossless_pin(
+            |a| set_password_authentication(a, YesNo::No),
+            "include /etc/ssh/sshd_config.d/*.conf\n",
+            "PasswordAuthentication no\ninclude /etc/ssh/sshd_config.d/*.conf\n",
+        );
+    }
+
     #[test]
     fn edit_refusal_short_circuits_before_privileged_save() {
         // A setter refusal inside the edit closure must surface as the setter's
@@ -1889,19 +2159,14 @@ mod tests {
         // contract, unreachable from this crate without sshd.)
         let dir = tempfile::TempDir::new().expect("temp dir");
         let lock = dir.path().join("sshd-setter-refusal.lock");
-        // SAFETY: test-local env override, same pattern as
-        // drive_edit_on_runtime above; removed right after the await.
-        unsafe {
-            std::env::set_var(SSHD_EDIT_LOCK_ENV, &lock);
-        }
+        // RAII env override (serialized by `ENV_LOCK`, restored on drop),
+        // same pattern as `drive_edit_on_runtime` above.
+        let _env_guard = SshdEditLockEnvGuard::set(&lock);
         let result = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("runtime")
             .block_on(async { edit(false, |ast| set_port(ast, 2222, false)).await });
-        unsafe {
-            std::env::remove_var(SSHD_EDIT_LOCK_ENV);
-        }
         let err = result.expect_err("unverified set_port must refuse");
         assert!(
             matches!(err, toride_ssh_core::Error::SshdConfigInvalid(ref m)

@@ -1790,7 +1790,7 @@ fn expand_resolved_identity_agent() {
 #[test]
 fn resolve_pass_default_canonicalized_false() {
     // A resolved host from resolve_pass should have canonicalized = false.
-    use super::ast;
+    use crate::ast;
     let ast = ast::parse("Host example\n  HostName example.com\n");
     let resolved = resolve_pass(&ast, "example", "example", "user", false);
     assert!(!resolved.canonicalized);

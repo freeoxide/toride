@@ -80,12 +80,18 @@ impl<'a> ConfigService<'a> {
         }
 
         let path = path.to_path_buf();
+        let cache_path = path.clone();
         tokio::task::spawn_blocking(move || {
             toride_fs::atomic_write_with_perms(&path, &content, 0o600)
         })
         .await
         .map_err(|e| Error::TaskFailed(e.to_string()))?
         .map_err(|e| Error::ConfigWriteFailed(e.to_string()))?;
+
+        // The atomic replace swapped the file under the cache: drop any
+        // memoized parse/content for this path so the next load re-reads
+        // the bytes just written instead of serving the pre-save entry.
+        cache::invalidate(&cache_path);
 
         Ok(())
     }
