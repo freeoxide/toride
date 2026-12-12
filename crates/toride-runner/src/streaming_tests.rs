@@ -816,4 +816,42 @@ mod tests {
             "secret was not redacted in chunks"
         );
     }
+
+    /// Regression (B1), end to end: `redact(true)` with no scrubbable
+    /// secret (`max_secret_len == 0`) on a 16 KiB newline-free producer
+    /// must still deliver line events at EOF. Previously the bounded
+    /// flush emitted chunk events only and drained the buffer, so the
+    /// EOF flush saw an empty buffer and no `StdoutLine` was emitted.
+    #[tokio::test]
+    async fn streaming_redacted_no_secret_newline_free_preserves_lines_at_eof() {
+        let runner = TokioRunner;
+        let payload = "x".repeat(16 * 1024);
+        let spec = CommandSpec::new("bash")
+            .args(["-c", "head -c 16384 /dev/zero | tr '\\0' 'x'"])
+            .redact(true);
+        let mut sink = CollectingSink::default();
+
+        let output = runner.run_streaming(&spec, &mut sink).await.unwrap();
+        assert!(output.success);
+        assert_eq!(output.stdout, payload);
+
+        let mut chunk_text = String::new();
+        let mut line_text = String::new();
+        let mut line_count = 0usize;
+        for event in &sink.events {
+            match event {
+                CommandEvent::StdoutChunk(bytes) => {
+                    chunk_text.push_str(&String::from_utf8_lossy(bytes));
+                }
+                CommandEvent::StdoutLine(line) => {
+                    line_count += 1;
+                    line_text.push_str(line);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(chunk_text, payload, "concatenated chunks mismatch");
+        assert!(line_count > 0, "no StdoutLine events emitted at EOF");
+        assert_eq!(line_text, payload, "concatenated line events mismatch");
+    }
 }

@@ -1104,7 +1104,8 @@ fn secret_crossing_start(text: &str, secret: &str, cut: usize) -> Option<usize> 
 }
 
 /// Flush the safe prefix of a newline-free redacted `line_buf` as a chunk
-/// event, retaining a tail of at least the longest secret length.
+/// event and as a line segment, retaining a tail of at least the longest
+/// secret length.
 ///
 /// The desired cut keeps `max_secret_len` bytes in the tail, adjusted
 /// backward to a char boundary (so the tail only grows), and then
@@ -1112,6 +1113,17 @@ fn secret_crossing_start(text: &str, secret: &str, cut: usize) -> Option<usize> 
 /// A secret that is incomplete at the end of the buffer therefore starts
 /// inside the retained tail, and a complete secret is never split across
 /// the emitted prefix: both cases would otherwise leak a fragment.
+///
+/// Newline-free redacted streams exceeding
+/// `STREAM_READ_BUF + max_secret_len` flush as bounded chunk + line
+/// segments, so memory stays bounded without dropping line-event payload:
+/// chunk events concatenate to the whole redacted stream and line events
+/// concatenate to that same stream, each byte emitted exactly once in
+/// each form. This includes `max_secret_len == 0`, where the whole
+/// buffer is the safe prefix and may be drained here; the buffered
+/// prefix is still delivered as a line segment, so the EOF flush in
+/// [`flush_stream_line`] correctly has nothing left rather than
+/// silently dropping the final line event.
 #[cfg(feature = "stream")]
 async fn flush_redacted_prefix(
     kind: StreamKind,
@@ -1152,7 +1164,12 @@ async fn flush_redacted_prefix(
     let prefix: String = line_buf.drain(..cut).collect();
     let redacted = crate::display::redact_output(spec, &prefix);
     sink.on_event(kind.chunk_event(redacted.as_bytes().to_vec()))
-        .await
+        .await?;
+    // Emit the flushed prefix as a line segment too, matching
+    // `flush_stream_line`: dropping it here would lose that span from
+    // the line-event stream (and, when `max_secret_len == 0` drains the
+    // whole buffer, would leave no line event at all).
+    sink.on_event(kind.line_event(redacted)).await
 }
 
 /// Forward one raw chunk to the sink, emitting both the chunk event and any
@@ -1179,12 +1196,13 @@ async fn flush_redacted_prefix(
 ///
 /// Under redact the buffer is also bounded on newline-free streams: once
 /// the held partial line exceeds `STREAM_READ_BUF + max_secret_len`, the
-/// safe prefix is scrubbed and emitted as a chunk event (see
-/// `flush_redacted_prefix`) while a tail of at least `max_secret_len`
-/// bytes is retained, so a secret straddling the flush cannot slip
-/// through unredacted. A secret is assumed not to contain a newline,
-/// matching the assumption of the captured-output scrubber, so newline
-/// boundaries are safe split points.
+/// safe prefix is scrubbed and emitted as bounded chunk + line segments
+/// (see `flush_redacted_prefix`) while a tail of at least
+/// `max_secret_len` bytes is retained, so a secret straddling the flush
+/// cannot slip through unredacted and no line-event payload is dropped.
+/// A secret is assumed not to contain a newline, matching the assumption
+/// of the captured-output scrubber, so newline boundaries are safe split
+/// points.
 ///
 /// UTF-8 is decoded across chunk boundaries via `pending_utf8` (see
 /// `decode_utf8_chunk`), so a multi-byte character split by a read is
@@ -1310,6 +1328,17 @@ async fn emit_complete_lines(
 /// read, so the flush emits only the line form. Either way a sink
 /// concatenating chunk events observes each byte exactly once, and the
 /// final line event is emitted in both modes.
+///
+/// Newline-free redacted streams exceeding
+/// `STREAM_READ_BUF + max_secret_len` never reach this flush with the
+/// full line buffered: [`flush_redacted_prefix`] emits bounded chunk +
+/// line segments as they become safe, so memory stays bounded without
+/// dropping line-event payload. When `max_secret_len == 0` that bounded
+/// flush may drain the entire buffer (including the final segment at
+/// EOF); this flush then correctly has nothing left to emit, and the
+/// line events already delivered by the bounded segments are the final
+/// line event(s) — concatenating line events still yields the whole
+/// redacted stream rather than zero `StdoutLine` events.
 #[cfg(feature = "stream")]
 async fn flush_stream_line(
     kind: StreamKind,
@@ -2603,8 +2632,133 @@ mod tests {
             "crossing secret leaked: {chunk_text:.80}..."
         );
         assert!(chunk_text.contains("***"));
-        assert_eq!(collecting_lines(&sink), vec!["***yyyyy".to_owned()]);
+        // The flushed prefix is emitted as a line segment as well as a
+        // chunk, so concatenating line events yields the whole redacted
+        // stream (the `x` prefix plus the retained, redacted tail).
+        assert_eq!(
+            collecting_lines(&sink),
+            vec!["x".repeat(20095), "***yyyyy".to_owned()]
+        );
+        assert_eq!(collecting_lines(&sink).concat(), chunk_text);
     }
+
+    /// Regression (B1): `redact(true)` with no scrubbable secret
+    /// (`max_secret_len == 0`, here a 2-byte `--token` value below
+    /// `MIN_SUBSTRING_SCRUB_LEN`) on a newline-free stream that is an
+    /// exact multiple of `STREAM_READ_BUF` must preserve both event
+    /// forms at EOF. Previously the bounded flush drained the whole
+    /// buffer as a chunk only, so `flush_stream_line` saw an empty
+    /// buffer and emitted zero line events.
+    #[cfg(feature = "stream")]
+    #[tokio::test]
+    async fn stream_forward_redacted_no_scrubbable_secret_preserves_chunk_and_lines() {
+        let spec = CommandSpec::new("tool")
+            .args(["--token", "ab"])
+            .redact(true);
+        let payload = "x".repeat(2 * STREAM_READ_BUF);
+        let mut line_buf = String::new();
+        let mut pending: Vec<u8> = Vec::new();
+        let mut sink = CollectingSink::default();
+        for chunk in payload.as_bytes().chunks(STREAM_READ_BUF) {
+            forward_stream_chunk(
+                StreamKind::Stdout,
+                chunk,
+                &mut line_buf,
+                &mut pending,
+                &spec,
+                &mut sink,
+            )
+            .await
+            .unwrap();
+        }
+        flush_stream_line(
+            StreamKind::Stdout,
+            &mut line_buf,
+            &mut pending,
+            &spec,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            collecting_chunk_bytes(&sink),
+            payload.as_bytes(),
+            "concatenated chunks must equal the full payload exactly once"
+        );
+        let lines = collecting_lines(&sink);
+        assert!(
+            !lines.is_empty(),
+            "no StdoutLine events emitted for the newline-free stream"
+        );
+        assert_eq!(
+            lines.concat(),
+            payload,
+            "concatenated line events must equal the full payload"
+        );
+    }
+
+    /// Regression (B1): a secret longer than `STREAM_READ_BUF`
+    /// (`max_secret_len > STREAM_READ_BUF`) on a newline-free stream
+    /// exceeding `STREAM_READ_BUF + max_secret_len` must be redacted in
+    /// both chunk and line events, with `line_buf` staying bounded.
+    #[cfg(feature = "stream")]
+    #[tokio::test]
+    async fn stream_forward_redacted_long_secret_redacts_chunk_and_lines_bounded() {
+        let secret = "S".repeat(9 * 1024);
+        assert!(secret.len() > STREAM_READ_BUF);
+        let spec = CommandSpec::new("tool")
+            .args(["--token", secret.as_str()])
+            .redact(true);
+        let payload = format!("{}{}{}", "x".repeat(9000), secret, "y".repeat(9000));
+        let expected = format!("{}***{}", "x".repeat(9000), "y".repeat(9000));
+        let mut line_buf = String::new();
+        let mut pending: Vec<u8> = Vec::new();
+        let mut sink = CollectingSink::default();
+        for chunk in payload.as_bytes().chunks(STREAM_READ_BUF) {
+            forward_stream_chunk(
+                StreamKind::Stdout,
+                chunk,
+                &mut line_buf,
+                &mut pending,
+                &spec,
+                &mut sink,
+            )
+            .await
+            .unwrap();
+            assert!(
+                line_buf.len() <= STREAM_READ_BUF + 2 * secret.len(),
+                "line_buf unbounded: {} bytes retained",
+                line_buf.len()
+            );
+        }
+        flush_stream_line(
+            StreamKind::Stdout,
+            &mut line_buf,
+            &mut pending,
+            &spec,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        let chunk_text = String::from_utf8(collecting_chunk_bytes(&sink)).unwrap();
+        assert_eq!(chunk_text, expected, "concatenated chunks mismatch");
+        assert!(
+            !chunk_text.contains(secret.as_str()),
+            "long secret leaked in chunk events"
+        );
+        let lines = collecting_lines(&sink);
+        assert!(!lines.is_empty(), "no StdoutLine events emitted");
+        assert_eq!(
+            lines.concat(),
+            expected,
+            "concatenated line events mismatch"
+        );
+        assert!(
+            !lines.concat().contains(secret.as_str()),
+            "long secret leaked in line events"
+        );
+    }
+
     /// A sink that discards events, to exercise the configured streaming path.
     #[cfg(feature = "stream")]
     struct NullSink;
