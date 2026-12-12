@@ -1064,6 +1064,8 @@ fn direct_package_takes_no_version_pin() {
 fn url_and_sha256_are_rejected_on_manager_methods() {
     for (method, extra) in [
         ("cargo", "url = \"https://example.test/hello-tool\"\n"),
+        ("bun", "url = \"https://example.test/hello-tool\"\n"),
+        ("pnpm", "sha256 = \"a\"\n"),
         ("brew", "sha256 = \"a\"\n"),
         (
             "mise",
@@ -1184,6 +1186,212 @@ fn preview_reports_an_unsupported_direct_archive() {
         reason.contains("cannot extract"),
         "a .zip artifact is refused at plan time: {reason}"
     );
+}
+
+// ── [[packages]] methods = "bun" and "pnpm" ────────────────────────────
+
+fn bun_pnpm_package_toml(name: &str, method: &str, version: Option<&str>) -> String {
+    let version_line = version.map_or_else(String::new, |v| format!("version = \"{v}\"\n"));
+    format!(
+        "template = \"1\"\nid = \"d\"\nname = \"n\"\n[[packages]]\nname = \"{name}\"\nmethod = \"{method}\"\n{version_line}"
+    )
+}
+
+#[test]
+fn bun_and_pnpm_packages_parse_with_and_without_version() {
+    for (name, method, version, expected) in [
+        (
+            "typescript",
+            "bun",
+            None,
+            InstallMethod::Bun {
+                package: "typescript".to_string(),
+                version: None,
+            },
+        ),
+        (
+            "typescript",
+            "bun",
+            Some("5.4.5"),
+            InstallMethod::Bun {
+                package: "typescript".to_string(),
+                version: Some("5.4.5".to_string()),
+            },
+        ),
+        (
+            "typescript",
+            "pnpm",
+            None,
+            InstallMethod::Pnpm {
+                package: "typescript".to_string(),
+                version: None,
+            },
+        ),
+        (
+            "typescript",
+            "pnpm",
+            Some("5.4.5"),
+            InstallMethod::Pnpm {
+                package: "typescript".to_string(),
+                version: Some("5.4.5".to_string()),
+            },
+        ),
+        (
+            "@types/node",
+            "pnpm",
+            Some("22.0.0"),
+            InstallMethod::Pnpm {
+                package: "@types/node".to_string(),
+                version: Some("22.0.0".to_string()),
+            },
+        ),
+        (
+            "@types/node",
+            "bun",
+            Some("22.0.0"),
+            InstallMethod::Bun {
+                package: "@types/node".to_string(),
+                version: Some("22.0.0".to_string()),
+            },
+        ),
+    ] {
+        let template =
+            parse_str(&bun_pnpm_package_toml(name, method, version)).unwrap_or_else(|e| {
+                panic!("method {method:?} package {name:?} must parse: {e}");
+            });
+        assert_eq!(template.packages.len(), 1);
+        assert_eq!(template.packages[0].name, name);
+        assert_eq!(template.packages[0].method, expected);
+    }
+}
+
+#[test]
+fn bun_and_pnpm_preview_shows_the_planned_global_install() {
+    let template = parse_str(
+        "template = \"1\"\nid = \"d\"\nname = \"n\"\n\
+         [[packages]]\nname = \"typescript\"\nmethod = \"bun\"\nversion = \"5.4.5\"\n\
+         [[packages]]\nname = \"@types/node\"\nmethod = \"pnpm\"\n",
+    )
+    .unwrap();
+    let shown = preview(
+        &template,
+        &ufw_kit::cloudflare::embedded_fallback(),
+        &Target::host(),
+    )
+    .unwrap();
+    assert_eq!(shown.packages.len(), 2);
+    let bun_summary = shown.packages[0].plan.as_ref().unwrap();
+    assert!(bun_summary.contains("[bun]"), "bun plan: {bun_summary}");
+    assert!(
+        bun_summary.contains("install bun package `typescript@5.4.5` globally"),
+        "bun plan must show the pinned global install: {bun_summary}"
+    );
+    assert!(
+        bun_summary.contains("bun add -g typescript@5.4.5"),
+        "bun plan must show the argv: {bun_summary}"
+    );
+    let pnpm_summary = shown.packages[1].plan.as_ref().unwrap();
+    assert!(pnpm_summary.contains("[pnpm]"), "pnpm plan: {pnpm_summary}");
+    assert!(
+        pnpm_summary.contains("install pnpm package `@types/node` globally"),
+        "pnpm plan must show the global install: {pnpm_summary}"
+    );
+    assert!(
+        pnpm_summary.contains("pnpm add -g @types/node"),
+        "pnpm plan must show the argv: {pnpm_summary}"
+    );
+}
+
+#[test]
+fn bun_and_pnpm_preview_refuses_non_exact_versions_and_non_names() {
+    for (name, method, version, needle) in [
+        (
+            "typescript",
+            "bun",
+            Some("latest"),
+            "not spelled like an exact version",
+        ),
+        (
+            "typescript",
+            "bun",
+            Some("^1.5.0"),
+            "not spelled like an exact version",
+        ),
+        (
+            "--allow-build",
+            "pnpm",
+            None,
+            "not spelled like `name` or `@scope/name`",
+        ),
+        (
+            "cowsay@1.5.0",
+            "bun",
+            Some("1.5.0"),
+            "not spelled like `name` or `@scope/name`",
+        ),
+    ] {
+        let template =
+            parse_str(&bun_pnpm_package_toml(name, method, version)).unwrap_or_else(|e| {
+                panic!("method {method:?} package {name:?} must parse before preview: {e}");
+            });
+        let shown = preview(
+            &template,
+            &ufw_kit::cloudflare::embedded_fallback(),
+            &Target::host(),
+        )
+        .unwrap();
+        let reason = shown.packages[0].plan.as_ref().unwrap_err();
+        assert!(
+            reason.contains(needle),
+            "method {method:?} name {name:?} version {version:?} must be refused with {needle:?}: {reason}"
+        );
+    }
+}
+
+#[test]
+fn unknown_package_method_error_lists_bun_and_pnpm() {
+    let err = parse_str(&bun_pnpm_package_toml("typescript", "wat", None)).unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains("npm, bun, pnpm"),
+        "unknown-method error must list bun and pnpm after npm: {message}"
+    );
+    assert!(message.contains("bun"), "{message}");
+    assert!(message.contains("pnpm"), "{message}");
+}
+
+#[test]
+fn bun_and_pnpm_package_app_claims_no_platforms_or_artifacts() {
+    let target = Target::new(Os::Linux, toride_registry::Arch::X86_64);
+    for (method, expected) in [
+        (
+            "bun",
+            InstallMethod::Bun {
+                package: "typescript".to_string(),
+                version: Some("5.4.5".to_string()),
+            },
+        ),
+        (
+            "pnpm",
+            InstallMethod::Pnpm {
+                package: "typescript".to_string(),
+                version: Some("5.4.5".to_string()),
+            },
+        ),
+    ] {
+        let template =
+            parse_str(&bun_pnpm_package_toml("typescript", method, Some("5.4.5"))).unwrap();
+        let app = package_app(&template.packages[0], &target);
+        assert_eq!(app.install, expected);
+        assert!(
+            app.platforms.is_empty(),
+            "method {method:?} must claim no platforms"
+        );
+        assert!(
+            app.artifacts.is_empty(),
+            "method {method:?} must carry no artifact"
+        );
+    }
 }
 
 // ── rollback package uninstall ───────────────────────────────────────────

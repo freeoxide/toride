@@ -36,6 +36,7 @@ pub use ufw_kit::diff::{FileDiff, FirewallDiff};
 pub use ufw_kit::error::{Error, Result};
 
 /// Helper to create a fake UFW status response.
+#[must_use]
 pub fn fake_status_response(active: bool, rules: &[&str]) -> String {
     if active {
         let mut out = "Status: active\n\nTo                         Action      From\n--                         ------      ----\n".to_string();
@@ -50,6 +51,7 @@ pub fn fake_status_response(active: bool, rules: &[&str]) -> String {
 }
 
 /// Helper to create a fake UFW version response.
+#[must_use]
 pub fn fake_version_response(version: &str) -> String {
     format!("ufw {version}\nCopyright (C) 2024 Canonical Ltd.\n")
 }

@@ -76,16 +76,16 @@ which = { workspace = true }
 duct = { version = "1", features = ["timeout"], optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }
-regex = { version = "1", optional = true }
-similar = "2"
-clap = { version = "4", features = ["derive"], optional = true }
+regex = { workspace = true, optional = true }
+similar = { workspace = true }
+clap = { workspace = true, optional = true }
 
 [dev-dependencies]
 toride-runner = { path = "../toride-runner", version = "0.2.0", features = ["fake", "duct-runner"] }
 insta = "1"
 tempfile = "3"
-assert_fs = "1"
-proptest = "1"
+assert_fs = { workspace = true }
+proptest = { workspace = true }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
 [[bench]]

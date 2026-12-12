@@ -74,7 +74,7 @@ ufw-kit = { path = "../ufw-kit", version = "0.2.0", features = ["client", "docto
 # Template [[services]] steps: deploy_unit/enable/disable through systemctl.
 toride-service = { path = "../toride-service", version = "0.2.0" }
 # Template firewall address parsing (admin CIDRs, `from` CIDRs/IPs).
-ipnet = "2"
+ipnet = { workspace = true }
 thiserror = { workspace = true }
 which = { workspace = true }
 # Direct dep so the proxy cert-expiry wiring can name the `Runner` trait and

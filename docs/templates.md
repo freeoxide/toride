@@ -71,8 +71,16 @@ ssh_via_cloudflare = false                         # alternative escape hatch
 [[packages]]
 name = "ripgrep"
 method = "cargo"            # brew | cask | debian | ubuntu | fedora | arch | alpine
-                            # | npm | cargo | pipx | uv | mise | direct
+                            # | npm | bun | pnpm | cargo | pipx | uv | mise | direct
 version = "14.1.0"          # optional; rejected on brew/cask/distro/pipx/direct
+                            # bun and pnpm install globally (bun add -g /
+                            # pnpm add -g) over the npm registry, like npm.
+                            # Their name must be spelled like an npm package
+                            # name (typescript or @types/node) and, when
+                            # pinned, version must be exact (5.4.5,
+                            # 1.2.3-beta.1) — partial versions, ranges,
+                            # tags, and file:/https: specifiers are refused
+                            # in the dry-run preview.
 
 # method "direct": download + digest-verify an artifact instead of using a
 # package manager. url + sha256 are required; no version pin (the URL already

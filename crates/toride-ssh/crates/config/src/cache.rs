@@ -35,8 +35,7 @@ fn stamp_of(metadata: &std::fs::Metadata) -> Option<FileStamp> {
     })
 }
 
-static CONFIG_CACHE: LazyLock<Mutex<ConfigCache>> =
-    LazyLock::new(|| Mutex::new(ConfigCache::empty()));
+static CONFIG_CACHE: LazyLock<SharedCache> = LazyLock::new(SharedCache::new);
 
 const CONFIG_CACHE_CAP: usize = 256;
 
@@ -80,6 +79,136 @@ enum Probe {
     Content(Arc<String>),
 }
 
+struct SharedCache(Mutex<ConfigCache>);
+
+impl SharedCache {
+    fn new() -> Self {
+        Self(Mutex::new(ConfigCache::empty()))
+    }
+
+    fn load_cached_ast(&self, path: &Path) -> std::io::Result<Arc<ast::ConfigAst>> {
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    self.0
+                        .lock()
+                        .expect("config cache mutex poisoned")
+                        .remove(path);
+                }
+                return Err(e);
+            }
+        };
+        let Some(stamp) = stamp_of(&metadata) else {
+            return Ok(Arc::new(read_and_parse(path)?));
+        };
+
+        let probe = {
+            let cache = self.0.lock().expect("config cache mutex poisoned");
+            cache
+                .entries
+                .get(path)
+                .filter(|entry| entry.stamp == stamp)
+                .map(|entry| match &entry.ast {
+                    Some(ast) => Probe::Parsed(Arc::clone(ast)),
+                    None => Probe::Content(Arc::clone(&entry.content)),
+                })
+        };
+        match probe {
+            Some(Probe::Parsed(ast)) => return Ok(ast),
+            Some(Probe::Content(content)) => {
+                let ast = Arc::new(ast::parse(&content));
+                if let Some(entry) = self
+                    .0
+                    .lock()
+                    .expect("config cache mutex poisoned")
+                    .entries
+                    .get_mut(path)
+                    && entry.stamp == stamp
+                {
+                    entry.ast = Some(Arc::clone(&ast));
+                }
+                return Ok(ast);
+            }
+            None => {}
+        }
+
+        let content = Arc::new(std::fs::read_to_string(path)?);
+        let ast = Arc::new(ast::parse(&content));
+        let mut cache = self.0.lock().expect("config cache mutex poisoned");
+        cache.insert_bounded(
+            path,
+            CachedConfig {
+                stamp,
+                content: Arc::clone(&content),
+                ast: Some(Arc::clone(&ast)),
+            },
+        );
+        Ok(ast)
+    }
+
+    fn load_cached_content(&self, path: &Path) -> std::io::Result<Arc<String>> {
+        let metadata = std::fs::metadata(path)?;
+        let Some(stamp) = stamp_of(&metadata) else {
+            return Ok(Arc::new(std::fs::read_to_string(path)?));
+        };
+
+        {
+            let cache = self.0.lock().expect("config cache mutex poisoned");
+            if let Some(entry) = cache.entries.get(path)
+                && entry.stamp == stamp
+            {
+                return Ok(Arc::clone(&entry.content));
+            }
+        }
+
+        let content = Arc::new(std::fs::read_to_string(path)?);
+        let mut cache = self.0.lock().expect("config cache mutex poisoned");
+        cache.insert_bounded(
+            path,
+            CachedConfig {
+                stamp,
+                content: Arc::clone(&content),
+                ast: None,
+            },
+        );
+        Ok(content)
+    }
+
+    #[cfg(test)]
+    fn clear(&self, path: &Path) {
+        self.0
+            .lock()
+            .expect("config cache mutex poisoned")
+            .remove(path);
+    }
+
+    #[cfg(test)]
+    fn clear_all(&self) {
+        let mut cache = self.0.lock().expect("config cache mutex poisoned");
+        cache.entries.clear();
+        cache.order.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0
+            .lock()
+            .expect("config cache mutex poisoned")
+            .entries
+            .len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, path: &Path) -> bool {
+        self.0
+            .lock()
+            .expect("config cache mutex poisoned")
+            .entries
+            .contains_key(path)
+    }
+}
+
 /// Read and parse the config at `path`, memoized on its `(mtime, len)` stamp.
 ///
 /// # Errors
@@ -90,63 +219,7 @@ enum Probe {
 /// # Panics
 /// Only if the cache mutex is poisoned.
 pub fn load_cached_ast(path: &Path) -> std::io::Result<Arc<ast::ConfigAst>> {
-    let metadata = match std::fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(e) => {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                CONFIG_CACHE
-                    .lock()
-                    .expect("config cache mutex poisoned")
-                    .remove(path);
-            }
-            return Err(e);
-        }
-    };
-    let Some(stamp) = stamp_of(&metadata) else {
-        return Ok(Arc::new(read_and_parse(path)?));
-    };
-
-    let probe = {
-        let cache = CONFIG_CACHE.lock().expect("config cache mutex poisoned");
-        cache
-            .entries
-            .get(path)
-            .filter(|entry| entry.stamp == stamp)
-            .map(|entry| match &entry.ast {
-                Some(ast) => Probe::Parsed(Arc::clone(ast)),
-                None => Probe::Content(Arc::clone(&entry.content)),
-            })
-    };
-    match probe {
-        Some(Probe::Parsed(ast)) => return Ok(ast),
-        Some(Probe::Content(content)) => {
-            let ast = Arc::new(ast::parse(&content));
-            if let Some(entry) = CONFIG_CACHE
-                .lock()
-                .expect("config cache mutex poisoned")
-                .entries
-                .get_mut(path)
-                && entry.stamp == stamp
-            {
-                entry.ast = Some(Arc::clone(&ast));
-            }
-            return Ok(ast);
-        }
-        None => {}
-    }
-
-    let content = Arc::new(std::fs::read_to_string(path)?);
-    let ast = Arc::new(ast::parse(&content));
-    let mut cache = CONFIG_CACHE.lock().expect("config cache mutex poisoned");
-    cache.insert_bounded(
-        path,
-        CachedConfig {
-            stamp,
-            content: Arc::clone(&content),
-            ast: Some(Arc::clone(&ast)),
-        },
-    );
-    Ok(ast)
+    CONFIG_CACHE.load_cached_ast(path)
 }
 
 /// Read the config at `path` as raw content, memoized on its `(mtime, len)`
@@ -159,69 +232,12 @@ pub fn load_cached_ast(path: &Path) -> std::io::Result<Arc<ast::ConfigAst>> {
 /// # Panics
 /// Only if the cache mutex is poisoned.
 pub fn load_cached_content(path: &Path) -> std::io::Result<Arc<String>> {
-    let metadata = std::fs::metadata(path)?;
-    let Some(stamp) = stamp_of(&metadata) else {
-        return Ok(Arc::new(std::fs::read_to_string(path)?));
-    };
-
-    {
-        let cache = CONFIG_CACHE.lock().expect("config cache mutex poisoned");
-        if let Some(entry) = cache.entries.get(path)
-            && entry.stamp == stamp
-        {
-            return Ok(Arc::clone(&entry.content));
-        }
-    }
-
-    let content = Arc::new(std::fs::read_to_string(path)?);
-    let mut cache = CONFIG_CACHE.lock().expect("config cache mutex poisoned");
-    cache.insert_bounded(
-        path,
-        CachedConfig {
-            stamp,
-            content: Arc::clone(&content),
-            ast: None,
-        },
-    );
-    Ok(content)
+    CONFIG_CACHE.load_cached_content(path)
 }
 
 fn read_and_parse(path: &Path) -> std::io::Result<ast::ConfigAst> {
     let content = std::fs::read_to_string(path)?;
     Ok(ast::parse(&content))
-}
-
-#[cfg(test)]
-pub(crate) fn clear_cache_for_tests(path: &Path) {
-    CONFIG_CACHE
-        .lock()
-        .expect("config cache mutex poisoned")
-        .remove(path);
-}
-
-#[cfg(test)]
-pub(crate) fn clear_all_cache_for_tests() {
-    let mut cache = CONFIG_CACHE.lock().expect("config cache mutex poisoned");
-    cache.entries.clear();
-    cache.order.clear();
-}
-
-#[cfg(test)]
-pub(crate) fn cache_len_for_tests() -> usize {
-    CONFIG_CACHE
-        .lock()
-        .expect("config cache mutex poisoned")
-        .entries
-        .len()
-}
-
-#[cfg(test)]
-pub(crate) fn cache_contains_for_tests(path: &Path) -> bool {
-    CONFIG_CACHE
-        .lock()
-        .expect("config cache mutex poisoned")
-        .entries
-        .contains_key(path)
 }
 
 #[cfg(test)]

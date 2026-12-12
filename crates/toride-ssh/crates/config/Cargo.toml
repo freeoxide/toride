@@ -23,7 +23,7 @@ toride-fs = { path = "../../../toride-fs", version = "0.2.0" }
 # section. toride_fs::with_lock exposes a sync closure only (no guard), so it
 # cannot span the .await points; we acquire the same advisory lock primitive
 # (fd_lock) directly and drop the guard at function exit.
-fd-lock = "4"
+fd-lock = { workspace = true }
 tokio = { workspace = true, features = ["process", "fs", "rt", "rt-multi-thread", "sync"] }
 thiserror = { workspace = true }
 serde = { workspace = true }
@@ -34,7 +34,7 @@ gethostname = "0.5"
 
 [dev-dependencies]
 tempfile = "3"
-proptest = "1"
+proptest = { workspace = true }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
 [[bench]]

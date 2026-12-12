@@ -310,7 +310,7 @@ mod tests {
     /// have real data to work against without touching the host's `/etc`.
     fn temp_client() -> (TempDir, UsersClient) {
         let dir = TempDir::new().expect("tempdir");
-        let paths = UserPaths::with_base(&dir.path().to_path_buf());
+        let paths = UserPaths::with_base(dir.path());
         std::fs::write(
             &paths.passwd,
             "root:x:0:0:root:/root:/bin/bash\n\
@@ -351,7 +351,7 @@ mod tests {
             } => {
                 assert_eq!(username, "deployer");
                 assert_eq!(shell, "/usr/bin/bash", "shell default should apply");
-                assert!(groups.is_empty());
+                assert_eq!(groups, Vec::<String>::new());
                 assert!(!sudo);
                 assert!(!totp);
             }
@@ -490,7 +490,7 @@ mod tests {
     #[test]
     fn dispatch_doctor_emits_findings() {
         let dir = TempDir::new().expect("tempdir");
-        let paths = UserPaths::with_base(&dir.path().to_path_buf());
+        let paths = UserPaths::with_base(dir.path());
         std::fs::write(
             &paths.passwd,
             "root:x:0:0:root:/root:/bin/bash\n\
@@ -529,7 +529,7 @@ mod tests {
     #[test]
     fn dispatch_doctor_no_findings() {
         let dir = TempDir::new().expect("tempdir");
-        let paths = UserPaths::with_base(&dir.path().to_path_buf());
+        let paths = UserPaths::with_base(dir.path());
         // Populate login.defs so no password-policy findings fire.
         std::fs::write(&paths.login_defs, "PASS_MAX_DAYS 90\nPASS_MIN_DAYS 1\n")
             .expect("login.defs");

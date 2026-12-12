@@ -64,12 +64,12 @@ tempfile = { workspace = true }
 duct = { version = "1", features = ["timeout"], optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }
-clap = { version = "4", features = ["derive"], optional = true }
+clap = { workspace = true, optional = true }
 
 [dev-dependencies]
 insta = "1"
-assert_fs = "1"
-proptest = "1"
+assert_fs = { workspace = true }
+proptest = { workspace = true }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
 # parse_kernels: the restic/borg output parsers over committed fixtures

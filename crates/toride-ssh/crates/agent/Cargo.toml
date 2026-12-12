@@ -20,7 +20,6 @@ thiserror = { workspace = true }
 serde = { workspace = true }
 tracing = { workspace = true }
 async-trait = { workspace = true }
-dirs = { workspace = true }
 ssh-agent-lib = { version = "0.6", optional = true }
 ssh-key = { version = "0.7.0-rc.10", features = ["ed25519", "rsa", "std"] }
 duct = "1"

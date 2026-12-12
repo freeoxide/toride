@@ -29,39 +29,63 @@ pub struct CloudPaths {
     pub digitalocean_dir: PathBuf,
     /// Directory for Hetzner-specific configuration files.
     pub hetzner_dir: PathBuf,
-    /// Cache directory for provider metadata and security group state.
+    /// Cache directory for provider metadata and security group state
+    /// (`XDG_CACHE_HOME/toride/cloud/` when resolved via
+    /// [`Self::discover`]).
     pub cache_dir: PathBuf,
 }
 
 impl CloudPaths {
-    /// Create a `CloudPaths` from the default XDG location.
+    /// Create a `CloudPaths` from the default XDG locations.
     ///
     /// Named `discover` rather than `default` because this lookup is fallible
-    /// (the XDG config dir may be unresolvable), so it cannot implement the
-    /// infallible [`std::default::Default`] trait.
+    /// (the XDG config or cache dir may be unresolvable), so it cannot implement
+    /// the infallible [`std::default::Default`] trait. The config directory
+    /// resolves to `<config>/toride/cloud` and the cache directory to
+    /// `<cache>/toride/cloud`.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Other`] if the home directory cannot be determined.
+    /// Returns [`Error::Other`] if the config or cache directory cannot be
+    /// determined.
     pub fn discover() -> Result<Self> {
         let config_dir = toride_fs::xdg::config_dir()
             .ok_or_else(|| Error::Other("cannot determine config directory".to_string()))?
             .join("toride")
             .join("cloud");
+        let cache_dir = toride_fs::xdg::cache_dir()
+            .ok_or_else(|| Error::Other("cannot determine cache directory".to_string()))?
+            .join("toride")
+            .join("cloud");
 
-        Self::with_config_dir(config_dir)
+        Self::with_dirs(config_dir, cache_dir)
     }
 
-    /// Create a `CloudPaths` from an explicit config directory.
-    pub fn with_config_dir(config_dir: PathBuf) -> Result<Self> {
+    /// Create a `CloudPaths` from explicit config and cache directories.
+    ///
+    /// Provider directories derive from `config_dir`; `cache_dir` is stored
+    /// verbatim.
+    pub fn with_dirs(config_dir: PathBuf, cache_dir: PathBuf) -> Result<Self> {
         Ok(Self {
             aws_dir: config_dir.join("aws"),
             gcp_dir: config_dir.join("gcp"),
             digitalocean_dir: config_dir.join("digitalocean"),
             hetzner_dir: config_dir.join("hetzner"),
-            cache_dir: config_dir.join("cache"),
+            cache_dir,
             config_dir,
         })
+    }
+
+    /// Create a `CloudPaths` from an explicit config directory.
+    ///
+    /// Single-root constructor kept for backwards compatibility and for
+    /// callers/tests that pin all of toride-cloud's files under one explicit
+    /// root: the cache directory sits under the given config root as
+    /// `<config>/cache`. [`Self::discover`] does not use this; it resolves
+    /// the cache root from the XDG cache directory instead.
+    pub fn with_config_dir(config_dir: PathBuf) -> Result<Self> {
+        let cache_dir = config_dir.join("cache");
+        Self::with_dirs(config_dir, cache_dir)
     }
 
     /// Ensure all provider directories exist on disk.
@@ -94,5 +118,82 @@ impl CloudPaths {
             _ => &self.config_dir,
         };
         dir.join(filename)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_dirs_places_provider_dirs_under_config_and_keeps_cache_verbatim() {
+        let config_dir = PathBuf::from("/cfg/toride/cloud");
+        let cache_dir = PathBuf::from("/cache/toride/cloud");
+        let paths = CloudPaths::with_dirs(config_dir.clone(), cache_dir.clone())
+            .expect("paths constructible");
+        assert_eq!(paths.config_dir, config_dir);
+        assert_eq!(paths.aws_dir, config_dir.join("aws"));
+        assert_eq!(paths.gcp_dir, config_dir.join("gcp"));
+        assert_eq!(paths.digitalocean_dir, config_dir.join("digitalocean"));
+        assert_eq!(paths.hetzner_dir, config_dir.join("hetzner"));
+        assert_eq!(paths.cache_dir, cache_dir);
+    }
+
+    #[test]
+    fn with_config_dir_keeps_cache_under_the_single_root() {
+        let config_dir = PathBuf::from("/tmp/toride-cloud-test/config");
+        let paths = CloudPaths::with_config_dir(config_dir.clone()).expect("paths constructible");
+        assert_eq!(paths.config_dir, config_dir);
+        assert_eq!(paths.aws_dir, config_dir.join("aws"));
+        assert_eq!(paths.gcp_dir, config_dir.join("gcp"));
+        assert_eq!(paths.digitalocean_dir, config_dir.join("digitalocean"));
+        assert_eq!(paths.hetzner_dir, config_dir.join("hetzner"));
+        assert_eq!(paths.cache_dir, config_dir.join("cache"));
+    }
+
+    #[test]
+    fn provider_config_maps_known_providers_and_falls_back_to_config_dir() {
+        let config_dir = PathBuf::from("/cfg");
+        let paths = CloudPaths::with_dirs(config_dir.clone(), PathBuf::from("/cache"))
+            .expect("paths constructible");
+        assert_eq!(
+            paths.provider_config("aws", "config.json"),
+            config_dir.join("aws").join("config.json")
+        );
+        assert_eq!(
+            paths.provider_config("gcp", "config.json"),
+            config_dir.join("gcp").join("config.json")
+        );
+        assert_eq!(
+            paths.provider_config("digitalocean", "config.json"),
+            config_dir.join("digitalocean").join("config.json")
+        );
+        assert_eq!(
+            paths.provider_config("hetzner", "config.json"),
+            config_dir.join("hetzner").join("config.json")
+        );
+        assert_eq!(
+            paths.provider_config("unknown", "config.json"),
+            config_dir.join("config.json")
+        );
+    }
+
+    #[test]
+    fn ensure_dirs_creates_all_directories() {
+        let root = tempfile::tempdir().expect("tempdir creatable");
+        let config_dir = root.path().join("config");
+        let cache_dir = root.path().join("cache");
+        let paths = CloudPaths::with_dirs(config_dir, cache_dir).expect("paths constructible");
+        paths.ensure_dirs().expect("directories creatable");
+        for dir in [
+            &paths.config_dir,
+            &paths.aws_dir,
+            &paths.gcp_dir,
+            &paths.digitalocean_dir,
+            &paths.hetzner_dir,
+            &paths.cache_dir,
+        ] {
+            assert!(dir.is_dir(), "expected directory to exist: {dir:?}");
+        }
     }
 }

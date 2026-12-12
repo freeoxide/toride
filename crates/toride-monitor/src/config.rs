@@ -154,6 +154,7 @@ mod tests {
                 max_unique_destinations: 7,
                 max_bytes: 1024,
                 max_packets_per_second: 5,
+                max_unique_dest_ports_per_source: 100,
                 window: Duration::from_secs(99),
             },
             alert_targets: vec![
@@ -241,9 +242,19 @@ window = 5
         assert!(!spec.enabled);
         assert_eq!(spec.thresholds.max_connections, 1);
         assert_eq!(spec.thresholds.window, Duration::from_secs(5));
-        // logging_rules and alert_targets default to empty.
+        // logging_rules defaults to empty, while alert_targets defaults
+        // to the single Journald warning target from
+        // MonitorSpec::default() (see default_alert_targets in spec.rs).
         assert!(spec.logging_rules.is_empty());
-        assert!(spec.alert_targets.is_empty());
+        assert_eq!(spec.alert_targets.len(), 1);
+        assert_eq!(
+            spec.alert_targets.len(),
+            MonitorSpec::default().alert_targets.len()
+        );
+        assert!(matches!(
+            &spec.alert_targets[0],
+            AlertTarget::Journald { priority } if priority.as_str() == "warning"
+        ));
     }
 
     #[test]
