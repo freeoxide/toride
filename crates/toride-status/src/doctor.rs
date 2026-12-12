@@ -892,9 +892,7 @@ fn check_privacy_redaction(system: &SystemStatus, mode: PrivacyMode) -> Vec<Doct
 mod tests {
     use super::*;
     use std::ffi::OsString;
-    use std::sync::{Mutex, MutexGuard};
-
-    static PATH_LOCK: Mutex<()> = Mutex::new(());
+    use std::sync::MutexGuard;
 
     /// RAII guard holding the lock and restoring the previous `PATH` on
     /// drop, including panic unwinding, so a failed assertion cannot
@@ -922,7 +920,7 @@ mod tests {
         reason = "edition 2024 makes set_var unsafe; tests mutate PATH under PATH_LOCK"
     )]
     fn cleared_path() -> PathGuard {
-        let lock = PATH_LOCK
+        let lock = crate::PATH_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let saved = std::env::var_os("PATH");

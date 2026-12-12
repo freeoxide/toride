@@ -818,8 +818,17 @@ mod tests {
 
     // --- SshCapabilities edge cases ---
 
+    // The ssh_*_depends_on_*_on_path tests below compare detection
+    // against which() on the live PATH, so each holds crate::PATH_LOCK
+    // for the whole test: the doctor test that clears PATH holds the
+    // same lock, and without it these readers could observe the
+    // cleared-PATH window and flake.
+
     #[test]
     fn ssh_mux_check_depends_on_ssh_on_path() {
+        let _path_lock = crate::PATH_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let caps = SshCapabilities::detect();
         let ssh_on_path = which::which("ssh").is_ok();
         assert_eq!(caps.mux_check, ssh_on_path);
@@ -827,6 +836,9 @@ mod tests {
 
     #[test]
     fn ssh_config_validation_depends_on_ssh_on_path() {
+        let _path_lock = crate::PATH_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let caps = SshCapabilities::detect();
         let ssh_on_path = which::which("ssh").is_ok();
         assert_eq!(caps.config_validation, ssh_on_path);
@@ -834,6 +846,9 @@ mod tests {
 
     #[test]
     fn ssh_agent_check_depends_on_ssh_add_on_path() {
+        let _path_lock = crate::PATH_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let caps = SshCapabilities::detect();
         let ssh_add_on_path = which::which("ssh-add").is_ok();
         assert_eq!(caps.agent_check, ssh_add_on_path);
@@ -841,6 +856,9 @@ mod tests {
 
     #[test]
     fn ssh_key_counting_depends_on_ssh_add_on_path() {
+        let _path_lock = crate::PATH_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let caps = SshCapabilities::detect();
         let ssh_add_on_path = which::which("ssh-add").is_ok();
         assert_eq!(caps.key_counting, ssh_add_on_path);

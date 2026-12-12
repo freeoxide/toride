@@ -55,7 +55,7 @@ def rust_escape(value):
     """Escape a string for a Rust string literal; reject raw newlines."""
     if "\n" in value or "\r" in value:
         raise GeneratorError(f"string contains a raw newline: {value!r}")
-    return value.replace("\\", "\\\\").replace('"', '\\"')
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\t", "\\t")
 
 
 def clean_path(raw_path):
@@ -263,17 +263,24 @@ def build_rules(overrides_data, by_path):
             override = overrides.get(path)
             if len(entries) > 1 and path not in excluded:
                 # Duplicates are otherwise resolved by silently picking
-                # entries[0] (alphabetical by source file). Require a
-                # total tool/fix override so the choice is curated, not
+                # entries[0] (alphabetical by source file) for any field
+                # the override omits -- including note, which is derived
+                # per entry. Require a total override supplying all five
+                # rendered fields so every emitted field is curated, not
                 # alphabetical -- unless the path is explicitly resolved
                 # in excluded_duplicates above.
-                if not override or "tool" not in override or "fix" not in override:
+                required = ("tool", "verdict", "fix", "note", "group")
+                missing = [f for f in required
+                           if not override or f not in override]
+                if missing:
                     where = ", ".join(
                         f"{e['source_file']} ({e['name']})" for e in entries)
                     raise GeneratorError(
                         f"duplicate upstream entries for included path {path!r} "
-                        f"({where}) require a total tool/fix override or an "
-                        "excluded_duplicates entry; refusing to pick entries[0] "
+                        f"({where}) require a total override supplying all "
+                        "five fields (tool, verdict, fix, note, group) or an "
+                        "excluded_duplicates entry; missing override fields: "
+                        f"{', '.join(missing)}; refusing to pick entries[0] "
                         "alphabetically")
             rule = extract_rule(entries[0])
             if override:
@@ -289,87 +296,125 @@ def build_rules(overrides_data, by_path):
 
 
 def _wrap_string_lines(indent, rendered):
-    """Render one quoted string argument, breaking at spaces if >100 cols.
+    """Render one quoted string argument, breaking at spaces/tabs if >100 cols.
 
     `rendered` is the escaped content without quotes. Breaks use Rust
     line continuations (`\\` + newline), which join without the following
-    indentation, so the string value is unchanged. Spaces are preserved
-    faithfully: leading, trailing, and consecutive spaces survive. A
-    break consumes exactly one space (the separator rendered before the
-    backslash); when breaking inside a run of spaces, the break is taken
-    at the last space of the run so the continuation line never starts
-    with a space (Rust strips leading whitespace after a continuation,
-    which would silently drop it).
+    indentation, so the string value is unchanged. Whitespace is preserved
+    faithfully: leading, trailing, and consecutive spaces/tabs survive. A
+    break consumes exactly one whitespace character (the separator rendered
+    before the backslash); when breaking inside a whitespace run, the break
+    is taken at the last character of the run so the continuation line never
+    starts with whitespace (Rust strips leading whitespace after a
+    continuation -- spaces and tabs alike -- which would silently drop it).
+
+    Production callers pass rust_escape() output, where a tab is the two
+    characters `\\t`, never a literal tab, so a continuation can start with
+    the backslash of an escape. Direct callers with a literal tab are also
+    handled faithfully: a tab at a break is folded onto the previous chunk
+    and the continuation backslash follows it directly (no separator
+    space), so Rust rejoins it exactly instead of stripping it from the
+    start of the next line or converting it to a space.
     """
+    whitespace = " \t"
     prefix = " " * indent
     if indent + len(rendered) + 2 + 1 <= MAX_WIDTH:
         return [f'{prefix}"{rendered}",']
-    if not rendered.strip(" "):
-        # All spaces: breaking would put spaces at the start of a
-        # continuation line, where Rust strips them. Emit verbatim.
+    if not rendered.strip(whitespace):
+        # All whitespace: breaking would put whitespace at the start of a
+        # continuation line, where Rust strips it. Emit verbatim.
         return [f'{prefix}"{rendered}",']
     cont_prefix = " " * (indent + 1)
     # Room for the closing `",` or the continuation ` \\` (2 chars) on top
-    # of the indent and opening quote (indent + 1 chars).
+    # of the indent and opening quote (indent + 1 chars). A tab break
+    # needs only the backslash (1 char) but its chunk carries the tab,
+    # so the 2-char budget bounds it identically.
     max_content = MAX_WIDTH - 2 - (indent + 1)
     parts = []
+    # seps[i] is rendered between parts[i] and parts[i+1] when the parts
+    # are rejoined by the Rust continuation: " " for a space break (the
+    # space before the backslash) or "" for a tab break (the tab already
+    # ends parts[i]). While the loop runs, a trailing entry is the pending
+    # separator after the last appended part, before the next chunk.
+    seps = []
     start = 0
     text_len = len(rendered)
     while True:
         remaining = rendered[start:]
-        if parts and not remaining.strip(" "):
-            # Trailing spaces only: fold them (plus the separator space)
-            # into the previous part instead of starting a continuation
-            # line with spaces Rust would strip.
-            parts[-1] += " " + remaining
+        if parts and not remaining.strip(whitespace):
+            # Trailing whitespace only: fold it (plus the pending
+            # separator) into the previous part instead of starting a
+            # continuation line with whitespace Rust would strip.
+            parts[-1] += seps.pop() + remaining
             break
         if len(remaining) <= max_content:
             parts.append(remaining)
             break
         # Largest break index within the width limit. The chunk is
-        # rendered[start:break]; the single space at `break` is the
-        # separator. Prefer the last space of a run (next char is not a
-        # space) so the next chunk starts with a non-space.
+        # rendered[start:break]; the single whitespace character at
+        # `break` is the separator. Prefer the last whitespace of a run
+        # (next char is not whitespace) so the next chunk starts with a
+        # non-whitespace character.
         limit = start + max_content
         chosen = None
         fallback = None
         for i in range(start + 1, min(limit + 1, text_len - 1)):
-            if rendered[i] != " ":
+            if rendered[i] not in whitespace:
                 continue
             fallback = i
-            if rendered[i + 1] != " ":
+            if rendered[i + 1] not in whitespace:
                 chosen = i
         if chosen is None and fallback is not None:
-            # Only a space run crossing the limit is in reach: keep all
-            # but the last space of the run on this line (the line may
-            # exceed the width; faithfulness wins, as for a long token).
+            # Only a whitespace run crossing the limit is in reach: keep
+            # all but the last whitespace of the run on this line (the
+            # line may exceed the width; faithfulness wins, as for a
+            # long token).
             run_end = fallback
-            while run_end + 1 < text_len and rendered[run_end + 1] == " ":
+            while run_end + 1 < text_len and rendered[run_end + 1] in whitespace:
                 run_end += 1
             chosen = run_end
         if chosen is None:
-            # No space in reach: the next token alone exceeds the width.
-            # Emit it whole on its own (over-long) line, preserving any
-            # following space run except its last space on this line.
-            space_at = rendered.find(" ", start)
-            if space_at < 0:
+            # No whitespace in reach: the next token alone exceeds the
+            # width. Emit it whole on its own (over-long) line,
+            # preserving any following whitespace run except its last
+            # character on this line.
+            ws_at = -1
+            for i in range(start, text_len):
+                if rendered[i] in whitespace:
+                    ws_at = i
+                    break
+            if ws_at < 0:
                 parts.append(remaining)
                 break
-            run_end = space_at
-            while run_end + 1 < text_len and rendered[run_end + 1] == " ":
+            run_end = ws_at
+            while run_end + 1 < text_len and rendered[run_end + 1] in whitespace:
                 run_end += 1
-            parts.append(rendered[start:run_end])
+            if rendered[run_end] == " ":
+                parts.append(rendered[start:run_end])
+                seps.append(" ")
+            else:
+                parts.append(rendered[start:run_end + 1])
+                seps.append("")
             start = run_end + 1
             continue
-        parts.append(rendered[start:chosen])
+        if rendered[chosen] == " ":
+            parts.append(rendered[start:chosen])
+            seps.append(" ")
+        else:
+            # Tab separator: fold the tab onto this chunk and emit the
+            # continuation backslash immediately after it, so Rust keeps
+            # the tab (it would strip it at the start of the next line,
+            # and a separator space would turn it into a space).
+            parts.append(rendered[start:chosen + 1])
+            seps.append("")
         start = chosen + 1
     if len(parts) == 1:
-        # Single token longer than the width: it cannot be broken at a
-        # space, so emit it verbatim once on its own (over-long) line.
-        # Emitting parts[0] and parts[-1] here would duplicate it.
+        # Single token longer than the width: it cannot be broken at
+        # whitespace, so emit it verbatim once on its own (over-long)
+        # line. Emitting parts[0] and parts[-1] here would duplicate it.
         return [f'{prefix}"{parts[0]}",']
-    lines = [f'{prefix}"{parts[0]} \\']
-    lines += [f"{cont_prefix}{part} \\" for part in parts[1:-1]]
+    lines = [f'{prefix}"{parts[0]}{seps[0]}\\']
+    lines += [f"{cont_prefix}{part}{sep}\\" for part, sep in zip(parts[1:-1], seps[1:])]
     lines.append(f'{cont_prefix}{parts[-1]}",')
     return lines
 
