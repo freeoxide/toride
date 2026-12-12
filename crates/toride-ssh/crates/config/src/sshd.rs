@@ -261,8 +261,8 @@ pub fn get_deny_groups(ast: &ConfigAst) -> Vec<String> {
 /// scope-specific and not what Toride's global UI exposes.
 ///
 /// **Scope-ambiguous directives are also skipped.** A top-level `<key>`
-/// directive that immediately follows (ignoring `BlankLine`/`Comment`) a
-/// `Match`/`Host` block may be a block-scoped directive that the
+/// directive that follows a `Match`/`Host` block anywhere earlier in
+/// document order may be a block-scoped directive that the
 /// indentation-based parser leaked to global scope (see `ast::parse_block_body`).
 /// Counting such a leaked directive as global would misreport access control
 /// in the UI, so it is excluded here.
@@ -294,9 +294,14 @@ fn collect_global_users(ast: &ConfigAst, key: &str) -> Vec<String> {
     out
 }
 
-/// Returns `true` if any of the `directive_indices` immediately follows a
-/// `Match`/`Host` block in document order (ignoring `BlankLine`/`Comment`
-/// nodes between them).
+/// Returns `true` if any of the `directive_indices` follows a
+/// `Match`/`Host` block anywhere earlier in document order.
+///
+/// In OpenSSH a `Match` block extends to the next `Match`/`Host` header or
+/// EOF, so intervening top-level directives (or `BlankLine`/`Comment`
+/// nodes) do not exit the block: any earlier block makes the scope of a
+/// leaked, unindented directive ambiguous, not only the nearest preceding
+/// content sibling.
 ///
 /// This is the scope-ambiguity detector backing the fail-closed write guard
 /// in [`upsert_user_in_directive`]. Used to refuse edits that `sshd -t` cannot
@@ -307,30 +312,32 @@ fn directive_follows_match_or_host(nodes: &[ConfigNode], directive_indices: &[us
 }
 
 /// Like [`directive_follows_match_or_host`] but returns the full set of
-/// directive indices whose preceding non-trivial node is a `Match`/`Host`
-/// block. Returned in ascending index order with no duplicates.
+/// directive indices preceded anywhere earlier in document order by a
+/// `Match`/`Host` block. Returned in ascending index order with no
+/// duplicates.
 fn directive_follows_match_or_host_set(
     nodes: &[ConfigNode],
     directive_indices: &[usize],
 ) -> Vec<usize> {
-    let mut leaked = Vec::new();
-    for &idx in directive_indices {
-        // Walk backwards from idx, skipping BlankLine/Comment nodes, to find
-        // the nearest "content" sibling. If that sibling is a Match/Host block,
-        // this directive's scope is ambiguous.
-        let mut j = idx;
-        while j > 0 {
-            j -= 1;
-            match &nodes[j] {
-                ConfigNode::BlankLine | ConfigNode::Comment { .. } => {}
-                ConfigNode::MatchBlock(_) | ConfigNode::HostBlock(_) => {
-                    leaked.push(idx);
-                    break;
-                }
-                ConfigNode::Directive(_) => break,
-            }
+    // Prefix scan in document order: once a Match/Host block has been seen,
+    // every later top-level directive is scope-ambiguous (the parser leaks
+    // unindented block-scoped lines; OpenSSH keeps them in the block until
+    // the next block header or EOF). An intervening Directive/BlankLine/
+    // Comment does not reset the block scope, unlike the old
+    // nearest-content-sibling check.
+    let mut after_block = Vec::with_capacity(nodes.len());
+    let mut seen_block = false;
+    for node in nodes {
+        after_block.push(seen_block);
+        if matches!(node, ConfigNode::MatchBlock(_) | ConfigNode::HostBlock(_)) {
+            seen_block = true;
         }
     }
+    let mut leaked: Vec<usize> = directive_indices
+        .iter()
+        .copied()
+        .filter(|&idx| after_block.get(idx).copied().unwrap_or(false))
+        .collect();
     leaked.sort_unstable();
     leaked.dedup();
     leaked
@@ -794,8 +801,8 @@ fn upsert_user_in_directive(
 
     // Fail-closed against the parse_block_body Match/Host-leak (see ast.rs
     // `parse_block_body` doc comment): if ANY matching Directive node is
-    // immediately preceded in document order (ignoring BlankLine/Comment
-    // nodes) by a Match/Host block, its scope is genuinely ambiguous: it may
+    // preceded anywhere earlier in document order by a Match/Host block, its
+    // scope is genuinely ambiguous: it may
     // be a block-scoped directive that the indentation-based parser leaked to
     // the top level. `sshd -t` would still accept the file (it is syntactically
     // valid), so the validation gate cannot catch this, and re-rendering at
@@ -926,7 +933,7 @@ fn is_include_directive(node: &ConfigNode) -> bool {
     matches!(node, ConfigNode::Directive(d) if d.keyword.eq_ignore_ascii_case("Include"))
 }
 
-/// Index of the first top-level `Include` directive, if any.
+/// Index of the first global top-level `Include` directive, if any.
 ///
 /// OpenSSH `sshd_config(5)` uses first-obtained-wins semantics, and modern
 /// distributions (Ubuntu 22.04+, Debian 12+, RHEL/Fedora 9+) start
@@ -934,8 +941,19 @@ fn is_include_directive(node: &ConfigNode) -> bool {
 /// directive placed *after* that line is silently shadowed by any drop-in
 /// setting the same keyword, so authoritative directives must land before
 /// the first `Include`.
+///
+/// The scan stops at the first `Match`/`Host` block: once a block starts,
+/// a following (unindented) `Include` is block-scoped until the next block
+/// header or EOF, not a global drop-in point, so it is not returned here.
 fn first_include_index(ast: &ConfigAst) -> Option<usize> {
-    ast.nodes.iter().position(is_include_directive)
+    for (i, node) in ast.nodes.iter().enumerate() {
+        match node {
+            ConfigNode::MatchBlock(_) | ConfigNode::HostBlock(_) => return None,
+            _ if is_include_directive(node) => return Some(i),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Append a new global `<key> <value>` directive, placed before the first
@@ -1004,8 +1022,9 @@ fn global_directive_indices(ast: &ConfigAst, key: &str) -> Vec<usize> {
 /// # Errors
 ///
 /// Returns `Error::SshdConfigInvalid` without mutating the AST when any global
-/// occurrence of `<key>` immediately follows a `Match`/`Host` block (the
-/// `parse_block_body` leak: see [`directive_follows_match_or_host`]).
+/// occurrence of `<key>` follows a `Match`/`Host` block anywhere earlier in
+/// document order (the `parse_block_body` leak: see
+/// [`directive_follows_match_or_host`]).
 fn upsert_global_single_value(ast: &mut ConfigAst, key: &str, value: &str) -> Result<()> {
     let indices = global_directive_indices(ast, key);
 
@@ -1450,13 +1469,25 @@ mod tests {
     }
 
     #[test]
-    fn upsert_edits_when_another_directive_intervenes() {
-        // A non-block directive between the target and any earlier block means
-        // the target's immediate predecessor is a Directive, not a block: so
-        // its scope is unambiguous and the edit proceeds.
-        let mut a = ast("Match User sftpuser\n    PermitRootLogin no\nPort 22\nAllowUsers bob\n");
-        add_user_to_allow(&mut a, "carol").unwrap();
-        assert_eq!(get_allow_users(&a), vec!["bob", "carol"]);
+    fn upsert_refuses_when_another_directive_intervenes_after_match() {
+        // An intervening top-level directive does NOT exit the Match block:
+        // in OpenSSH the block runs to the next Match/Host header or EOF, so
+        // both `Port 22` and the unindented `AllowUsers bob` are Match-scoped
+        // (leaked to top level by the indentation-based parser). The old
+        // nearest-content-sibling check wrongly treated `AllowUsers bob` as
+        // unambiguous global; the widened any-earlier-block check refuses.
+        let input = "Match User sftpuser\n    PermitRootLogin no\nPort 22\nAllowUsers bob\n";
+        let mut a = ast(input);
+        let before = a.to_string_lossless();
+        let err = add_user_to_allow(&mut a, "carol").unwrap_err();
+        assert!(
+            matches!(err, toride_ssh_core::Error::SshdConfigInvalid(ref msg)
+                if msg.contains("refusing to edit") && msg.contains("ambiguous")),
+            "expected SshdConfigInvalid scope-ambiguity refusal, got {err:?}"
+        );
+        assert_eq!(a.to_string_lossless(), before, "AST untouched on refusal");
+        // Read path agrees: the leaked `bob` is not a global user.
+        assert_eq!(get_allow_users(&a), Vec::<String>::new());
     }
 
     // --- F1 read-path: leaked directives excluded from global view -------
@@ -2145,6 +2176,95 @@ mod tests {
             |a| set_password_authentication(a, YesNo::No),
             "include /etc/ssh/sshd_config.d/*.conf\n",
             "PasswordAuthentication no\ninclude /etc/ssh/sshd_config.d/*.conf\n",
+        );
+    }
+
+    #[test]
+    fn first_include_index_stops_at_match_and_host_blocks() {
+        // A global Include ahead of any block is found.
+        let a =
+            ast("Port 22\nInclude /etc/ssh/sshd_config.d/*.conf\nMatch User foo\n    Port 2222\n");
+        assert_eq!(first_include_index(&a), Some(1));
+        // An Include after a Match block is Match-scoped, not global.
+        let a = ast(
+            "Match User foo\n    PasswordAuthentication yes\nInclude /etc/ssh/sshd_config.d/*.conf\n",
+        );
+        assert_eq!(first_include_index(&a), None);
+        // Same for a Host block.
+        let a = ast("Host foo\nInclude /etc/ssh/sshd_config.d/*.conf\n");
+        assert_eq!(first_include_index(&a), None);
+        let a = ast("Port 22\n");
+        assert_eq!(first_include_index(&a), None);
+    }
+
+    #[test]
+    fn set_inserts_before_match_not_post_match_include_when_target_absent() {
+        // The only Include follows the Match block, so it is not global: a
+        // newly appended directive must land before the Match block, not
+        // before the post-Match Include (where it would be Match-scoped).
+        let input = "Match User foo\n    PasswordAuthentication yes\nInclude \
+                     /etc/ssh/sshd_config.d/*.conf\nPort 22\n";
+        assert_eq!(first_include_index(&ast(input)), None);
+        assert_lossless_pin(
+            |a| set_password_authentication(a, YesNo::No),
+            input,
+            "PasswordAuthentication no\nMatch User foo\n    PasswordAuthentication yes\n\
+             Include /etc/ssh/sshd_config.d/*.conf\nPort 22\n",
+        );
+    }
+
+    #[test]
+    fn setters_refuse_post_match_include_audit_repro() {
+        // Exact audit reproduction: unindented directives after the Match
+        // block (with intervening directives and a post-Match Include) are
+        // still Match-scoped in OpenSSH. The setters must fail closed
+        // instead of relocating/editing them as if global.
+        let input = "Match User foo\n    PasswordAuthentication yes\nIgnoreRhosts yes\n\
+                     Include /etc/ssh/sshd_config.d/*.conf\nPort 22\n\
+                     PasswordAuthentication yes\n";
+        let mut a = ast(input);
+        assert_eq!(first_include_index(&a), None);
+        let before = a.to_string_lossless();
+        let err = set_password_authentication(&mut a, YesNo::No).unwrap_err();
+        assert!(
+            matches!(err, toride_ssh_core::Error::SshdConfigInvalid(ref m)
+                if m.contains("ambiguous")),
+            "expected scope-ambiguity refusal, got {err:?}"
+        );
+        assert_eq!(a.to_string_lossless(), before, "AST untouched on refusal");
+
+        let mut a = ast(input);
+        let before = a.to_string_lossless();
+        let err = set_port(&mut a, 2222, true).unwrap_err();
+        assert!(
+            matches!(err, toride_ssh_core::Error::SshdConfigInvalid(ref m)
+                if m.contains("ambiguous")),
+            "expected scope-ambiguity refusal, got {err:?}"
+        );
+        assert_eq!(a.to_string_lossless(), before, "AST untouched on refusal");
+    }
+
+    #[test]
+    fn set_updates_global_before_match_in_place_when_include_follows_match() {
+        // The global directive precedes the Match block, so it is genuine
+        // global config; the post-Match Include is not global
+        // (`first_include_index` is `None`) and must not trigger relocation.
+        // The in-place, byte-preserving update succeeds cleanly.
+        let input = "PasswordAuthentication yes\nMatch User foo\n    \
+                     PasswordAuthentication yes\nInclude /etc/ssh/sshd_config.d/*.conf\n";
+        assert_eq!(first_include_index(&ast(input)), None);
+        assert_lossless_pin(
+            |a| set_password_authentication(a, YesNo::No),
+            input,
+            "PasswordAuthentication no\nMatch User foo\n    PasswordAuthentication yes\n\
+             Include /etc/ssh/sshd_config.d/*.conf\n",
+        );
+        assert_lossless_pin(
+            |a| set_port(a, 2222, true),
+            "Port 22\nMatch User foo\n    PasswordAuthentication yes\nInclude \
+             /etc/ssh/sshd_config.d/*.conf\n",
+            "Port 2222\nMatch User foo\n    PasswordAuthentication yes\nInclude \
+             /etc/ssh/sshd_config.d/*.conf\n",
         );
     }
 
