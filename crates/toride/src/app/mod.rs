@@ -101,8 +101,8 @@ pub struct App {
     ssh_write_cooldown: Option<Instant>,
     write_error_rx: mpsc::UnboundedReceiver<WriteOpError>,
     write_error_tx: mpsc::UnboundedSender<WriteOpError>,
-    write_done_rx: mpsc::UnboundedReceiver<String>,
-    write_done_tx: mpsc::UnboundedSender<String>,
+    write_done_rx: mpsc::UnboundedReceiver<WriteDone>,
+    write_done_tx: mpsc::UnboundedSender<WriteDone>,
     write_ops_in_flight: usize,
     write_task: Option<tokio::task::JoinHandle<()>>,
     pending_persist: Option<PersistOp>,
@@ -127,6 +127,16 @@ enum PersistOp {
     Theme(Theme),
     Animations(AnimPref),
     Dismissed(HashSet<String>),
+}
+
+/// A completed write op: the outcome summary for the toast, the failed
+/// row's tag for routing, and whether every step succeeded (`false`
+/// routes the row to the failed set instead of installed).
+#[derive(Debug)]
+struct WriteDone {
+    tag: Option<String>,
+    summary: String,
+    ok: bool,
 }
 
 impl PersistOp {
@@ -572,7 +582,11 @@ impl App {
                 let fut = std::panic::AssertUnwindSafe(execute_write_op(op));
                 match fut.catch_unwind().await {
                     Ok(Ok(outcome)) => {
-                        let _ = done_tx.send(format!("ok\u{1}{tag}\u{1}{}", outcome.summary));
+                        let _ = done_tx.send(WriteDone {
+                            tag: Some(tag),
+                            summary: outcome.summary,
+                            ok: outcome.ok,
+                        });
                     }
                     Ok(Err(err)) => {
                         let _ = error_tx.send(err);
@@ -597,6 +611,7 @@ impl App {
         self.setup_collector.start();
         self.templates_collector.start();
         self.ufw_kit_collector.start();
+        self.ssh_collector.start();
     }
 
     /// Run the main event loop.
@@ -849,12 +864,9 @@ impl App {
 
                 Some(done) = self.write_done_rx.recv() => {
                     self.write_ops_in_flight = self.write_ops_in_flight.saturating_sub(1);
-                    let parts: Vec<&str> = done.splitn(3, '\u{1}').collect();
-                    if parts.len() == 3 {
-                        let (ok_mark, tag, summary) = (parts[0], parts[1], parts[2]);
-                        let ok = ok_mark == "ok";
-                        self.dashboard.push_write_message(summary.to_string(), !ok);
-                        self.dashboard.setup_op_finished(tag, ok);
+                    self.dashboard.push_write_message(done.summary, !done.ok);
+                    if let Some(tag) = done.tag {
+                        self.dashboard.setup_op_finished(&tag, done.ok);
                     }
                     self.needs_redraw = true;
                     if self.write_ops_in_flight == 0 {

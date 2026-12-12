@@ -652,6 +652,29 @@ fn delete_rules_by_comment_should_delete_matching_rules_bottom_to_top() {
     assert_eq!(count, 2);
 }
 
+/// An empty comment would substring-match every commented rule; it must be
+/// refused before any command runs.
+#[test]
+fn delete_rules_by_comment_should_reject_empty_comment_without_running_commands() {
+    let runner = Counting::new(FakeRunner::new().respond_ok(
+        "ufw",
+        &["status", "numbered"],
+        "Status: active\n\nTo                         Action      From\n--                         ------      ----\n\
+             [ 1] 22/tcp ALLOW IN Anywhere comment managed:ssh\n",
+    ));
+    let ufw = Ufw::with_runner(runner.clone());
+    let result = ufw.delete_rules_by_comment("");
+    assert!(
+        matches!(result.unwrap_err(), Error::Validation(_)),
+        "empty comment must be a validation error"
+    );
+    assert_eq!(
+        runner.executions(),
+        0,
+        "an empty comment must invoke zero commands (no status read, no deletes)"
+    );
+}
+
 #[test]
 fn delete_rules_by_comment_should_return_zero_when_no_matches() {
     let runner = FakeRunner::new()

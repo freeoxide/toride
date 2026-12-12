@@ -1520,8 +1520,8 @@ fn rollback_without_uninstall_reports_packages_left() {
 
 /// A recorded package the facade knows nothing about (record gone, or a
 /// legacy record without manifest keys) degrades to a per-package failure
-/// line: the rule and service undo still run and the state file is still
-/// removed.
+/// line: the rule and service undo still run, and the state file is
+/// retained with ONLY the failed package so a retry can replay it.
 #[test]
 fn rollback_uninstall_degrades_to_failure_lines_without_blocking_the_undo() {
     let world = fake_world();
@@ -1568,9 +1568,17 @@ fn rollback_uninstall_degrades_to_failure_lines_without_blocking_the_undo() {
         rolled.packages_uninstalled.is_empty(),
         "the unrecorded package cannot uninstall: {rolled:?}"
     );
+    let body = std::fs::read_to_string(world.paths.state_dir.join("ghost.json"))
+        .expect("a failed package rollback retains the apply record for retry");
+    let remaining: super::exec::TemplateApplyState = serde_json::from_str(&body).unwrap();
+    assert_eq!(remaining.packages_installed, vec!["ghost-pkg".to_string()]);
     assert!(
-        !world.paths.state_dir.join("ghost.json").exists(),
-        "the apply record must still be removed"
+        remaining.rule_comments.is_empty(),
+        "the firewall undo already succeeded and must not replay: {remaining:?}"
+    );
+    assert!(
+        remaining.services_started.is_empty(),
+        "the successful service undo must not replay: {remaining:?}"
     );
 }
 
@@ -1602,4 +1610,274 @@ fn failed_direct_plan_degrades_to_a_package_failure_line() {
         state.packages_installed.is_empty(),
         "the refused package must not be recorded as installed"
     );
+}
+
+/// A failing hint (here: missing parent directory) must be recorded in
+/// `outcome.failed` and must NOT abort the row: later steps still run.
+#[test]
+fn setup_row_continues_past_a_failing_hint_and_records_it() {
+    let world = fake_world();
+    let dir = TempDir::new().unwrap();
+    let bad_path = dir.path().join("absent").join("hint.conf");
+    let good_path = dir.path().join("good.conf");
+    let hint = |id: &'static str, path: std::path::PathBuf| {
+        crate::setup_bundles::InstallAction::Hint(crate::setup_bundles::ConfigHint {
+            id,
+            title: "Test hint",
+            content: "wrapper = \"sccache\"\n",
+            path: path.display().to_string(),
+            shell: None,
+            on_exists: crate::setup_bundles::OnExists::Skip,
+        })
+    };
+    let actions = vec![
+        hint("bad-hint", bad_path.clone()),
+        hint("good-hint", good_path.clone()),
+        crate::setup_bundles::InstallAction::Manual {
+            instructions: "run me by hand",
+        },
+    ];
+
+    let outcome = apply_setup_row("hint-row", &actions, &world.deps, &world.paths).unwrap();
+    assert_eq!(outcome.failed.len(), 1, "{outcome:?}");
+    assert!(outcome.failed[0].contains("bad-hint"), "{outcome:?}");
+    assert_eq!(outcome.hints_written, vec![good_path]);
+    assert!(outcome.hints_skipped.is_empty(), "{outcome:?}");
+    assert_eq!(outcome.manual, vec!["run me by hand".to_string()]);
+}
+
+/// A rollback whose service stop fails retains the apply record with
+/// only the un-undone work; a retry (here the FIFO fake's next response
+/// succeeds) completes and removes the record.
+#[test]
+fn failing_service_rollback_retains_state_and_retry_succeeds() {
+    let service_fake = toride_runner::FakeRunner::new()
+        .push_result(Err(toride_runner::Error::Other(
+            "simulated stop failure".into(),
+        )))
+        .push_response(toride_runner::CommandOutput::new(
+            String::new(),
+            String::new(),
+            Some(0),
+        ));
+    let world = fake_world_with(ufw_status_fake(), Arc::new(service_fake));
+    let state = serde_json::json!({
+        "template_id": "svc-retry",
+        "applied_at": 1,
+        "rule_comments": ["toride:tpl:svc-retry:0:"],
+        "backup_dir": "/tmp/svc-retry-backup",
+        "packages_installed": [],
+        "sshd_applied": ["set MaxAuthTries = \"3\""]
+        ,
+        "services_started": ["fake.service"],
+        "services_deployed": [],
+        "services_enabled": []
+    });
+    std::fs::create_dir_all(&world.paths.state_dir).unwrap();
+    std::fs::write(
+        world.paths.state_dir.join("svc-retry.json"),
+        serde_json::to_string_pretty(&state).unwrap(),
+    )
+    .unwrap();
+
+    let first = rollback_template(
+        "svc-retry",
+        &world.deps,
+        &world.paths,
+        RollbackOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(first.service_failures.len(), 1, "{first:?}");
+    assert!(
+        first.service_failures[0].contains("fake.service"),
+        "{first:?}"
+    );
+
+    let body = std::fs::read_to_string(world.paths.state_dir.join("svc-retry.json"))
+        .expect("a failed rollback retains the apply record for retry");
+    let remaining: super::exec::TemplateApplyState = serde_json::from_str(&body).unwrap();
+    assert_eq!(remaining.services_started, vec!["fake.service".to_string()]);
+    assert!(remaining.rule_comments.is_empty(), "{remaining:?}");
+    assert!(remaining.backup_dir.is_none(), "{remaining:?}");
+    assert_eq!(
+        remaining.sshd_applied,
+        vec!["set MaxAuthTries = \"3\"".to_string()]
+    );
+
+    let retried = rollback_template(
+        "svc-retry",
+        &world.deps,
+        &world.paths,
+        RollbackOptions::default(),
+    )
+    .unwrap();
+    assert!(retried.service_failures.is_empty(), "{retried:?}");
+    assert!(
+        retried
+            .service_actions
+            .iter()
+            .any(|a| a.contains("stopped fake.service")),
+        "{retried:?}"
+    );
+    assert!(!world.paths.state_dir.join("svc-retry.json").exists());
+}
+
+/// Re-applying a template whose packages now report `Present` must not
+/// rewrite `packages_installed` to empty: the prior record's packages
+/// stay recorded for rollback.
+#[test]
+fn reapply_preserves_previously_recorded_packages() {
+    let world = fake_world();
+    let prior = serde_json::json!({
+        "template_id": "reapply-pkg",
+        "applied_at": 1,
+        "rule_comments": [],
+        "backup_dir": null,
+        "packages_installed": ["keep-me"],
+        "packages_installed_ids": ["keep-me"],
+        "services_deployed": [],
+        "services_enabled": [],
+        "services_started": []
+    });
+    std::fs::create_dir_all(&world.paths.state_dir).unwrap();
+    std::fs::write(
+        world.paths.state_dir.join("reapply-pkg.json"),
+        serde_json::to_string_pretty(&prior).unwrap(),
+    )
+    .unwrap();
+    let template = parse_str(
+        "template = \"1\"\nid = \"reapply-pkg\"\nname = \"n\"\n[[packages]]\nname = \"hello-fake\"\nmethod = \"cargo\"\n",
+    )
+    .unwrap();
+    let ranges = ufw_kit::cloudflare::embedded_fallback();
+
+    apply_template(&template, &ranges, &world.deps, &world.paths).unwrap();
+
+    let body = std::fs::read_to_string(world.paths.state_dir.join("reapply-pkg.json")).unwrap();
+    let state: super::exec::TemplateApplyState = serde_json::from_str(&body).unwrap();
+    assert!(
+        state.packages_installed.contains(&"keep-me".to_string()),
+        "re-apply must preserve prior packages_installed: {state:?}"
+    );
+}
+
+/// Exec-level bun/pnpm: a template declaring both methods applies
+/// through the fake world (no package failures) and rolls back cleanly.
+#[test]
+fn bun_and_pnpm_template_applies_and_rolls_back_through_the_fake_world() {
+    // Backend detection probes the real PATH (`which bun`/`pnpm`); stub
+    // executables on a prepended PATH attach both backends. The commands
+    // themselves still run through the fake world runner, never the stubs.
+    struct RestorePath(Option<std::ffi::OsString>);
+    impl Drop for RestorePath {
+        fn drop(&mut self) {
+            // SAFETY: declared after the lock guard, so this runs first and
+            // the lock is still held.
+            unsafe {
+                match &self.0 {
+                    Some(value) => std::env::set_var("PATH", value),
+                    None => std::env::remove_var("PATH"),
+                }
+            }
+        }
+    }
+
+    let _guard = crate::test_env::lock_blocking();
+    let stub_dir = TempDir::new().unwrap();
+    for name in ["bun", "pnpm"] {
+        let stub = stub_dir.path().join(name);
+        std::fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let original_path = std::env::var_os("PATH");
+    let mut path_entries = vec![stub_dir.path().to_path_buf()];
+    if let Some(original) = &original_path {
+        path_entries.extend(std::env::split_paths(original));
+    }
+    // SAFETY: the crate env lock is held for the whole test, so no other test
+    // in this binary reads or writes the environment meanwhile.
+    unsafe { std::env::set_var("PATH", std::env::join_paths(path_entries).unwrap()) };
+    let _restore = RestorePath(original_path);
+    let world = fake_world();
+    let template = parse_str(
+        "template = \"1\"\nid = \"bun-pnpm-exec\"\nname = \"n\"\n[[packages]]\nname = \"typescript\"\nmethod = \"bun\"\nversion = \"5.4.5\"\n[[packages]]\nname = \"@types/node\"\nmethod = \"pnpm\"\n",
+    )
+    .unwrap();
+    let ranges = ufw_kit::cloudflare::embedded_fallback();
+
+    let outcome = apply_template(&template, &ranges, &world.deps, &world.paths).unwrap();
+    assert!(outcome.packages_failed.is_empty(), "{outcome:?}");
+    assert_eq!(
+        outcome.packages_installed.len() + outcome.packages_present.len(),
+        2,
+        "both the bun and the pnpm package must be accounted for: {outcome:?}"
+    );
+    assert!(world.paths.state_dir.join("bun-pnpm-exec.json").exists());
+
+    let rolled = rollback_template(
+        "bun-pnpm-exec",
+        &world.deps,
+        &world.paths,
+        RollbackOptions::default(),
+    )
+    .unwrap();
+    assert!(rolled.service_failures.is_empty(), "{rolled:?}");
+    assert!(rolled.packages_failed.is_empty(), "{rolled:?}");
+    assert!(!world.paths.state_dir.join("bun-pnpm-exec.json").exists());
+}
+
+/// The sshd seam pins incremental persistence: step 1 succeeds and is
+/// persisted to the apply record before step 2 fails.
+#[test]
+fn sshd_steps_persist_each_success_before_a_later_failure() {
+    let world = fake_world();
+    let mut state = super::exec::TemplateApplyState {
+        template_id: "sshd-persist".to_string(),
+        applied_at: 1,
+        rule_comments: Vec::new(),
+        sshd_applied: Vec::new(),
+        backup_dir: None,
+        packages_installed: Vec::new(),
+        packages_installed_ids: Vec::new(),
+        services_deployed: Vec::new(),
+        services_enabled: Vec::new(),
+        services_started: Vec::new(),
+    };
+    let mut outcome = super::exec::ApplyOutcome::default();
+    let steps = vec![
+        SshdSetting::PasswordAuthentication(YesNo::No),
+        SshdSetting::MaxAuthTries(3),
+    ];
+    let mut calls = 0;
+    let result = super::exec::apply_sshd_steps(
+        &steps,
+        "sshd-persist",
+        &mut state,
+        &mut outcome,
+        &world.paths,
+        |_| {
+            calls += 1;
+            if calls == 1 {
+                Ok(())
+            } else {
+                Err(toride_ssh::Error::HomeNotFound)
+            }
+        },
+    );
+    assert!(
+        matches!(result, Err(TemplateError::Exec(ref id, _)) if id == "sshd-persist"),
+        "the second step's failure must abort: {result:?}"
+    );
+    let body = std::fs::read_to_string(world.paths.state_dir.join("sshd-persist.json"))
+        .expect("the successful first sshd step must be persisted");
+    let persisted: super::exec::TemplateApplyState = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        persisted.sshd_applied,
+        vec!["set PasswordAuthentication = \"no\"".to_string()]
+    );
+    assert_eq!(outcome.sshd_actions.len(), 1);
 }

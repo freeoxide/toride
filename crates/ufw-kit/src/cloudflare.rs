@@ -166,15 +166,24 @@ fn fresh_list(cache_dir: &Path, file: &str, ttl: Duration) -> Option<Vec<IpNet>>
     parse_ranges(&std::fs::read_to_string(&path).ok()?).ok()
 }
 
+static PART_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn write_list(cache_dir: &Path, file: &str, nets: &[IpNet]) -> Result<()> {
     let mut body = String::with_capacity(nets.len() * 20);
     for net in nets {
         body.push_str(&net.to_string());
         body.push('\n');
     }
-    let part = cache_dir.join(format!("{file}.part"));
-    std::fs::write(&part, body).map_err(|e| Error::Io(e.to_string()))?;
-    std::fs::rename(&part, cache_dir.join(file)).map_err(|e| Error::Io(e.to_string()))?;
+    let counter = PART_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let part = cache_dir.join(format!("{file}.{}.{counter}.part", std::process::id()));
+    if let Err(e) = std::fs::write(&part, body) {
+        let _ = std::fs::remove_file(&part);
+        return Err(Error::Io(e.to_string()));
+    }
+    if let Err(e) = std::fs::rename(&part, cache_dir.join(file)) {
+        let _ = std::fs::remove_file(&part);
+        return Err(Error::Io(e.to_string()));
+    }
     Ok(())
 }
 

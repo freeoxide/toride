@@ -281,6 +281,47 @@ fn fetch_serves_fresh_cache_without_network() {
     assert_eq!(fetched, ranges);
 }
 
+/// Concurrent cache writers must not clobber a shared fixed `.part` file:
+/// each write uses its own temp name, renames onto the target, and leaves
+/// no `.part` behind.
+#[test]
+fn concurrent_cache_writes_do_not_clobber_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let ranges = CloudflareRanges {
+        v4: vec![parse_v4()],
+        v6: vec!["2400:cb00::/32".parse::<IpNet>().unwrap()],
+        source: RangeSource::Live,
+    };
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let path = dir.path().to_path_buf();
+        let ranges = ranges.clone();
+        handles.push(std::thread::spawn(move || {
+            write_cache(&path, &ranges).unwrap();
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let loaded = load_cached(dir.path(), CACHE_TTL).unwrap();
+    assert_eq!(loaded.v4, ranges.v4);
+    assert_eq!(loaded.v6, ranges.v6);
+    let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            std::path::Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("part"))
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temp files must not be left behind: {leftovers:?}"
+    );
+}
+
 fn parse_v4() -> IpNet {
     "173.245.48.0/20".parse::<IpNet>().unwrap()
 }
