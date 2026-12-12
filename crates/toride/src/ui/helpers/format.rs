@@ -130,6 +130,9 @@ mod tests {
 
     #[test]
     fn abbreviate_home_replaces_the_home_directory_with_a_tilde() {
+        // dirs::home_dir reads $HOME; hold the shared crate env lock so
+        // sibling tests mutating HOME cannot flip it mid-test.
+        let _env = crate::test_env::lock_blocking();
         let home = dirs::home_dir().expect("home dir known in tests");
         assert_eq!(abbreviate_home(&home), "~");
         assert_eq!(
@@ -140,6 +143,7 @@ mod tests {
 
     #[test]
     fn abbreviate_home_spells_a_path_outside_the_home_directory_in_full() {
+        let _env = crate::test_env::lock_blocking();
         assert_eq!(
             abbreviate_home(std::path::Path::new("/etc/profile")),
             "/etc/profile"

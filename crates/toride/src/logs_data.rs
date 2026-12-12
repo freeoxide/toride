@@ -671,6 +671,9 @@ mod tests {
 
     #[test]
     fn candidate_sources_includes_toride_log() {
+        // Hold the shared crate env lock: candidate_sources reads
+        // TORIDE_LOG_FILE (via log_file_path), which sibling tests mutate.
+        let _env = crate::test_env::lock_blocking();
         // Don't touch the env (edition 2024 makes set_var unsafe, and tests
         // run in parallel within the binary). Instead assert the DEFAULT
         // resolution matches the cache dir's `toride/toride.log` when
@@ -683,8 +686,8 @@ mod tests {
             .find(|(name, _)| *name == "toride")
             .expect("toride log must be the first candidate");
         let expected = match std::env::var("TORIDE_LOG_FILE") {
-            Ok(p) => PathBuf::from(p),
-            Err(_) => toride_fs::xdg::cache_dir()
+            Ok(p) if !p.is_empty() => PathBuf::from(p),
+            _ => toride_fs::xdg::cache_dir()
                 .map(|d| d.join("toride").join("toride.log"))
                 .expect("the cache directory must resolve on a test host"),
         };
@@ -693,6 +696,9 @@ mod tests {
 
     #[test]
     fn candidate_sources_includes_linux_and_macos_paths() {
+        // candidate_sources reads TORIDE_LOG_FILE/HOME via log_file_path;
+        // hold the shared crate env lock against sibling mutators.
+        let _env = crate::test_env::lock_blocking();
         // Both platform sets are always present; the reader reports
         // exists=false for whichever half doesn't apply on this OS.
         let candidates = candidate_sources();

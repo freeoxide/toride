@@ -412,6 +412,9 @@ mod tests {
 
     #[test]
     fn collect_local_returns_available_bundle() {
+        // collect_local reads live env/dirs (XDG_*, HOME); hold the shared
+        // crate env lock so sibling HOME/XDG mutators cannot flip them.
+        let _env = crate::test_env::lock_blocking();
         // collect_local always returns available == true (the task body ran).
         // Config-file presence only gates the CONFIG block.
         let b = collect_local();
@@ -421,6 +424,7 @@ mod tests {
 
     #[test]
     fn convert_config_path_is_nonempty_on_any_host() {
+        let _env = crate::test_env::lock_blocking();
         // Either a real config dir resolved (concrete path) or none did and
         // convert_config surfaced the "(no config dir)" placeholder. Either
         // way the path string must not be blank.
@@ -430,6 +434,7 @@ mod tests {
 
     #[test]
     fn convert_runtime_does_not_panic() {
+        let _env = crate::test_env::lock_blocking();
         // Smokes the env/dir reads; values are host-dependent so just assert no
         // panic and the block is well-formed.
         let _r = convert_runtime();
@@ -491,6 +496,7 @@ mod tests {
 
     #[test]
     fn collect_local_carries_a_home_audit_or_its_reason() {
+        let _env = crate::test_env::lock_blocking();
         let b = collect_local();
         assert!(
             b.home.home.is_some() || b.home.unavailable_reason.is_some(),

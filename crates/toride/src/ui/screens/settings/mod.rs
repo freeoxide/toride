@@ -346,18 +346,15 @@ impl SettingsContent {
             .clone()
             .unwrap_or_else(|| "settings data could not be collected on this host".to_string());
         let detail = Line::from(Span::styled(detail_text, Style::new().fg(p.text_dim)));
-        let centered_msg = Rect::new(
-            inner.x,
-            inner.y + inner.height.saturating_sub(3) / 2,
-            inner.width,
-            1,
-        );
-        let centered_detail = Rect::new(
-            inner.x,
-            inner.y + inner.height.saturating_sub(3) / 2 + 1,
-            inner.width,
-            1,
-        );
+        let top_offset = inner.height.saturating_sub(3) / 2;
+        let centered_msg = Rect::new(inner.x, inner.y + top_offset, inner.width, 1);
+        // Give the wrapped detail every remaining row below the title
+        // (clamped to the inner height by construction): a fixed height
+        // of 1 clipped every wrapped line after the first.
+        let detail_offset = top_offset + 1;
+        let detail_height = inner.height.saturating_sub(detail_offset);
+        let centered_detail =
+            Rect::new(inner.x, inner.y + detail_offset, inner.width, detail_height);
         frame.render_widget(Paragraph::new(msg).centered(), centered_msg);
         // Wrap so a long reason wraps within the panel instead of clipping.
         frame.render_widget(
@@ -889,6 +886,25 @@ mod tests {
         assert!(
             !out_h2.contains("Settings unavailable"),
             "inner.height == 1 must early-return: {out_h2}"
+        );
+    }
+
+    #[test]
+    fn render_unavailable_wraps_long_reason_beyond_first_line() {
+        let mut c = SettingsContent::new();
+        c.set_unavailable_reason(Some(
+            "firstlineword secondlineword thirdlineword fourthlineword".into(),
+        ));
+        // Narrow enough that the reason wraps; the detail area must
+        // extend past the first wrapped line.
+        let out = render_to_string(&mut c, 30, 12);
+        assert!(
+            out.contains("thirdlineword"),
+            "second wrapped line must render: {out}"
+        );
+        assert!(
+            out.contains("fourthlineword"),
+            "wrapped tail must render: {out}"
         );
     }
 

@@ -263,7 +263,9 @@ fn env_or(primary: &str, fallback: &str) -> String {
 /// The tracing appender in `main`, the About and Settings screens and the Logs
 /// sources all call this, so none of them can disagree about where the file is.
 pub fn log_file_path() -> Option<std::path::PathBuf> {
-    if let Ok(p) = std::env::var("TORIDE_LOG_FILE") {
+    if let Ok(p) = std::env::var("TORIDE_LOG_FILE")
+        && !p.is_empty()
+    {
         return Some(std::path::PathBuf::from(p));
     }
     toride_fs::xdg::cache_dir().map(|d| d.join("toride").join("toride.log"))
@@ -287,6 +289,38 @@ mod tests {
     /// another one's env state.
     fn env_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
         crate::test_env::lock_blocking()
+    }
+
+    /// RAII guard for env mutations: restores the exact prior
+    /// Option<OsString> for its key on drop (including panic unwind),
+    /// instead of unconditionally removing the var and losing any
+    /// value the test host actually had. Declare after the env lock.
+    struct EnvGuard {
+        key: &'static str,
+        prior: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let prior = std::env::var_os(key);
+            // SAFETY: test-only; the shared crate env lock serializes this.
+            unsafe {
+                std::env::set_var(key, value);
+            }
+            Self { key, prior }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: test-only; the shared crate env lock serializes this.
+            unsafe {
+                match &self.prior {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
     }
 
     /// Build a minimal-but-populated [`TorideStatus`] for the convert tests.
@@ -585,6 +619,9 @@ mod tests {
 
     #[test]
     fn convert_runtime_never_returns_blank_field() {
+        // convert_runtime reads process env (incl. TORIDE_LOG_FILE via
+        // log_file_path); hold the shared lock against sibling mutators.
+        let _env = env_test_lock();
         let r = convert_runtime();
         for (label, value) in [
             ("term", &r.term),
@@ -607,15 +644,9 @@ mod tests {
 
     #[test]
     fn convert_runtime_log_path_respects_env_override() {
-        // SAFETY: test-only; the shared crate env lock serializes this.
         let _env = env_test_lock();
-        unsafe {
-            std::env::set_var("TORIDE_LOG_FILE", "/tmp/toride-convert-test.log");
-        }
+        let _guard = EnvGuard::set("TORIDE_LOG_FILE", "/tmp/toride-convert-test.log");
         let r = convert_runtime();
-        unsafe {
-            std::env::remove_var("TORIDE_LOG_FILE");
-        }
         assert_eq!(r.log_path, "/tmp/toride-convert-test.log");
     }
 
@@ -631,43 +662,39 @@ mod tests {
     #[test]
     fn env_or_prefers_primary() {
         let _env = env_test_lock();
-        unsafe {
-            std::env::set_var("TORIDE_ABOUT_PRIMARY", "primary-val");
-            std::env::set_var("TORIDE_ABOUT_FALLBACK", "fallback-val");
-        }
+        let _primary = EnvGuard::set("TORIDE_ABOUT_PRIMARY", "primary-val");
+        let _fallback = EnvGuard::set("TORIDE_ABOUT_FALLBACK", "fallback-val");
         let v = env_or("TORIDE_ABOUT_PRIMARY", "TORIDE_ABOUT_FALLBACK");
-        unsafe {
-            std::env::remove_var("TORIDE_ABOUT_PRIMARY");
-            std::env::remove_var("TORIDE_ABOUT_FALLBACK");
-        }
         assert_eq!(v, "primary-val");
     }
 
     #[test]
     fn env_or_falls_back_when_primary_unset() {
         let _env = env_test_lock();
-        unsafe {
-            std::env::set_var("TORIDE_ABOUT_FALLBACK2", "fallback-val");
-        }
+        let _fallback = EnvGuard::set("TORIDE_ABOUT_FALLBACK2", "fallback-val");
         let v = env_or("TORIDE_ABOUT_PRIMARY2", "TORIDE_ABOUT_FALLBACK2");
-        unsafe {
-            std::env::remove_var("TORIDE_ABOUT_FALLBACK2");
-        }
         assert_eq!(v, "fallback-val");
     }
 
     #[test]
     fn log_file_path_prefers_env_override() {
         let _env = env_test_lock();
-        unsafe {
-            std::env::set_var("TORIDE_LOG_FILE", "/custom/path.log");
-        }
+        let _guard = EnvGuard::set("TORIDE_LOG_FILE", "/custom/path.log");
         assert_eq!(
             log_file_path(),
             Some(std::path::PathBuf::from("/custom/path.log"))
         );
-        unsafe {
-            std::env::remove_var("TORIDE_LOG_FILE");
-        }
+    }
+
+    #[test]
+    fn log_file_path_ignores_empty_env_override() {
+        let _env = env_test_lock();
+        let _guard = EnvGuard::set("TORIDE_LOG_FILE", "");
+        let expected = toride_fs::xdg::cache_dir().map(|d| d.join("toride").join("toride.log"));
+        assert_eq!(
+            log_file_path(),
+            expected,
+            "empty TORIDE_LOG_FILE must fall back to the default cache path"
+        );
     }
 }
