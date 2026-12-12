@@ -788,10 +788,16 @@ async fn run_streaming_command(
         let mut stdout_reader = stdout_reader;
         let mut sbuf = [0u8; STREAM_READ_BUF];
         let mut stderr_closed = stderr_task.is_none();
-        // Partial-line accumulators, flushed on every bounded read: each
-        // holds at most one partial line of ≤ STREAM_READ_BUF bytes.
+        // Partial-line accumulators, flushed on every bounded read.
+        // Under redaction they are additionally bounded by
+        // `flush_redacted_prefix` (see `forward_stream_chunk`).
         let mut stdout_line_buf = String::new();
         let mut stderr_line_buf = String::new();
+        // Incomplete trailing UTF-8 byte sequences (at most 3 bytes),
+        // held across reads so a multi-byte character split by an 8 KiB
+        // read boundary is not corrupted into U+FFFD.
+        let mut stdout_pending_utf8: Vec<u8> = Vec::new();
+        let mut stderr_pending_utf8: Vec<u8> = Vec::new();
 
         // `recv()` from the stderr channel interleaves with stdout `read()`;
         // when stderr closes, fall through to a stdout-only loop.
@@ -811,7 +817,7 @@ async fn run_streaming_command(
                                     }
                                 }
                                 stdout_bytes.extend_from_slice(chunk);
-                                forward_stream_chunk(StreamKind::Stdout, chunk, &mut stdout_line_buf, spec, sink).await?;
+                                forward_stream_chunk(StreamKind::Stdout, chunk, &mut stdout_line_buf, &mut stdout_pending_utf8, spec, sink).await?;
                             }
                         }
                     }
@@ -825,7 +831,7 @@ async fn run_streaming_command(
                                     }
                                 }
                                 stderr_bytes.extend_from_slice(&chunk);
-                                forward_stream_chunk(StreamKind::Stderr, &chunk, &mut stderr_line_buf, spec, sink).await?;
+                                forward_stream_chunk(StreamKind::Stderr, &chunk, &mut stderr_line_buf, &mut stderr_pending_utf8, spec, sink).await?;
                             }
                             None => { stderr_closed = true; }
                         }
@@ -852,6 +858,7 @@ async fn run_streaming_command(
                             StreamKind::Stdout,
                             chunk,
                             &mut stdout_line_buf,
+                            &mut stdout_pending_utf8,
                             spec,
                             sink,
                         )
@@ -875,6 +882,7 @@ async fn run_streaming_command(
                             StreamKind::Stderr,
                             &chunk,
                             &mut stderr_line_buf,
+                            &mut stderr_pending_utf8,
                             spec,
                             sink,
                         )
@@ -891,8 +899,22 @@ async fn run_streaming_command(
 
         // Flush trailing partial lines; under redact the trailing chunk/line
         // is scrubbed too, so a secret in the final line never leaks.
-        flush_stream_line(StreamKind::Stdout, &mut stdout_line_buf, spec, sink).await?;
-        flush_stream_line(StreamKind::Stderr, &mut stderr_line_buf, spec, sink).await?;
+        flush_stream_line(
+            StreamKind::Stdout,
+            &mut stdout_line_buf,
+            &mut stdout_pending_utf8,
+            spec,
+            sink,
+        )
+        .await?;
+        flush_stream_line(
+            StreamKind::Stderr,
+            &mut stderr_line_buf,
+            &mut stderr_pending_utf8,
+            spec,
+            sink,
+        )
+        .await?;
 
         let status = child.wait().await.map_err(|e| Error::WaitFailed {
             program: spec.program.clone(),
@@ -996,6 +1018,143 @@ impl StreamKind {
     }
 }
 
+/// Decode one raw read chunk as UTF-8 without corrupting a multi-byte
+/// character split across the read boundary.
+///
+/// `pending` carries the incomplete trailing byte sequence from the
+/// previous chunk (at most 3 bytes: a valid prefix of a 2-, 3-, or 4-byte
+/// character). Truly invalid sequences are replaced with U+FFFD, exactly
+/// as `String::from_utf8_lossy` would; only a trailing sequence that
+/// `Utf8Error::error_len` reports as incomplete (`None`) is held back for
+/// the next chunk. Callers flush any still-pending bytes at EOF via
+/// [`flush_stream_line`], which lossy-decodes them to U+FFFD.
+#[cfg(feature = "stream")]
+fn decode_utf8_chunk(raw: &[u8], pending: &mut Vec<u8>) -> String {
+    use std::borrow::Cow;
+    let combined: Cow<[u8]> = if pending.is_empty() {
+        Cow::Borrowed(raw)
+    } else {
+        let mut owned = Vec::with_capacity(pending.len() + raw.len());
+        owned.extend_from_slice(pending);
+        owned.extend_from_slice(raw);
+        pending.clear();
+        Cow::Owned(owned)
+    };
+
+    let mut out = String::new();
+    let mut rest: &[u8] = &combined;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                out.push_str(valid);
+                break;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if let Ok(valid) = std::str::from_utf8(&rest[..valid_up_to]) {
+                    out.push_str(valid);
+                }
+                if let Some(len) = err.error_len() {
+                    out.push('\u{fffd}');
+                    rest = &rest[valid_up_to + len..];
+                } else {
+                    // Incomplete trailing sequence: hold it for the next
+                    // read instead of corrupting it.
+                    pending.extend_from_slice(&rest[valid_up_to..]);
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Find the start of the first occurrence of `secret` in `text` that
+/// strictly crosses byte offset `cut` (starts before it, ends after it),
+/// scanning overlapping occurrences as well. Such an occurrence must not
+/// be split by a bounded-prefix flush: redacting the prefix alone would
+/// leak its first fragment.
+#[cfg(feature = "stream")]
+fn secret_crossing_start(text: &str, secret: &str, cut: usize) -> Option<usize> {
+    if secret.is_empty() || cut == 0 {
+        return None;
+    }
+    let mut search_from = 0usize;
+    while search_from < text.len() {
+        let rel = text[search_from..].find(secret)?;
+        let start = search_from + rel;
+        let end = start + secret.len();
+        if start < cut && end > cut {
+            return Some(start);
+        }
+        if start >= cut {
+            return None;
+        }
+        // Advance one char so overlapping occurrences are also seen.
+        let next = text[start..]
+            .char_indices()
+            .nth(1)
+            .map_or(text.len(), |(idx, _)| start + idx);
+        if next <= search_from {
+            return None;
+        }
+        search_from = next;
+    }
+    None
+}
+
+/// Flush the safe prefix of a newline-free redacted `line_buf` as a chunk
+/// event, retaining a tail of at least the longest secret length.
+///
+/// The desired cut keeps `max_secret_len` bytes in the tail, adjusted
+/// backward to a char boundary (so the tail only grows), and then
+/// backward again past any complete secret occurrence crossing the cut.
+/// A secret that is incomplete at the end of the buffer therefore starts
+/// inside the retained tail, and a complete secret is never split across
+/// the emitted prefix: both cases would otherwise leak a fragment.
+#[cfg(feature = "stream")]
+async fn flush_redacted_prefix(
+    kind: StreamKind,
+    line_buf: &mut String,
+    secrets: &[String],
+    max_secret_len: usize,
+    spec: &CommandSpec,
+    sink: &mut dyn CommandEventSink,
+) -> Result<()> {
+    let mut cut = line_buf.len().saturating_sub(max_secret_len);
+    while cut > 0 && !line_buf.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    loop {
+        let mut moved_to: Option<usize> = None;
+        for secret in secrets {
+            if secret.len() < crate::display::MIN_SUBSTRING_SCRUB_LEN {
+                continue;
+            }
+            if let Some(start) = secret_crossing_start(line_buf, secret, cut) {
+                moved_to = Some(start);
+                break;
+            }
+        }
+        match moved_to {
+            Some(start) if start < cut => {
+                cut = start;
+            }
+            _ => break,
+        }
+        if cut == 0 {
+            break;
+        }
+    }
+    if cut == 0 {
+        return Ok(());
+    }
+    let prefix: String = line_buf.drain(..cut).collect();
+    let redacted = crate::display::redact_output(spec, &prefix);
+    sink.on_event(kind.chunk_event(redacted.as_bytes().to_vec()))
+        .await
+}
+
 /// Forward one raw chunk to the sink, emitting both the chunk event and any
 /// newly completed line events.
 ///
@@ -1018,41 +1177,71 @@ impl StreamKind {
 /// - Each completed line is redacted before its `StdoutLine`/`StderrLine`
 ///   event.
 ///
-/// The buffer is bounded: it holds at most one partial line per bounded read
-/// (≤ `STREAM_READ_BUF` bytes), plus whatever tail has not yet reached a
-/// newline under redact (flushed at EOF). A secret is assumed not to contain a
-/// newline, matching the assumption of the captured-output scrubber, so
-/// newline boundaries are safe split points.
+/// Under redact the buffer is also bounded on newline-free streams: once
+/// the held partial line exceeds `STREAM_READ_BUF + max_secret_len`, the
+/// safe prefix is scrubbed and emitted as a chunk event (see
+/// `flush_redacted_prefix`) while a tail of at least `max_secret_len`
+/// bytes is retained, so a secret straddling the flush cannot slip
+/// through unredacted. A secret is assumed not to contain a newline,
+/// matching the assumption of the captured-output scrubber, so newline
+/// boundaries are safe split points.
+///
+/// UTF-8 is decoded across chunk boundaries via `pending_utf8` (see
+/// `decode_utf8_chunk`), so a multi-byte character split by a read is
+/// reassembled instead of becoming U+FFFD.
 #[cfg(feature = "stream")]
 async fn forward_stream_chunk(
     kind: StreamKind,
     raw: &[u8],
     line_buf: &mut String,
+    pending_utf8: &mut Vec<u8>,
     spec: &CommandSpec,
     sink: &mut dyn CommandEventSink,
 ) -> Result<()> {
     // Append the incoming chunk to the line buffer first, so a partial line
     // (or, under redact, a secret) split across a chunk boundary is
-    // reassembled before it is emitted/redacted.
-    line_buf.push_str(&String::from_utf8_lossy(raw));
+    // reassembled before it is emitted/redacted. Decoding goes through
+    // `pending_utf8` so a multi-byte character split across the read
+    // boundary is completed by the next chunk instead of becoming U+FFFD.
+    let decoded = decode_utf8_chunk(raw, pending_utf8);
+    line_buf.push_str(&decoded);
 
     if spec.redact {
         // Only the portion through the last newline is "safe" to emit: any
         // secret within it is fully contained (secrets do not span newlines),
         // so redaction will catch it. The trailing partial line stays buffered.
         let safe_end = line_buf.rfind('\n').map_or(0, |i| i + 1);
-        if safe_end == 0 {
-            // No complete line yet; nothing to emit.
-            return Ok(());
+        if safe_end > 0 {
+            let safe: String = line_buf.drain(..safe_end).collect();
+            // Redact the raw chunk bytes (including their newlines) before emitting.
+            let redacted = crate::display::redact_output(spec, &safe);
+            sink.on_event(kind.chunk_event(redacted.as_bytes().to_vec()))
+                .await?;
+            // Walk the (already-redacted) safe region for line events.
+            // `safe` ends at a newline, so there is no partial line in it;
+            // any trailing partial line remains in `line_buf` below.
+            emit_complete_lines(kind, &redacted, sink).await?;
         }
-        let safe: String = line_buf.drain(..safe_end).collect();
-        // Redact the raw chunk bytes (including their newlines) before emitting.
-        let redacted = crate::display::redact_output(spec, &safe);
-        sink.on_event(kind.chunk_event(redacted.as_bytes().to_vec()))
-            .await?;
-        // Walk the (already-redacted) safe region for line events. There is no
-        // trailing partial line here; `safe` ends at a newline.
-        emit_complete_lines(kind, &redacted, sink).await
+        // Bound the holdback on a newline-free (or trailing-partial)
+        // redacted stream: without this, `line_buf` would grow until EOF
+        // waiting for a newline that may never come. The threshold keeps
+        // at least `max_secret_len` bytes of tail, and
+        // `flush_redacted_prefix` additionally never splits a secret.
+        // The threshold is at least STREAM_READ_BUF, so only collect
+        // secrets once that lower bound is crossed.
+        if line_buf.len() > STREAM_READ_BUF {
+            let secrets = crate::display::collect_secret_values(spec);
+            let max_secret_len = secrets
+                .iter()
+                .filter(|s| s.len() >= crate::display::MIN_SUBSTRING_SCRUB_LEN)
+                .map(String::len)
+                .max()
+                .unwrap_or(0);
+            if line_buf.len() > STREAM_READ_BUF + max_secret_len {
+                flush_redacted_prefix(kind, line_buf, &secrets, max_secret_len, spec, sink).await?;
+            }
+        }
+        Ok(())
     } else {
         // Forward the raw chunk verbatim, then emit the newly completed lines
         // (leaving the partial tail buffered in `line_buf`).
@@ -1109,13 +1298,30 @@ async fn emit_complete_lines(
 
 /// Flush a per-stream line buffer at EOF, emitting a final (redacted when the
 /// spec requests it) chunk and/or line event for any trailing partial line.
+///
+/// Any incomplete UTF-8 bytes still held in `pending_utf8` are first
+/// flushed as U+FFFD into the buffer, so an EOF-truncated multi-byte
+/// character surfaces as a replacement char instead of vanishing.
+///
+/// Event parity with the per-chunk path is preserved: under redact the
+/// trailing bytes were held back and not yet emitted as a chunk, so the
+/// flush emits their (redacted) chunk form followed by the line form;
+/// without redact the raw chunk bytes were already emitted verbatim per
+/// read, so the flush emits only the line form. Either way a sink
+/// concatenating chunk events observes each byte exactly once, and the
+/// final line event is emitted in both modes.
 #[cfg(feature = "stream")]
 async fn flush_stream_line(
     kind: StreamKind,
     line_buf: &mut String,
+    pending_utf8: &mut Vec<u8>,
     spec: &CommandSpec,
     sink: &mut dyn CommandEventSink,
 ) -> Result<()> {
+    if !pending_utf8.is_empty() {
+        line_buf.push_str(&String::from_utf8_lossy(pending_utf8));
+        pending_utf8.clear();
+    }
     if line_buf.is_empty() {
         return Ok(());
     }
@@ -2133,6 +2339,272 @@ mod tests {
         );
     }
 
+    /// A sink that records events, for direct `forward_stream_chunk` tests.
+    #[cfg(feature = "stream")]
+    #[derive(Default)]
+    struct CollectingSink {
+        events: Vec<CommandEvent>,
+    }
+
+    #[cfg(feature = "stream")]
+    #[async_trait::async_trait]
+    impl CommandEventSink for CollectingSink {
+        async fn on_event(&mut self, event: CommandEvent) -> Result<()> {
+            self.events.push(event);
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "stream")]
+    fn collecting_lines(sink: &CollectingSink) -> Vec<String> {
+        sink.events
+            .iter()
+            .filter_map(|e| match e {
+                CommandEvent::StdoutLine(line) => Some(line.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "stream")]
+    fn collecting_chunk_bytes(sink: &CollectingSink) -> Vec<u8> {
+        let mut out = Vec::new();
+        for event in &sink.events {
+            if let CommandEvent::StdoutChunk(bytes) = event {
+                out.extend_from_slice(bytes);
+            }
+        }
+        out
+    }
+
+    /// Multi-byte UTF-8 characters split at every byte boundary must
+    /// decode cleanly (no U+FFFD) in line events.
+    #[cfg(feature = "stream")]
+    #[tokio::test]
+    async fn stream_forward_decodes_multibyte_split_across_chunks() {
+        let spec = CommandSpec::new("tool");
+        let text = "café 砦 🦀\n";
+        let mut line_buf = String::new();
+        let mut pending: Vec<u8> = Vec::new();
+        let mut sink = CollectingSink::default();
+        // Byte-at-a-time feeds split every multi-byte character.
+        for byte in text.as_bytes() {
+            forward_stream_chunk(
+                StreamKind::Stdout,
+                &[*byte],
+                &mut line_buf,
+                &mut pending,
+                &spec,
+                &mut sink,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(collecting_lines(&sink), vec!["café 砦 🦀".to_owned()]);
+        assert!(
+            !collecting_lines(&sink)[0].contains('\u{fffd}'),
+            "split multi-byte char corrupted: {:?}",
+            collecting_lines(&sink)
+        );
+        assert_eq!(collecting_chunk_bytes(&sink), text.as_bytes());
+        assert_eq!(pending, Vec::<u8>::new());
+    }
+
+    /// A UTF-8 secret split across chunks must decode cleanly and be
+    /// redacted from both chunk and line events.
+    #[cfg(feature = "stream")]
+    #[tokio::test]
+    async fn stream_forward_redacts_utf8_secret_split_across_chunks() {
+        let secret = "sécrèt-🦀-token-value";
+        let spec = CommandSpec::new("tool")
+            .args(["--token", secret])
+            .redact(true);
+        let text = format!("auth={secret} end\n");
+        let mut line_buf = String::new();
+        let mut pending: Vec<u8> = Vec::new();
+        let mut sink = CollectingSink::default();
+        for byte in text.as_bytes() {
+            forward_stream_chunk(
+                StreamKind::Stdout,
+                &[*byte],
+                &mut line_buf,
+                &mut pending,
+                &spec,
+                &mut sink,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(collecting_lines(&sink), vec!["auth=*** end".to_owned()]);
+        let chunks = collecting_chunk_bytes(&sink);
+        let chunk_text = String::from_utf8_lossy(&chunks);
+        assert!(
+            !chunk_text.contains(secret),
+            "secret leaked in chunks: {chunk_text}"
+        );
+        assert!(chunk_text.contains("***"), "{chunk_text}");
+        assert!(
+            !chunk_text.contains('\u{fffd}'),
+            "corrupted utf8: {chunk_text}"
+        );
+    }
+
+    /// Truly invalid bytes become U+FFFD, and an EOF-truncated sequence is
+    /// flushed as U+FFFD by `flush_stream_line` rather than dropped.
+    #[cfg(feature = "stream")]
+    #[tokio::test]
+    async fn stream_forward_invalid_and_truncated_utf8_become_replacement() {
+        let spec = CommandSpec::new("tool");
+        let mut line_buf = String::new();
+        let mut pending: Vec<u8> = Vec::new();
+        let mut sink = CollectingSink::default();
+        forward_stream_chunk(
+            StreamKind::Stdout,
+            &[0xff, 0xfe, b'\n'],
+            &mut line_buf,
+            &mut pending,
+            &spec,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(collecting_lines(&sink), vec!["\u{fffd}\u{fffd}".to_owned()]);
+
+        let mut line_buf = String::new();
+        let mut pending: Vec<u8> = Vec::new();
+        let mut sink = CollectingSink::default();
+        forward_stream_chunk(
+            StreamKind::Stdout,
+            &[b'a', 0xc3],
+            &mut line_buf,
+            &mut pending,
+            &spec,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert!(
+            sink.events
+                .iter()
+                .all(|e| !matches!(e, CommandEvent::StdoutLine(_)))
+        );
+        flush_stream_line(
+            StreamKind::Stdout,
+            &mut line_buf,
+            &mut pending,
+            &spec,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(collecting_lines(&sink), vec!["a\u{fffd}".to_owned()]);
+    }
+
+    /// A >8 KiB newline-free redacted stream must bound `line_buf`:
+    /// safe prefixes are emitted as chunks before EOF, a secret spanning
+    /// a read boundary is redacted, and the retained tail stays small.
+    #[cfg(feature = "stream")]
+    #[tokio::test]
+    async fn stream_forward_bounds_newline_free_redacted_line_buf() {
+        let secret = "BOUNDARY-SECRET-0123456789";
+        let spec = CommandSpec::new("tool")
+            .args(["--token", secret])
+            .redact(true);
+        let payload = format!("{}{}{}", "x".repeat(8190), secret, "y".repeat(20000));
+        let mut line_buf = String::new();
+        let mut pending: Vec<u8> = Vec::new();
+        let mut sink = CollectingSink::default();
+        for chunk in payload.as_bytes().chunks(STREAM_READ_BUF) {
+            forward_stream_chunk(
+                StreamKind::Stdout,
+                chunk,
+                &mut line_buf,
+                &mut pending,
+                &spec,
+                &mut sink,
+            )
+            .await
+            .unwrap();
+            assert!(
+                line_buf.len() <= STREAM_READ_BUF + 2 * secret.len(),
+                "line_buf unbounded: {} bytes retained",
+                line_buf.len()
+            );
+        }
+        // Prefixes were emitted as chunks before EOF (no newline arrived).
+        let pre_flush_chunks = collecting_chunk_bytes(&sink);
+        assert!(
+            pre_flush_chunks.len() > STREAM_READ_BUF,
+            "expected chunk events before EOF, got {} bytes",
+            pre_flush_chunks.len()
+        );
+        flush_stream_line(
+            StreamKind::Stdout,
+            &mut line_buf,
+            &mut pending,
+            &spec,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        let chunks = collecting_chunk_bytes(&sink);
+        let chunk_text = String::from_utf8_lossy(&chunks);
+        assert!(
+            !chunk_text.contains(secret),
+            "split secret leaked in concatenated chunks"
+        );
+        assert!(
+            chunk_text.contains("***"),
+            "secret not redacted: {chunk_text:.80}..."
+        );
+    }
+
+    /// A complete secret crossing the desired flush cut must not be split:
+    /// the cut moves back to the secret start so the whole secret stays in
+    /// the retained tail and is redacted at flush, never leaked in pieces.
+    #[cfg(feature = "stream")]
+    #[tokio::test]
+    async fn stream_forward_flush_cut_does_not_split_secret() {
+        let secret = "BOUNDARY-SECRET-0123456789";
+        let spec = CommandSpec::new("tool")
+            .args(["--token", secret])
+            .redact(true);
+        // Total length makes the desired cut (len - max_secret_len) land
+        // five bytes inside the secret occurrence.
+        let payload = format!("{}{}{}", "x".repeat(20095), secret, "y".repeat(5));
+        let mut line_buf = String::new();
+        let mut pending: Vec<u8> = Vec::new();
+        let mut sink = CollectingSink::default();
+        forward_stream_chunk(
+            StreamKind::Stdout,
+            payload.as_bytes(),
+            &mut line_buf,
+            &mut pending,
+            &spec,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        // Whole secret retained in the tail, not split across the prefix.
+        assert_eq!(line_buf, format!("{secret}yyyyy"));
+        flush_stream_line(
+            StreamKind::Stdout,
+            &mut line_buf,
+            &mut pending,
+            &spec,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        let chunks = collecting_chunk_bytes(&sink);
+        let chunk_text = String::from_utf8_lossy(&chunks);
+        assert!(
+            !chunk_text.contains(secret),
+            "crossing secret leaked: {chunk_text:.80}..."
+        );
+        assert!(chunk_text.contains("***"));
+        assert_eq!(collecting_lines(&sink), vec!["***yyyyy".to_owned()]);
+    }
     /// A sink that discards events, to exercise the configured streaming path.
     #[cfg(feature = "stream")]
     struct NullSink;

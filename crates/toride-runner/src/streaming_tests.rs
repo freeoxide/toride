@@ -693,4 +693,127 @@ mod tests {
             Err(crate::error::Error::OutputLimitExceeded { .. })
         ));
     }
+
+    /// Multi-byte UTF-8 characters straddling the 8 KiB read boundary
+    /// must decode cleanly in line events (no U+FFFD corruption).
+    #[tokio::test]
+    async fn streaming_decodes_multibyte_utf8_across_read_boundary() {
+        let runner = TokioRunner;
+        let payload = format!("{}é砦🦀", "x".repeat(8191));
+        let script = format!("printf '%s\\n' '{payload}'");
+        let spec = CommandSpec::new("bash").args(["-c", script.as_str()]);
+        let mut sink = CollectingSink::default();
+
+        let output = runner.run_streaming(&spec, &mut sink).await.unwrap();
+        assert!(output.success);
+        assert_eq!(output.stdout, format!("{payload}\n"));
+
+        let lines: Vec<String> = sink
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                CommandEvent::StdoutLine(line) => Some(line.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            vec![payload.clone()],
+            "split multi-byte line corrupted"
+        );
+        assert!(!lines[0].contains('\u{fffd}'));
+    }
+
+    /// A UTF-8 secret straddling a read boundary must be redacted from
+    /// chunk and line events without corrupting the surrounding UTF-8.
+    #[tokio::test]
+    async fn streaming_redacts_utf8_secret_across_read_boundary() {
+        let runner = TokioRunner;
+        let secret = "sécrèt-🦀-token-value";
+        let padding = "x".repeat(8180);
+        let script = format!("printf '%s\\n' '{padding}{secret}'");
+        let spec = CommandSpec::new("bash")
+            .args(["-c", script.as_str()])
+            .args(["--token", secret])
+            .redact(true);
+        let mut sink = CollectingSink::default();
+
+        let output = runner.run_streaming(&spec, &mut sink).await.unwrap();
+        assert!(output.success);
+        assert!(
+            !output.stdout.contains(secret),
+            "utf8 secret leaked into stdout"
+        );
+        assert!(
+            output.stdout.contains("***"),
+            "stdout: {}",
+            &output.stdout[..120.min(output.stdout.len())]
+        );
+
+        for event in &sink.events {
+            match event {
+                CommandEvent::StdoutChunk(bytes) | CommandEvent::StderrChunk(bytes) => {
+                    let text = String::from_utf8_lossy(bytes);
+                    assert!(!text.contains(secret), "secret in chunk: {text:.80}...");
+                }
+                CommandEvent::StdoutLine(line) | CommandEvent::StderrLine(line) => {
+                    assert!(!line.contains(secret), "secret in line: {line:.80}...");
+                    assert!(
+                        !line.contains('\u{fffd}'),
+                        "corrupted utf8 in line: {line:.80}..."
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A >8 KiB newline-free redacted stream emits multiple chunk events
+    /// (bounded holdback) and still redacts a secret spanning a boundary.
+    #[tokio::test]
+    async fn streaming_newline_free_redacted_chunks_are_bounded_and_redacted() {
+        let runner = TokioRunner;
+        let secret = "BOUNDARY-SECRET-0123456789";
+        let payload = format!("{}{}{}", "x".repeat(8190), secret, "y".repeat(20000));
+        let script = format!("printf '%s' '{payload}'");
+        let spec = CommandSpec::new("bash")
+            .args(["-c", script.as_str()])
+            .args(["--token", secret])
+            .redact(true);
+        let mut sink = CollectingSink::default();
+
+        let output = runner.run_streaming(&spec, &mut sink).await.unwrap();
+        assert!(output.success);
+        assert!(
+            !output.stdout.contains(secret),
+            "newline-free secret leaked into stdout"
+        );
+
+        let mut chunk_text = String::new();
+        let mut chunk_count = 0usize;
+        for event in &sink.events {
+            match event {
+                CommandEvent::StdoutChunk(bytes) => {
+                    chunk_count += 1;
+                    chunk_text.push_str(&String::from_utf8_lossy(bytes));
+                }
+                CommandEvent::StdoutLine(line) | CommandEvent::StderrLine(line) => {
+                    assert!(!line.contains(secret), "secret in line event");
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            chunk_count > 1,
+            "expected bounded prefix chunk events before EOF, got {chunk_count}"
+        );
+        assert!(
+            !chunk_text.contains(secret),
+            "secret leaked in concatenated chunks"
+        );
+        assert!(
+            chunk_text.contains("***"),
+            "secret was not redacted in chunks"
+        );
+    }
 }

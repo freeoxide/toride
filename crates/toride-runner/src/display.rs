@@ -143,10 +143,11 @@ pub fn display_command_for_log(spec: &CommandSpec, redact_logs: bool) -> String 
 ///
 /// This is the canonical redaction entry point used by every error/log site in
 /// the crate so that `CommandFailed`, `CommandTimeout`, and
-/// `OutputLimitExceeded` all agree on what reaches the caller. When
-/// `spec.redact` is `true`, the full [`display_command`] output is returned
-/// (program + redacted args + cwd, matching the historical behavior of the
-/// `CommandFailed` path); otherwise the raw args are joined with spaces.
+/// `OutputLimitExceeded` all agree on what reaches the caller. Only the
+/// arguments are returned (never the program, which callers store in the
+/// error's separate `program` field and whose `Display` already prints
+/// `{program} {args}`); when `spec.redact` is `false` the raw args are
+/// joined with spaces.
 ///
 /// # Examples
 ///
@@ -164,7 +165,7 @@ pub fn display_command_for_log(spec: &CommandSpec, redact_logs: bool) -> String 
 /// ```
 pub fn redacted_args_display(spec: &CommandSpec) -> String {
     if spec.redact {
-        display_command(spec, &[])
+        redact_args(&spec.args, &merged_redact_flags(spec, &[])).join(" ")
     } else {
         spec.args.join(" ")
     }
@@ -389,6 +390,29 @@ pub(crate) fn scrub_output_owned(spec: &CommandSpec, output: CommandOutput) -> C
     )
 }
 
+/// Collect every secret value carried by `spec`: sensitive argument
+/// values (including attached short-flag suffixes), sensitive environment
+/// values, and secret-bearing stdin values. This is the single collection
+/// used by [`redact_output`] and by the streaming path, which needs the
+/// longest secret length to bound its holdback tail.
+pub(crate) fn collect_secret_values(spec: &CommandSpec) -> Vec<String> {
+    let mut secrets: Vec<String> = Vec::new();
+    collect_arg_secret_values(&spec.args, &merged_redact_flags(spec, &[]), &mut secrets);
+    for (key, value) in &spec.env {
+        let upper = key.to_uppercase();
+        if REDACT_ENV_KEYS
+            .iter()
+            .any(|pattern| upper.contains(pattern))
+        {
+            secrets.push(value.clone());
+        }
+    }
+    if let Some(bytes) = spec.effective_stdin_bytes() {
+        collect_stdin_secret_values(&String::from_utf8_lossy(bytes), &mut secrets);
+    }
+    secrets
+}
+
 /// Replace secret *values* in `text` with `"***"`, honoring `spec.redact`.
 ///
 /// This is the value-replacement core shared by [`scrub_stderr`] (which then
@@ -410,21 +434,7 @@ pub fn redact_output(spec: &CommandSpec, text: &str) -> String {
         return text.to_owned();
     }
 
-    let mut secrets: Vec<String> = Vec::new();
-    collect_arg_secret_values(&spec.args, &merged_redact_flags(spec, &[]), &mut secrets);
-    for (key, value) in &spec.env {
-        let upper = key.to_uppercase();
-        if REDACT_ENV_KEYS
-            .iter()
-            .any(|pattern| upper.contains(pattern))
-        {
-            secrets.push(value.clone());
-        }
-    }
-    if let Some(bytes) = spec.effective_stdin_bytes() {
-        collect_stdin_secret_values(&String::from_utf8_lossy(bytes), &mut secrets);
-    }
-
+    let mut secrets = collect_secret_values(spec);
     secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
     let mut scrubbed = text.to_owned();
     for secret in secrets {
@@ -454,6 +464,11 @@ fn collect_arg_secret_values(args: &[String], flags: &[&str], out: &mut Vec<Stri
                 } else {
                     out.push(value.to_owned());
                 }
+                handled = true;
+                break;
+            }
+            if let Some(suffix) = crate::redact::strip_attached_short_value(arg, flag) {
+                out.push(suffix.to_owned());
                 handled = true;
                 break;
             }
@@ -509,9 +524,19 @@ fn collect_stdin_secret_values(stdin: &str, out: &mut Vec<String>) {
         if name.is_empty() || value.is_empty() {
             continue;
         }
-        found_assignment = true;
+        // Only a split that actually matches a secret-bearing name AND
+        // yields a real value counts as an assignment. A single-line
+        // secret containing '=' (Base64 '==' padding, a password with
+        // '=', a token/URL with '=') must fall through to the raw-token
+        // case below: its first '=' split yields a value that is all
+        // padding ('=' or '==') or shorter than the substring-scrub
+        // minimum, even when the prefix coincidentally contains 'KEY'.
         let upper = name.to_uppercase();
-        if STDIN_SECRET_NAME_KEYS.iter().any(|k| upper.contains(k)) {
+        let is_secret_assignment = STDIN_SECRET_NAME_KEYS.iter().any(|k| upper.contains(k))
+            && value.len() >= MIN_SUBSTRING_SCRUB_LEN
+            && !value.chars().all(|c| c == '=');
+        if is_secret_assignment {
+            found_assignment = true;
             out.push(value.to_owned());
         }
     }
@@ -913,7 +938,10 @@ mod tests {
             .args(["--token", "secret"])
             .redact(true);
         let displayed = redacted_args_display(&spec);
-        assert!(displayed.contains("***"));
+        // Args only: callers store the program separately (and the
+        // CommandFailed Display prints "{program} {args}"), so the
+        // program must not be duplicated here.
+        assert_eq!(displayed, "--token ***");
         assert!(!displayed.contains("secret"));
     }
 
@@ -1273,6 +1301,121 @@ mod tests {
             "normal-length secret must be scrubbed: {scrubbed_real}"
         );
         assert!(scrubbed_real.contains("***"));
+    }
+
+    #[test]
+    fn scrub_stderr_redacts_single_line_base64_secret_with_double_padding() {
+        // Regression: a raw single-line Base64 secret ending in "==" must
+        // not be mistaken for a "<name> = <value>" assignment. Both a short
+        // token and a realistic 16-byte key (24 chars incl. "==" padding).
+        for secret in ["dGVzdA==", "MDEyMzQ1Njc4OWFiY2RlZg=="] {
+            let spec = CommandSpec::new("wg")
+                .arg("pubkey")
+                .stdin(secret)
+                .redact(true);
+            let stderr = format!("invalid key: {secret}");
+            let scrubbed = scrub_stderr(&spec, &stderr);
+            assert!(
+                !scrubbed.contains(secret),
+                "base64 secret {secret} leaked: {scrubbed}"
+            );
+            assert!(scrubbed.contains("***"), "scrubbed: {scrubbed}");
+        }
+    }
+
+    #[test]
+    fn scrub_stderr_redacts_single_line_password_containing_equals() {
+        let secret = "p@ss=w0rd!secret";
+        let spec = CommandSpec::new("tool")
+            .arg("login")
+            .stdin(secret)
+            .redact(true);
+        let scrubbed = scrub_stderr(&spec, &format!("rejected password {secret}"));
+        assert!(
+            !scrubbed.contains(secret),
+            "password containing '=' leaked: {scrubbed}"
+        );
+        assert!(scrubbed.contains("***"));
+    }
+
+    #[test]
+    fn scrub_stderr_redacts_base64_secret_with_key_in_prefix_and_padding() {
+        // The prefix before the first '=' coincidentally contains KEY and
+        // the remainder after that split is just "=" (length 1). That must
+        // not suppress collecting the full single-line token.
+        let secret = "abcKEYdefgh12345==";
+        let spec = CommandSpec::new("wg")
+            .arg("pubkey")
+            .stdin(secret)
+            .redact(true);
+        let scrubbed = scrub_stderr(&spec, &format!("invalid key: {secret}"));
+        assert!(
+            !scrubbed.contains(secret),
+            "KEY-prefixed base64 secret leaked: {scrubbed}"
+        );
+        assert!(scrubbed.contains("***"));
+    }
+
+    #[test]
+    fn scrub_stderr_wireguard_multiline_scrubs_secrets_not_non_secrets() {
+        let psk = "SyntaxMPHJq1+DSEyFjQEZcsTQnMkk5dMtHOdPzTQw2c=";
+        let config = format!(
+            "[Interface]\nPrivateKey = {WG_TEST_PRIVATE_KEY}\nAddress = 10.8.0.2/32\nListenPort = 51820\n[Peer]\nPresharedKey = {psk}\nAllowedIPs = 10.0.0.2/32\n"
+        );
+        let spec = CommandSpec::new("wg")
+            .args(["setconf", "wg0", "/dev/stdin"])
+            .stdin(config)
+            .redact(true);
+        let stderr = format!(
+            "PrivateKey = {WG_TEST_PRIVATE_KEY} PresharedKey = {psk} Address = 10.8.0.2/32 ListenPort = 51820 AllowedIPs = 10.0.0.2/32"
+        );
+        let scrubbed = scrub_stderr(&spec, &stderr);
+        assert!(!scrubbed.contains(WG_TEST_PRIVATE_KEY), "{scrubbed}");
+        assert!(!scrubbed.contains(psk), "{scrubbed}");
+        assert!(
+            scrubbed.contains("10.8.0.2/32"),
+            "Address must not be scrubbed: {scrubbed}"
+        );
+        assert!(
+            scrubbed.contains("51820"),
+            "ListenPort must not be scrubbed: {scrubbed}"
+        );
+        assert!(
+            scrubbed.contains("10.0.0.2/32"),
+            "AllowedIPs must not be scrubbed: {scrubbed}"
+        );
+    }
+
+    #[test]
+    fn attached_short_flags_redacted_in_display_and_scrubbed_from_output() {
+        let spec = CommandSpec::new("ssh-keygen")
+            .args(["-Nnewpassphrase", "-Poldpass"])
+            .redact(true);
+        let displayed = display_command(&spec, &[]);
+        assert!(displayed.contains("-N***"), "{displayed}");
+        assert!(displayed.contains("-P***"), "{displayed}");
+        assert!(!displayed.contains("newpassphrase"), "{displayed}");
+        assert!(!displayed.contains("oldpass"), "{displayed}");
+
+        let scrubbed = redact_output(&spec, "failed newpassphrase / oldpass");
+        assert!(!scrubbed.contains("newpassphrase"), "{scrubbed}");
+        assert!(!scrubbed.contains("oldpass"), "{scrubbed}");
+        assert!(scrubbed.contains("***"), "{scrubbed}");
+    }
+
+    #[test]
+    fn custom_attached_short_flag_redacted_in_display_and_scrubbed() {
+        let spec = CommandSpec::new("tool")
+            .args(["-Kmysecretvalue"])
+            .redact(true)
+            .redact_flag("-K");
+        let displayed = display_command(&spec, &[]);
+        assert!(displayed.contains("-K***"), "{displayed}");
+        assert!(!displayed.contains("mysecretvalue"), "{displayed}");
+
+        let scrubbed = redact_output(&spec, "echoed mysecretvalue here");
+        assert!(!scrubbed.contains("mysecretvalue"), "{scrubbed}");
+        assert!(scrubbed.contains("***"), "{scrubbed}");
     }
 
     /// The runners' ownership-taking scrub must agree with the public
