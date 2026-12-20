@@ -93,6 +93,7 @@ toride-registry = { path = "../toride-registry", version = "0.2.0" }
 
 tempfile = "3"
 sha2 = "0.10"
+zeroize = { workspace = true }
 
 [dev-dependencies]
 insta = "1"

@@ -1,5 +1,4 @@
-//! Resolve macOS manager prerequisites before building the backend inventory.
-use super::{InstallMethod, brew, checked, prepare_brew, valid_token};
+use super::{AdminPrompt, InstallMethod, brew, checked, valid_token};
 use color_eyre::eyre::{Result, ensure, eyre};
 use std::{
     env, fs,
@@ -9,12 +8,12 @@ use std::{
     process::Command,
 };
 
-pub(super) fn discover(token: &str, bootstrap: bool) -> Result<&'static str> {
+pub(super) fn discover(token: &str, bootstrap: bool, auth: AdminPrompt) -> Result<&'static str> {
     ensure!(
         valid_token(token),
         "invalid package name, use --via for a manager-specific name"
     );
-    prepare_brew(bootstrap)?;
+    super::prepare_brew(bootstrap, auth)?;
     let output = Command::new("brew")
         .args(["info", "--json=v2", token])
         .output()?;
@@ -51,12 +50,21 @@ fn manager(method: &InstallMethod) -> Option<(&'static str, &'static str, &'stat
     })
 }
 
-fn install_manager(via: &str, package: &str, manage_path: bool) -> Result<()> {
+fn install_manager(via: &str, package: &str, manage_path: bool, auth: AdminPrompt) -> Result<()> {
     eprintln!("Installing prerequisite {package} via Toride ({via})");
     let mut cmd = Command::new(env::current_exe()?);
     cmd.args(["install", "--via", via, package, "--bootstrap"]);
     if !manage_path {
         cmd.arg("--no-path");
+    }
+    match auth {
+        AdminPrompt::Gui => {}
+        AdminPrompt::Terminal => {
+            cmd.args(["--admin-prompt", "terminal"]);
+        }
+        AdminPrompt::Stdin => {
+            cmd.args(["--admin-prompt", "stdin"]);
+        }
     }
     checked(&mut cmd)
 }
@@ -82,8 +90,6 @@ fn in_path(dir: &Path) -> bool {
     env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| p == dir)
 }
 
-// Restart before constructing any runtimes. This keeps PATH changes process-local
-// and lets every backend use its ordinary discovery code.
 fn restart_with(dir: &Path, pnpm: bool) -> Result<()> {
     let mut command = Command::new(env::current_exe()?);
     let path = env::var_os("PATH").unwrap_or_default();
@@ -99,7 +105,12 @@ fn restart_with(dir: &Path, pnpm: bool) -> Result<()> {
     Err(command.args(env::args_os().skip(1)).exec().into())
 }
 
-pub(super) fn prepare(method: &InstallMethod, bootstrap: bool, manage_path: bool) -> Result<()> {
+pub(super) fn prepare(
+    method: &InstallMethod,
+    bootstrap: bool,
+    manage_path: bool,
+    auth: AdminPrompt,
+) -> Result<()> {
     let Some((binary, via, package)) = manager(method) else {
         return Ok(());
     };
@@ -121,25 +132,25 @@ pub(super) fn prepare(method: &InstallMethod, bootstrap: bool, manage_path: bool
             }
         }
         if brew().is_some() {
-            prepare_brew(false)?;
+            super::prepare_brew(false, AdminPrompt::Gui)?;
         }
     }
     if binary == "pnpm" && !available("node") {
         ensure!(bootstrap, "pnpm needs Node. Retry with --bootstrap");
-        prepare_brew(true)?;
-        install_manager("brew", "node", manage_path)?;
+        super::prepare_brew(true, auth)?;
+        install_manager("brew", "node", manage_path, auth)?;
     }
     if available(binary) {
         return Ok(());
     }
     ensure!(bootstrap, "Missing {binary}. Retry with --bootstrap");
     if via == "brew" || !available("npm") {
-        prepare_brew(true)?;
+        super::prepare_brew(true, auth)?;
     }
     if available(binary) {
         return Ok(());
     }
-    install_manager(via, package, manage_path)?;
+    install_manager(via, package, manage_path, auth)?;
     ensure!(
         available(binary),
         "{package} installed but {binary} is not on PATH. Check your package manager prefix"
@@ -177,6 +188,39 @@ fn append_profile(profile: &Path, expr: &str, fish: bool) -> Result<()> {
     Ok(())
 }
 
+fn shell_profile(home: &Path, expr: &str) -> Result<(PathBuf, bool)> {
+    let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+    match shell.rsplit('/').next() {
+        Some("zsh") => Ok((
+            env::var_os("ZDOTDIR")
+                .map_or_else(|| home.to_path_buf(), PathBuf::from)
+                .join(".zshenv"),
+            false,
+        )),
+        Some("bash") => {
+            let file = [".bash_profile", ".bash_login", ".profile"]
+                .into_iter()
+                .map(|name| home.join(name))
+                .find(|p| p.exists())
+                .unwrap_or_else(|| home.join(".bash_profile"));
+            Ok((file, false))
+        }
+        Some("fish") => {
+            let dir = home.join(".config/fish/conf.d");
+            fs::create_dir_all(&dir)?;
+            Ok((dir.join("toride.fish"), true))
+        }
+        _ => Err(eyre!("unsupported shell {shell}. Add {expr} to PATH")),
+    }
+}
+
+pub(super) fn persist_dir(dir: &Path) -> Result<()> {
+    let home = home()?;
+    let expr = dir.display().to_string();
+    let (profile, fish) = shell_profile(&home, &expr)?;
+    append_profile(&profile, &expr, fish)
+}
+
 pub(super) fn persist(method: &InstallMethod) -> Result<()> {
     let home = home()?;
     let expr = if let Some(relative) = output_dir(method) {
@@ -207,30 +251,7 @@ pub(super) fn persist(method: &InstallMethod) -> Result<()> {
     } else {
         return Ok(());
     };
-    let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-    let (profile, fish) = match shell.rsplit('/').next() {
-        Some("zsh") => (
-            env::var_os("ZDOTDIR")
-                .map(PathBuf::from)
-                .unwrap_or(home)
-                .join(".zshenv"),
-            false,
-        ),
-        Some("bash") => {
-            let file = [".bash_profile", ".bash_login", ".profile"]
-                .into_iter()
-                .map(|name| home.join(name))
-                .find(|p| p.exists())
-                .unwrap_or_else(|| home.join(".bash_profile"));
-            (file, false)
-        }
-        Some("fish") => {
-            let dir = home.join(".config/fish/conf.d");
-            fs::create_dir_all(&dir)?;
-            (dir.join("toride.fish"), true)
-        }
-        _ => return Err(eyre!("unsupported shell {shell}. Add {expr} to PATH")),
-    };
+    let (profile, fish) = shell_profile(&home, &expr)?;
     append_profile(&profile, &expr, fish)
 }
 

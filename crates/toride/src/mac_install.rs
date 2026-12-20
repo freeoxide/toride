@@ -1,7 +1,13 @@
-//! macOS package installation. macOS owns all credential prompts.
+mod doctor;
 mod provision;
+mod remote;
 use color_eyre::eyre::{Result, ensure, eyre};
-use std::{env, path::Path, process::Command};
+use std::{
+    env,
+    io::{IsTerminal, Write},
+    path::Path,
+    process::Command,
+};
 use toride::user_templates::{
     TemplatePackage, ensure_aliases, managed_package, package_app, parse_template,
 };
@@ -9,6 +15,14 @@ use toride_apps::{AppInstallOptions, Apps, AppsBlocking, EnsureAppOutcome, Insta
 
 const PKG: &str = "https://github.com/Homebrew/brew/releases/download/7.0.21/Homebrew.pkg";
 const SHA256: &str = "e202a560faad3b2e81c734789dccdfd7bd60f511eff15861d9e9c4464cce773b";
+pub(super) const AUTH_SENTINEL: &str = "TORIDE_AUTH_REQUIRED";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AdminPrompt {
+    Gui,
+    Terminal,
+    Stdin,
+}
 
 fn valid_token(token: &str) -> bool {
     token.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -117,7 +131,25 @@ const AUTHORIZE: &str = r#"on run argv
     do shell script cmd with administrator privileges with prompt (item 5 of argv)
 end run"#;
 
-fn bootstrap() -> Result<()> {
+fn run_sudo_prerequisites(
+    sudo_args: &[&str],
+    label: &str,
+    need_brew: bool,
+    pkg: &Path,
+) -> Result<std::process::ExitStatus> {
+    Ok(Command::new("/usr/bin/sudo")
+        .args(sudo_args)
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg(include_str!("mac_prerequisites.sh"))
+        .arg("toride")
+        .arg(label)
+        .arg(if need_brew { pkg } else { Path::new("") })
+        .arg(SHA256)
+        .status()?)
+}
+
+fn bootstrap(auth: AdminPrompt) -> Result<()> {
     let need_brew = brew().is_none();
     let need_tools = !tools_ready();
     let prompt = match (need_tools, need_brew) {
@@ -153,20 +185,46 @@ fn bootstrap() -> Result<()> {
         verify(&pkg)?;
     }
     eprintln!("{prompt}");
-    let status = Command::new("/usr/bin/osascript")
-        .args([
-            "-e",
-            AUTHORIZE,
-            include_str!("mac_prerequisites.sh"),
-            &label,
-        ])
-        .arg(if need_brew {
-            pkg.as_path()
-        } else {
-            Path::new("")
-        })
-        .args([SHA256, prompt])
-        .status()?;
+    let status = match auth {
+        AdminPrompt::Terminal => {
+            ensure!(
+                std::io::stdin().is_terminal(),
+                "--admin-prompt terminal needs an interactive SSH terminal"
+            );
+            eprintln!("macOS will ask for your administrator password in this terminal.");
+            let mut sudo_auth = Command::new("/usr/bin/sudo").arg("-v").spawn()?;
+            ensure!(sudo_auth.wait()?.success(), "sudo authorization failed");
+            run_sudo_prerequisites(&["-n"], &label, need_brew, &pkg)?
+        }
+        AdminPrompt::Stdin => {
+            let cached = Command::new("/usr/bin/sudo")
+                .args(["-n", "-v"])
+                .status()?
+                .success();
+            if cached {
+                run_sudo_prerequisites(&["-n"], &label, need_brew, &pkg)?
+            } else {
+                eprintln!("{AUTH_SENTINEL}");
+                let _ = std::io::stderr().flush();
+                // why: macOS tty_tickets does not cache sudo -v across invocations without a TTY.
+                run_sudo_prerequisites(&["-S", "-p", ""], &label, need_brew, &pkg)?
+            }
+        }
+        AdminPrompt::Gui => Command::new("/usr/bin/osascript")
+            .args([
+                "-e",
+                AUTHORIZE,
+                include_str!("mac_prerequisites.sh"),
+                &label,
+            ])
+            .arg(if need_brew {
+                pkg.as_path()
+            } else {
+                Path::new("")
+            })
+            .args([SHA256, prompt])
+            .status()?,
+    };
     ensure!(
         status.success(),
         "macOS authorization cancelled or prerequisite installation failed"
@@ -189,9 +247,9 @@ fn selects_only_latest_apple_tools() {
     assert_eq!(latest_tools("* Label: Safari"), None);
 }
 
-const USAGE: &str = "Usage: toride install [--via brew|cask|mise|cargo|npm|bun|pnpm|pipx|uv|direct] NAME [--bootstrap] [--no-path]
-       toride install --from PACKAGE.toml [--bootstrap] [--no-path]
-       toride install --cask TOKEN [--bootstrap]";
+const USAGE: &str = "Usage: toride install [--host SSH_HOST] [--via brew|cask|mise|cargo|npm|bun|pnpm|pipx|uv|direct] NAME [--bootstrap] [--admin-prompt gui|terminal|stdin] [--no-path]
+       toride install [--host SSH_HOST] --from PACKAGE.toml [--bootstrap] [--no-path]
+       toride install [--host SSH_HOST] --cask TOKEN [--bootstrap] [--admin-prompt gui|terminal|stdin]";
 
 fn from_template(path: &Path, text: &str) -> Result<TemplatePackage> {
     let mut template = parse_template(path, text)?;
@@ -209,9 +267,11 @@ fn from_template(path: &Path, text: &str) -> Result<TemplatePackage> {
     Ok(template.packages.remove(0))
 }
 
-fn resolve_with_options(args: &[String], bootstrap: bool) -> Result<TemplatePackage> {
-    // Only the dedicated package directory participates in name lookup.
-    // A general template may contain privileged or unrelated steps.
+fn resolve_with_options(
+    args: &[String],
+    bootstrap: bool,
+    auth: AdminPrompt,
+) -> Result<TemplatePackage> {
     if let [token] = args
         && valid_token(token)
         && let Some(root) = toride_fs::xdg::config_dir()
@@ -239,7 +299,7 @@ fn resolve_with_options(args: &[String], bootstrap: bool) -> Result<TemplatePack
                 {
                     "mise"
                 }
-                _ => provision::discover(token, bootstrap)?,
+                _ => provision::discover(token, bootstrap, auth)?,
             },
             token,
         ),
@@ -285,19 +345,18 @@ fn resolve_with_options(args: &[String], bootstrap: bool) -> Result<TemplatePack
 
 pub(super) fn prepare_template(method: &InstallMethod) -> Result<()> {
     if matches!(method, InstallMethod::Homebrew { .. }) {
-        prepare_brew(true)
+        prepare_brew(true, AdminPrompt::Gui)
     } else {
-        provision::prepare(method, true, true)
+        provision::prepare(method, true, true, AdminPrompt::Gui)
     }
 }
 
-fn prepare_brew(allow_bootstrap: bool) -> Result<()> {
+fn prepare_brew(allow_bootstrap: bool, auth: AdminPrompt) -> Result<()> {
     if allow_bootstrap {
-        bootstrap()?;
+        bootstrap(auth)?;
     }
     let binary = brew().ok_or_else(|| eyre!("Missing Homebrew. Retry with --bootstrap"))?;
     if toride_runner::discovery::find_binary("brew").is_err() {
-        // Restart with a process-local PATH so detection and execution agree.
         use std::os::unix::process::CommandExt;
         let path = env::var_os("PATH").unwrap_or_default();
         let paths = std::iter::once(
@@ -321,23 +380,71 @@ fn prepare_brew(allow_bootstrap: bool) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn run() -> Result<()> {
-    let mut args: Vec<_> = env::args().skip(2).collect();
-    if args == ["--help"] {
-        println!("{USAGE}");
-        return Ok(());
+fn extract_host(args: Vec<String>) -> Result<(Option<String>, Vec<String>)> {
+    let mut host = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--host" {
+            ensure!(host.is_none(), "{USAGE}");
+            let value = iter.next().ok_or_else(|| eyre!("{USAGE}"))?;
+            host = Some(value);
+        } else {
+            rest.push(arg);
+        }
     }
+    Ok((host, rest))
+}
+
+fn parse_trailing_flags(args: &mut Vec<String>) -> (bool, bool, AdminPrompt) {
     let mut allow_bootstrap = false;
     let mut manage_path = true;
+    let mut auth = AdminPrompt::Gui;
     while let Some(arg) = args.last() {
         match arg.as_str() {
             "--bootstrap" if !allow_bootstrap => allow_bootstrap = true,
             "--no-path" if manage_path => manage_path = false,
+            "terminal" if args.len() >= 2 && args[args.len() - 2] == "--admin-prompt" => {
+                auth = AdminPrompt::Terminal;
+                args.pop();
+                args.pop();
+                continue;
+            }
+            "stdin" if args.len() >= 2 && args[args.len() - 2] == "--admin-prompt" => {
+                auth = AdminPrompt::Stdin;
+                args.pop();
+                args.pop();
+                continue;
+            }
+            "gui" if args.len() >= 2 && args[args.len() - 2] == "--admin-prompt" => {
+                auth = AdminPrompt::Gui;
+                args.pop();
+                args.pop();
+                continue;
+            }
             _ => break,
         }
         args.pop();
     }
-    let package = resolve_with_options(&args, allow_bootstrap)?;
+    (allow_bootstrap, manage_path, auth)
+}
+
+pub(super) fn doctor() -> Result<()> {
+    doctor::run()
+}
+
+pub(super) fn run() -> Result<()> {
+    let args: Vec<_> = env::args().skip(2).collect();
+    if args == ["--help"] {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let (host, mut args) = extract_host(args)?;
+    if let Some(host) = host {
+        return remote::run(&host, "install", &args);
+    }
+    let (allow_bootstrap, manage_path, auth) = parse_trailing_flags(&mut args);
+    let package = resolve_with_options(&args, allow_bootstrap, auth)?;
     let token = &package.name;
     let app = package_app(&package, &Target::host());
     let plan =
@@ -354,9 +461,9 @@ pub(super) fn run() -> Result<()> {
         _ => None,
     };
     if brew_kind.is_some() {
-        prepare_brew(allow_bootstrap)?;
+        prepare_brew(allow_bootstrap, auth)?;
     } else {
-        provision::prepare(&package.method, allow_bootstrap, manage_path)?;
+        provision::prepare(&package.method, allow_bootstrap, manage_path, auth)?;
     }
     let runner = toride_apps::CommandRunner::builder()
         .runner(std::sync::Arc::new(
@@ -365,10 +472,9 @@ pub(super) fn run() -> Result<()> {
                 .build(),
         ))
         .build();
-    // First launch can print Ruby download progress. Complete it on a command
-    // that succeeds with an empty inventory before probing individual tokens.
-    if let Some(kind) = brew_kind {
-        runner.run_checked_sync(toride_apps::command("brew", ["list", kind, "--versions"]))?;
+    // why: Homebrew's first Ruby command downloads portable Ruby; `brew config` always runs Ruby (unlike `brew list --formula`) so progress output never truncates token probes.
+    if brew_kind.is_some() {
+        runner.run_checked_sync(toride_apps::command("brew", ["config"]))?;
     }
     let mut apps = AppsBlocking::new(Apps::builder().runner(runner).detect_backends()?.build()?);
 
@@ -419,7 +525,7 @@ fn cask_tokens_exclude_options_and_paths() {
 
 #[test]
 fn resolves_managers_and_pins() {
-    let resolve = |args: &[String]| resolve_with_options(args, false);
+    let resolve = |args: &[String]| resolve_with_options(args, false, AdminPrompt::Gui);
     for method in [
         "brew", "cask", "mise", "npm", "bun", "pnpm", "cargo", "pipx", "uv",
     ] {
@@ -435,4 +541,22 @@ fn resolves_managers_and_pins() {
         managed_package("npm", "@scope/pkg", Some("1.2.3".into())).unwrap()
     );
     assert!(resolve(&["--via".into(), "direct".into(), "unknown".into()]).is_err());
+}
+
+#[test]
+fn extracts_host_from_any_position() {
+    let args = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect();
+    assert_eq!(
+        extract_host(args(&["--host", "m1", "--via", "brew", "jq"])).unwrap(),
+        (Some("m1".into()), args(&["--via", "brew", "jq"]))
+    );
+    assert_eq!(
+        extract_host(args(&["--cask", "google-chrome", "--host", "user@m1.local"])).unwrap(),
+        (
+            Some("user@m1.local".into()),
+            args(&["--cask", "google-chrome"])
+        )
+    );
+    assert!(extract_host(args(&["--host"])).is_err());
+    assert!(extract_host(args(&["--host", "a", "--host", "b"])).is_err());
 }

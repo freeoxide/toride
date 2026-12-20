@@ -80,7 +80,8 @@ may need separate configuration.
 
 ### Homebrew bootstrap
 
-Run the macOS build from the logged-in desktop session. Background SSH sessions can fail to display the authorization prompt.
+Run the macOS build from the logged-in desktop session, or use the terminal
+authorization option in an interactive SSH session.
 
 ```sh
 toride install --cask google-chrome --bootstrap
@@ -97,6 +98,28 @@ The original user runs the Homebrew backend. It checks for the cask,
 installs it when needed and records new installs in the apps manifest.
 Rerun the same command after an interruption. Omit `--bootstrap` to use
 existing Homebrew without opening prerequisite installers.
+
+For an interactive SSH session, authorize through macOS `sudo` in the
+terminal:
+
+```sh
+toride install --via mise rust --bootstrap --admin-prompt terminal
+```
+
+Toride checks that it has an interactive terminal before prompting. `sudo`
+reads the password; Toride does not pass it as a command argument or save it.
+
+To drive a remote macOS install from your main Mac without manually SSHing:
+
+```sh
+toride install --host m1 --via mise rust --bootstrap
+```
+
+Toride connects via key-based SSH (`BatchMode=yes`) and only asks for
+administrator authorization if the remote Mac needs `sudo`. When needed, your
+main Mac checks its Keychain (`toride-remote`) or displays a local macOS
+password dialog with an option to save the credential to Keychain, then pipes
+it directly to remote `sudo -S`.
 
 This command uses the macOS CLI. Template Apply still requires an existing
 backend. See the [remote macOS test](docs/macos-chrome-test.md).

@@ -24,16 +24,12 @@ fn main() -> Result<()> {
         return workflow_cli::run(&verb);
     }
     #[cfg(target_os = "macos")]
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("install")) {
-        return mac_install::run();
+    match std::env::args_os().nth(1).and_then(|s| s.into_string().ok()).as_deref() {
+        Some("install") => return mac_install::run(),
+        Some("doctor") => return mac_install::doctor(),
+        _ => {}
     }
 
-    // Route tracing to a LOG FILE, never stderr. The TUI renders into the
-    // alternate screen on stdout; any stderr write (collector warnings when a
-    // backend binary is absent on macOS, SSH write errors, panics) would be
-    // sprayed over the live display and make the app unreadable. The guard is
-    // held for the whole process so the non-blocking appender flushes on exit.
-    // Default level `warn` (failures); override with `RUST_LOG`.
     #[expect(
         clippy::single_match_else,
         reason = "both arms perform real tracing-subscriber setup; an if/else over the let-binding reads worse"
@@ -56,13 +52,10 @@ fn main() -> Result<()> {
                     EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
                 )
                 .init();
-            // Logged to the file (not the TUI) so the path is discoverable.
             tracing::info!("toride log file: {}", path.display());
             Some(guard)
         }
         None => {
-            // No cache dir / env override: fall back to stderr (rare). This can
-            // still corrupt the TUI, but only when there's nowhere else to write.
             tracing_subscriber::fmt()
                 .with_writer(std::io::stderr)
                 .with_target(false)

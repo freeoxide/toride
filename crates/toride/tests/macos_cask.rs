@@ -1,4 +1,3 @@
-//! Exercise the CLI against an isolated brew executable without touching the host.
 #![cfg(target_os = "macos")]
 
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
@@ -13,7 +12,7 @@ fn cask_install_records_and_reuses_the_install() -> Result<(), Box<dyn std::erro
         r#"#!/bin/sh
 echo "$*" >> "$HOME/commands"
 case "$*" in
-    "list --cask --versions") echo "Downloading portable Ruby" >&2; exit 0;;
+    "config") echo "Downloading portable Ruby" >&2; exit 0;;
     "list --cask --versions google-chrome")
         if test -e "$HOME/installed"; then echo "google-chrome 1.0"; else
             echo "Error: Cask 'google-chrome' is not installed." >&2
@@ -38,7 +37,7 @@ esac
         assert!(String::from_utf8(output.stdout)?.contains(expected));
     }
     let commands = fs::read_to_string(root.join("commands"))?;
-    assert_eq!(commands.lines().next(), Some("list --cask --versions"));
+    assert_eq!(commands.lines().next(), Some("config"));
     assert_eq!(
         commands
             .lines()
@@ -62,7 +61,7 @@ fn automatic_formula_install_and_explicit_retry() -> Result<(), Box<dyn std::err
         r#"#!/bin/sh
 case "$*" in
     "info --json=v2 ripgrep") echo '{"formulae":[{"name":"ripgrep"}],"casks":[]}';;
-    "list --formula --versions") exit 0;;
+    "config") exit 0;;
     "list --formula --versions ripgrep")
         if test -e "$HOME/installed"; then echo "ripgrep 14.1.0"; else
             exit 1
@@ -97,7 +96,6 @@ esac
 #[test]
 fn missing_npm_bootstraps_node_before_installing_package() -> Result<(), Box<dyn std::error::Error>>
 {
-    // Never exercise the real macOS authorization UI in a fixture.
     if !Command::new("/usr/bin/xcrun")
         .args(["--find", "git"])
         .output()?
@@ -113,7 +111,7 @@ fn missing_npm_bootstraps_node_before_installing_package() -> Result<(), Box<dyn
         r#"#!/bin/sh
 echo "brew $*" >> "$HOME/commands"
 case "$*" in
-    "list --formula --versions") exit 0;;
+    "config") exit 0;;
     "list --formula --versions node") test -x "$HOME/npm" && echo "node 24.0.0";;
     "list --cask --versions node") exit 1;;
     "install node") mv "$HOME/npm.stub" "$HOME/npm";;
