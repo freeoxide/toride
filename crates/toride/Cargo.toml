@@ -91,10 +91,11 @@ toride-apps = { path = "../toride-apps", version = "0.2.0", features = ["mise", 
 # toride-apps re-exports the leaf types but not `App`/`Availability`.
 toride-registry = { path = "../toride-registry", version = "0.2.0" }
 
+tempfile = "3"
+
 [dev-dependencies]
 insta = "1"
 serde_json = { workspace = true }
-tempfile = "3"
 testty = "0.9"
 # `fake` feature for the strict FakeRunner used in proxy cert-scan tests.
 toride-runner = { path = "../toride-runner", version = "0.2.0", features = ["fake"] }

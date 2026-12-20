@@ -3,8 +3,13 @@
 A user template is a TOML file declaring what toride should set up on a host:
 packages to install, firewall rules to ensure, config files to create, systemd
 services to deploy, sshd directives to set, and steps that must stay manual.
-Drop `*.toml` files into `~/.config/toride/templates/` (or
-`$XDG_CONFIG_HOME/toride/templates/`) and open the **Templates** section in
+Place `*.toml` files in `~/.config/toride/templates/` on Linux or
+`~/Library/Application Support/toride/templates/` on macOS. An absolute
+`$XDG_CONFIG_HOME` overrides either base directory. See the
+[Chrome cask example](examples/google-chrome.toml) and
+[macOS test results](macos-chrome-test.md).
+
+Open the **Templates** section in
 the TUI: `Tab` reaches *Your templates*, where `enter` shows the dry-run
 preview and `a` applies after a confirm.
 

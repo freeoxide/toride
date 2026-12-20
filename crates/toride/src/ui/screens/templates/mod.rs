@@ -248,7 +248,8 @@ impl TemplatesContent {
                         self.run_ut_action(action);
                     }
                 }
-                Some(ConfirmResult::Cancelled) | None => self.confirm = None,
+                Some(ConfirmResult::Cancelled) => self.confirm = None,
+                None => {}
             }
             return None;
         }
@@ -337,7 +338,18 @@ impl TemplatesContent {
                 if !template.sshd.is_empty() {
                     message.push_str(" edits /etc/ssh/sshd_config (privileged)");
                 }
-                message.push_str(", installs packages, changes firewall, writes files");
+                if !template.packages.is_empty() {
+                    message.push_str(" installs packages");
+                }
+                if !template.rules.is_empty() || !template.presets.is_empty() {
+                    message.push_str(" changes firewall");
+                }
+                if !template.files.is_empty() {
+                    message.push_str(" writes files");
+                }
+                if !template.services.is_empty() {
+                    message.push_str(" manages services");
+                }
                 message
             }
             UtKind::Rollback => format!(
@@ -530,7 +542,10 @@ impl TemplatesContent {
         ))];
         if self.user_templates.is_empty() {
             lines.push(Line::from(Span::styled(
-                "  no templates found — drop *.toml files into ~/.config/toride/templates/",
+                crate::user_templates::templates_dir().map_or_else(
+                    || "  Cannot locate the templates directory".to_owned(),
+                    |dir| format!("  Add *.toml files to {}", dir.display()),
+                ),
                 Style::new().fg(p.text_dim),
             )));
             return lines;
@@ -1201,6 +1216,30 @@ mod tests {
             preview: None,
             needs_live_ranges: false,
         }
+    }
+
+    #[test]
+    fn chrome_template_allows_keyboard_confirmation() {
+        let mut c = TemplatesContent::new();
+        c.set_available(true);
+        c.pane = TemplatesPane::UserTemplates;
+        let mut entry = ut_entry("google-chrome");
+        entry.result = crate::user_templates::parse_template(
+            std::path::Path::new("google-chrome.toml"),
+            include_str!("../../../../../../docs/examples/google-chrome.toml"),
+        );
+        c.set_user_templates(vec![entry]);
+        c.handle_key(KeyCode::Char('a'));
+        let out = render_to_string(&mut c, 140, 30);
+        assert!(out.contains("installs packages"));
+        assert!(!out.contains("changes firewall"));
+        c.handle_key(KeyCode::Right);
+        assert!(c.confirm.is_some());
+        c.handle_key(KeyCode::Enter);
+        assert!(matches!(
+            c.drain_write_ops().first(),
+            Some(crate::write_ops::WriteOp::TemplateApply { .. })
+        ));
     }
 
     #[test]

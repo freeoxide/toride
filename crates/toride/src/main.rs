@@ -9,7 +9,15 @@ use tracing_subscriber::EnvFilter;
 use toride::about_convert::log_file_path;
 use toride::app::App;
 
+#[cfg(target_os = "macos")]
+mod mac_install;
+
 fn main() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("install")) {
+        return mac_install::run();
+    }
+
     // Route tracing to a LOG FILE, never stderr. The TUI renders into the
     // alternate screen on stdout; any stderr write (collector warnings when a
     // backend binary is absent on macOS, SSH write errors, panics) would be

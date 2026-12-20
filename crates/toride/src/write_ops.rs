@@ -409,8 +409,7 @@ fn summarize_template_apply(
         outcome.service_actions.len()
     );
     if let Some(first) = outcome.packages_failed.first() {
-        summary.push_str(", package FAILED: ");
-        summary.push_str(first);
+        summary = format!("package FAILED: {first} ({summary})");
     }
     WriteOutcome {
         summary,

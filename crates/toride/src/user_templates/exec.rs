@@ -552,6 +552,11 @@ fn install_app(app: &toride_registry::App, name: &str, apps: &mut AppsBlocking) 
             PackageResult::Installed(format!("{name}: installed via {backend}"))
         }
         Ok(EnsureAppOutcome::AlreadyPresent(_)) => PackageResult::Present(name.to_string()),
+        Err(AppsError::BackendUnavailable {
+            backend: BackendId::Homebrew,
+        }) => PackageResult::Failed(format!(
+            "{name}: Homebrew unavailable. Install brew or add it to PATH."
+        )),
         Err(AppsError::Backend(AppsFacadeError::ElevationRequired { .. })) => {
             PackageResult::Failed(format!(
                 "{name}: requires root; run toride under sudo to install distro packages"

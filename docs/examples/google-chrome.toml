@@ -1,0 +1,8 @@
+template = "1"
+id = "google-chrome"
+name = "Google Chrome"
+description = "Install Google Chrome on macOS through Homebrew Cask."
+
+[[packages]]
+name = "google-chrome"
+method = "cask"

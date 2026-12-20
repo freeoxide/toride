@@ -26,6 +26,29 @@ toride-apps = "0.2"
 
 The release process (ordering, version lockstep, changelog conventions) is documented in [docs/publishing.md](docs/publishing.md).
 
+## macOS cask installation
+
+Run the macOS build from the logged-in desktop session. Background SSH sessions can fail to display the authorization prompt.
+
+```sh
+toride install --cask google-chrome --bootstrap
+```
+
+Toride selects the newest Command Line Tools version offered by Software
+Update when the tools are missing. If Homebrew is absent, Toride prepares
+the pinned Homebrew package. A single macOS authorization request covers
+the missing prerequisites. The privileged command checks a private copy
+against the pinned SHA-256, installer signature and Gatekeeper assessment.
+It uses softwareupdate and installer without opening the setup wizard.
+macOS can still require additional consent. Toride never receives a password.
+The original user runs the Homebrew backend. It checks for the cask,
+installs it when needed and records new installs in the apps manifest.
+Rerun the same command after an interruption. Omit `--bootstrap` to use
+existing Homebrew without opening prerequisite installers.
+
+This command uses the macOS CLI. Template Apply still requires an existing
+backend. See the [remote macOS test](docs/macos-chrome-test.md).
+
 ## TUI application
 
 The `toride` crate also builds a terminal dashboard (`cargo run -p toride`) over all of the above. Its write capabilities:
