@@ -95,6 +95,15 @@ tempfile = "3"
 sha2 = "0.10"
 zeroize = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+reqwest = { workspace = true, features = ["blocking"] }
+winreg = "0.56"
+windows = { version = "0.61.3", features = ["Win32_System_TaskScheduler", "Win32_System_Com", "Win32_System_Variant", "Win32_System_Ole", "Win32_Foundation", "Win32_Security_Authentication_Identity"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+zip = { version = "9.10", default-features = false }
+
 [dev-dependencies]
 insta = "1"
 serde_json = { workspace = true }

@@ -115,6 +115,8 @@ pub mod tools;
 // Re-exports: the public API surface.
 pub use error::{Error, Result};
 #[cfg(feature = "http")]
+pub use extract::{ZipLimits, extract_zip_bundle, extract_zip_bundle_with_limits};
+#[cfg(feature = "http")]
 pub use installer::{
     DEFAULT_MAX_BYTES, DEFAULT_MIN_BYTES, Installer, InstallerBuilder, TemplateResolver, Verifier,
     install_tool,

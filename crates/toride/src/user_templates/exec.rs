@@ -493,7 +493,10 @@ pub fn ensure_aliases(package: &TemplatePackage, apps: &mut AppsBlocking) -> std
     #[cfg(unix)]
     return apps.ensure_command_links(&package_app(package, &apps.target()), &package.aliases);
     #[cfg(not(unix))]
-    Err(std::io::Error::other("command links require Unix"))
+    {
+        let _ = apps;
+        Err(std::io::Error::other("command links require Unix"))
+    }
 }
 
 fn install_package(package: &TemplatePackage, apps: &mut AppsBlocking) -> PackageResult {

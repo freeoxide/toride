@@ -25,6 +25,8 @@ pub enum ArtifactKind {
     /// A compressed tarball containing one or more files, from which the
     /// executable at [`Tool::bin_path`] is extracted.
     Tarball(Tarball),
+
+    Zip,
 }
 
 /// The compression applied to a [`ArtifactKind::Tarball`].
@@ -157,7 +159,9 @@ impl Tool {
     ///
     /// Returns [`Error::MissingConfig`] if a tarball tool has no `bin_path`.
     pub fn validate(&self) -> Result<()> {
-        if matches!(self.artifact, ArtifactKind::Tarball(_)) && self.bin_path.is_none() {
+        if matches!(self.artifact, ArtifactKind::Tarball(_) | ArtifactKind::Zip)
+            && self.bin_path.is_none()
+        {
             return Err(Error::MissingConfig {
                 tool: self.name.clone(),
                 field: "bin_path".into(),

@@ -3020,8 +3020,12 @@ impl Apps {
             #[cfg(feature = "direct")]
             InstallMethod::Direct { url, checksum, .. } => {
                 let backend = self.backends.direct.as_ref()?;
-                let bin_name =
-                    crate::plan::direct_bin_name(app, url, crate::plan::direct_artifact(url))?;
+                let bin_name = crate::plan::direct_bin_name(
+                    app,
+                    url,
+                    crate::plan::direct_artifact(url),
+                    self.target.os,
+                )?;
                 Some(NativeIds::Direct {
                     url: url.clone(),
                     checksum: crate::plan::direct_digest(checksum.as_ref()).ok().flatten(),

@@ -38,10 +38,14 @@ fn temp_dir(label: &str) -> Utf8PathBuf {
 }
 
 async fn serve_body_once(body: Vec<u8>) -> String {
+    serve_named_once(body, "rg-14.1.0-x86_64").await
+}
+
+async fn serve_named_once(body: Vec<u8>, name: &str) -> String {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let url = format!("http://{addr}/rg-14.1.0-x86_64");
+    let url = format!("http://{addr}/{name}");
     tokio::spawn(async move {
         if let Ok((mut sock, _)) = listener.accept().await {
             let mut buf = [0u8; 1024];
@@ -77,6 +81,29 @@ fn serve_body_once_sync(body: Vec<u8>) -> String {
         }
     });
     url
+}
+
+fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for &(name, bytes) in entries {
+        zip.start_file(name, options).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .fold(String::with_capacity(64), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
 }
 
 struct FixtureAdapter {
@@ -130,11 +157,25 @@ fn direct_app(url: &str, digest: Option<&str>, binaries: &[&str]) -> App {
 }
 
 fn facade(install_dir: &Utf8PathBuf, manifest_dir: &Utf8PathBuf, app: App) -> Apps {
-    Apps::builder()
-        .target(Target::linux(
+    facade_for(
+        Target::linux(
             toride_apps::Arch::X86_64,
             toride_registry::DistroFamily::Debian,
-        ))
+        ),
+        install_dir,
+        manifest_dir,
+        app,
+    )
+}
+
+fn facade_for(
+    target: Target,
+    install_dir: &Utf8PathBuf,
+    manifest_dir: &Utf8PathBuf,
+    app: App,
+) -> Apps {
+    Apps::builder()
+        .target(target)
         .manifest_path(manifest_dir.join("apps-manifest.json"))
         .direct(DirectBackend::at(install_dir))
         .adapter(Arc::new(FixtureAdapter { apps: vec![app] }))
@@ -490,5 +531,122 @@ fn the_blocking_facade_installs_and_uninstalls_direct_downloads() {
     assert_eq!(
         blocking.records(),
         [] as [(&toride_apps::TorideId, &toride_apps::InstallRecord); 0]
+    );
+}
+
+#[tokio::test]
+async fn ensure_installed_extracts_a_zip_entry_and_records_the_bare_binary_path() {
+    let install_dir = temp_dir("zip");
+    let manifest_dir = temp_dir("zip-manifest");
+    let archive = stored_zip(&[
+        (
+            "ripgrep-14.1.0-x86_64-unknown-linux-musl/LICENSE",
+            b"license",
+        ),
+        ("ripgrep-14.1.0-x86_64-unknown-linux-musl/rg", b"ZIP-RG"),
+    ]);
+    let digest = sha256_hex(&archive);
+    let url = serve_named_once(archive, "ripgrep-14.1.0-x86_64-unknown-linux-musl.zip").await;
+    let mut apps = facade(
+        &install_dir,
+        &manifest_dir,
+        direct_app(&url, Some(&digest), &["rg"]),
+    );
+
+    let outcome = apps
+        .ensure_installed(&id(), AppInstallOptions::new())
+        .await
+        .unwrap();
+    let EnsureAppOutcome::Installed { ids, verified, .. } = outcome else {
+        panic!("a true miss installs: {outcome:?}");
+    };
+    assert!(verified);
+    assert_eq!(
+        ids,
+        NativeIds::Direct {
+            url,
+            checksum: Some(digest),
+            bin_path: install_dir.join("rg").to_string(),
+        }
+    );
+    assert_eq!(
+        std::fs::read(install_dir.join("rg").as_std_path()).unwrap(),
+        b"ZIP-RG"
+    );
+    assert!(!install_dir.join("LICENSE").exists());
+}
+
+#[tokio::test]
+async fn a_windows_target_installs_status_checks_and_uninstalls_the_exe_from_a_zip() {
+    let install_dir = temp_dir("zip-windows");
+    let manifest_dir = temp_dir("zip-windows-manifest");
+    let archive = stored_zip(&[("ripgrep-14.1.0-x86_64-pc-windows-msvc/rg.exe", b"MZ-RG")]);
+    let digest = sha256_hex(&archive);
+    let url = serve_named_once(archive, "ripgrep-14.1.0-x86_64-pc-windows-msvc.zip").await;
+    let mut apps = facade_for(
+        Target::new(toride_registry::Os::Windows, toride_apps::Arch::X86_64),
+        &install_dir,
+        &manifest_dir,
+        direct_app(&url, Some(&digest), &["rg"]),
+    );
+
+    let outcome = apps
+        .ensure_installed(&id(), AppInstallOptions::new())
+        .await
+        .unwrap();
+    let EnsureAppOutcome::Installed { ids, verified, .. } = outcome else {
+        panic!("a true miss installs: {outcome:?}");
+    };
+    assert!(verified, "the post-verify finds the .exe it recorded");
+    let exe = install_dir.join("rg.exe");
+    assert_eq!(
+        ids,
+        NativeIds::Direct {
+            url,
+            checksum: Some(digest),
+            bin_path: exe.to_string(),
+        }
+    );
+    assert_eq!(std::fs::read(exe.as_std_path()).unwrap(), b"MZ-RG");
+    assert!(!install_dir.join("rg").exists(), "no suffixless twin lands");
+    assert_eq!(
+        apps.status(&id()).await.unwrap(),
+        AppStatus::Installed {
+            backend: BackendId::Direct,
+            version: None,
+        }
+    );
+
+    let outcome = apps
+        .uninstall(&id(), AppUninstallOptions::new())
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, UninstallAppOutcome::Removed { .. }),
+        "{outcome:?}"
+    );
+    assert!(!exe.exists());
+    assert_eq!(apps.records().len(), 0);
+}
+
+#[tokio::test]
+async fn a_zip_without_declared_binaries_is_refused_before_any_download() {
+    let install_dir = temp_dir("zip-undeclared");
+    let manifest_dir = temp_dir("zip-undeclared-manifest");
+    let mut apps = facade(
+        &install_dir,
+        &manifest_dir,
+        direct_app("https://never-contacted.invalid/rg.zip", None, &[]),
+    );
+    let error = apps
+        .ensure_installed(&id(), AppInstallOptions::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            AppsError::Backend(toride_apps::Error::UnsupportedMethod { .. })
+        ),
+        "{error:?}"
     );
 }

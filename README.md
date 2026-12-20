@@ -33,6 +33,42 @@ with `toride health FILE --history`, then continue with `toride resume FILE --ye
 or repair eligible direct installs with `toride heal FILE --yes`.
 See [workflow recovery, validation and remaining work](docs/workflow-recovery.md).
 
+## Herdr Core on Windows and Linux
+
+See the [cross-platform installation roadmap](docs/cross-platform-installation.md)
+for supported targets, known limitations and planned recovery tests.
+
+Run `toride install herdr-core` from an existing Toride installation.
+On Windows x64, Toride downloads the pinned release over HTTPS, checks
+its SHA-256 digest and extracts the ZIP in process. The installer needs
+no PowerShell, curl, tar, or package manager. It puts the executable,
+the `hc.exe` hard link, ConPTY and notices in
+`%LOCALAPPDATA%\Programs\herdr-core`. An identical official installation
+is reused without taking ownership. Toride refuses to replace a different
+unmanaged installation.
+
+By default Toride adds that directory to the current user's PATH and
+registers a limited-privilege Task Scheduler task to run `hc server start`
+in that user's interactive session now and at sign-in. This lets an SSH
+client reach the desktop core even when Windows OpenSSH gives the user an
+elevated token. If nobody is signed in, sign in once on the desktop.
+Reconnect SSH to pick up PATH changes. Desktop apps may need a new sign-in.
+
+Use `--no-path` to leave PATH unchanged and `--no-start` to skip task
+registration and startup. Neither flag removes existing settings.
+For an isolated smoke test on Windows x64, run
+`cargo test -p toride --test windows_herdr -- --include-ignored`.
+The test downloads the pinned release into a temporary profile.
+
+On Linux x86-64 and ARM64, Toride installs the verified tarball's
+`herdr-core` binary and an `hc` symlink in `~/.local/bin`.
+It leaves shell profiles unchanged.
+
+From macOS, with key-based SSH and Toride already on the remote PATH,
+run `toride install herdr-core --host omen`. Replace `omen` with your
+SSH host. Verify the desktop connection with `hc machine add omen`
+and `hc run --on omen whoami`.
+
 ## macOS package installation
 
 ```sh

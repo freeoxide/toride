@@ -1213,7 +1213,7 @@ fn preview_shows_the_direct_url_and_checksum() {
 fn preview_reports_an_unsupported_direct_archive() {
     let template = parse_str(&direct_toml(
         "hello-tool",
-        "https://example.test/hello-tool.zip",
+        "https://example.test/hello-tool.tar.bz2",
         HELLO_SHA256,
     ))
     .unwrap();
@@ -1226,7 +1226,7 @@ fn preview_reports_an_unsupported_direct_archive() {
     let reason = shown.packages[0].plan.as_ref().unwrap_err();
     assert!(
         reason.contains("cannot extract"),
-        "a .zip artifact is refused at plan time: {reason}"
+        "a .tar.bz2 artifact is refused at plan time: {reason}"
     );
 }
 
@@ -1649,7 +1649,7 @@ fn failed_direct_plan_degrades_to_a_package_failure_line() {
     let world = fake_world();
     let template = direct_exec_template(
         "direct-refused",
-        "https://never-contacted.invalid/hello-tool.zip",
+        "https://never-contacted.invalid/hello-tool.tar.bz2",
     );
     let ranges = ufw_kit::cloudflare::embedded_fallback();
 

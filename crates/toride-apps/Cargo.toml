@@ -67,6 +67,7 @@ tar = { version = "0.4", optional = true }
 tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
+zip = { version = "9.10", default-features = false }
 tokio = { workspace = true }
 toride-runner = { path = "../toride-runner", version = "0.2.0", features = ["fake"] }
 flate2 = "1"

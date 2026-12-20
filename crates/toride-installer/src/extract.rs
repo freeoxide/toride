@@ -7,10 +7,14 @@
 //! genuinely general, even though the only wired tool (mise) currently
 //! uses `Binary`.
 
+mod zip_bundle;
+
 use std::io::Read;
 
 use crate::error::{Error, Result};
 use crate::tool::{ArtifactKind, Tarball};
+
+pub use zip_bundle::{ZipLimits, extract_zip_bundle, extract_zip_bundle_with_limits};
 
 /// Locate and return the executable bytes from a downloaded artifact.
 ///
@@ -32,13 +36,19 @@ pub fn extract_executable(
     match kind {
         ArtifactKind::Binary => Ok(bytes.to_vec()),
         ArtifactKind::Tarball(compression) => {
-            let bin_path = bin_path.ok_or_else(|| Error::MissingConfig {
-                tool: tool.to_owned(),
-                field: "bin_path".into(),
-            })?;
-            extract_tar_entry(bytes, compression, tool, bin_path)
+            extract_tar_entry(bytes, compression, tool, required_bin_path(tool, bin_path)?)
+        }
+        ArtifactKind::Zip => {
+            zip_bundle::extract_zip_executable(bytes, tool, required_bin_path(tool, bin_path)?)
         }
     }
+}
+
+fn required_bin_path<'a>(tool: &str, bin_path: Option<&'a str>) -> Result<&'a str> {
+    bin_path.ok_or_else(|| Error::MissingConfig {
+        tool: tool.to_owned(),
+        field: "bin_path".into(),
+    })
 }
 
 /// Read the file at `bin_path` out of an in-memory tar archive.
@@ -58,7 +68,7 @@ fn extract_tar_entry(
     // Wrap the raw bytes in a decompressor and feed the result to `tar`.
     let decoded: Box<dyn Read> = match compression {
         Tarball::Gz => Box::new(flate2::read::GzDecoder::new(bytes)),
-        Tarball::Xz => Box::new(xz2::read::XzDecoder::new(bytes)),
+        Tarball::Xz => Box::new(lzma_rust2::XzReader::new(bytes, true)),
     };
 
     let mut archive = tar::Archive::new(decoded);
@@ -179,7 +189,8 @@ mod tests {
             }
             builder.finish().unwrap();
         }
-        let mut encoder = xz2::write::XzEncoder::new(Vec::new(), 6);
+        let mut encoder =
+            lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(6)).unwrap();
         encoder.write_all(&tar_buf).unwrap();
         encoder.finish().unwrap()
     }

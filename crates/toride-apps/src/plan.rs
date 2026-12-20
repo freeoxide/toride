@@ -1966,15 +1966,15 @@ fn resolve_direct(
             app,
             target,
             &format!(
-                "the artifact `{}` is an archive the direct pipeline cannot extract: it installs single binaries and tar.gz/tar.xz tarballs only",
+                "the artifact `{}` is an archive the direct pipeline cannot extract: it installs single binaries, tar.gz/tar.xz tarballs and zip archives only",
                 url_asset_name(url).unwrap_or(url)
             ),
         ));
     }
-    let Some(bin_name) = direct_bin_name(app, url, artifact) else {
+    let Some(bin_name) = direct_bin_name(app, url, artifact, target.os) else {
         let reason = match artifact {
-            DirectArtifact::TarballGz | DirectArtifact::TarballXz => {
-                "the tarball's entry can only be named by the app's binaries: the URL's archive name is not an entry name"
+            DirectArtifact::TarballGz | DirectArtifact::TarballXz | DirectArtifact::Zip => {
+                "the archive's entry can only be named by the app's binaries: the URL's archive name is not an entry name"
             }
             _ => "neither the app's binaries nor the URL name a single file to install as",
         };
@@ -2034,27 +2034,71 @@ pub(crate) fn direct_digest(
 /// component: a name carrying a separator (or an absolute path, or
 /// `.`/`..`) would join the install dir into a destination outside it.
 #[cfg(feature = "direct")]
-pub(crate) fn direct_bin_name(app: &App, url: &str, artifact: DirectArtifact) -> Option<String> {
+pub(crate) fn direct_bin_name(
+    app: &App,
+    url: &str,
+    artifact: DirectArtifact,
+    os: Os,
+) -> Option<String> {
     let declared = || {
         app.binaries
             .iter()
             .map(String::as_str)
-            .find(|bin| is_single_path_component(bin))
+            .find(|bin| is_installable_name(bin, os))
             .map(str::to_owned)
     };
-    match artifact {
-        DirectArtifact::TarballGz | DirectArtifact::TarballXz => declared(),
+    let name = match artifact {
+        DirectArtifact::TarballGz | DirectArtifact::TarballXz | DirectArtifact::Zip => declared(),
         DirectArtifact::Binary => {
             if app.binaries.is_empty() {
                 url_asset_name(url)
-                    .filter(|name| is_single_path_component(name))
+                    .filter(|name| is_installable_name(name, os))
                     .map(str::to_owned)
             } else {
                 declared()
             }
         }
         DirectArtifact::Unsupported => None,
+    }?;
+    Some(executable_name_for(name, os))
+}
+
+#[cfg(feature = "direct")]
+const WINDOWS_EXECUTABLE_EXTENSIONS: [&str; 4] = [".exe", ".com", ".bat", ".cmd"];
+
+#[cfg(feature = "direct")]
+const WINDOWS_RESERVED_STEMS: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+#[cfg(feature = "direct")]
+fn executable_name_for(name: String, os: Os) -> String {
+    let lower = name.to_ascii_lowercase();
+    if os == Os::Windows
+        && !WINDOWS_EXECUTABLE_EXTENSIONS
+            .iter()
+            .any(|extension| lower.ends_with(extension))
+    {
+        format!("{name}.exe")
+    } else {
+        name
     }
+}
+
+#[cfg(feature = "direct")]
+pub(crate) fn is_installable_name(name: &str, os: Os) -> bool {
+    is_single_path_component(name) && (os != Os::Windows || is_windows_file_name(name))
+}
+
+#[cfg(feature = "direct")]
+pub(crate) fn is_windows_file_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    !name.ends_with(['.', ' '])
+        && !name.contains(['<', '>', '"', '|', '?', '*'])
+        && !WINDOWS_RESERVED_STEMS
+            .iter()
+            .any(|reserved| stem.eq_ignore_ascii_case(reserved))
 }
 
 /// Whether `name` is one plain path component: non-empty, no separator,
@@ -2062,7 +2106,10 @@ pub(crate) fn direct_bin_name(app: &App, url: &str, artifact: DirectArtifact) ->
 /// escaping it (`/base`.join(`/etc/evil`) is `/etc/evil`).
 #[cfg(feature = "direct")]
 pub(crate) fn is_single_path_component(name: &str) -> bool {
-    !name.is_empty() && !name.contains(['/', '\\']) && !matches!(name, "." | "..")
+    !name.is_empty()
+        && !name.contains(['/', '\\', ':', '\0'])
+        && !name.chars().any(char::is_control)
+        && !matches!(name, "." | "..")
 }
 
 /// The last path segment of `url` (query and fragment stripped), the
@@ -2098,9 +2145,10 @@ pub(crate) enum DirectArtifact {
     TarballGz,
     /// An xz-compressed tarball.
     TarballXz,
+    Zip,
     /// An archive or package container the pipeline cannot extract: any
     /// `.tar*` outside gzip/xz (bare, zstd, lzma, …) and every known
-    /// container suffix (zip, deb, rpm, jar, whl, dmg, …), refused at
+    /// container suffix (deb, rpm, jar, whl, dmg, …), refused at
     /// plan time rather than installed as broken bytes. The `.tar*`
     /// family is closed by rule (the stem check), not by suffix list.
     Unsupported,
@@ -2121,10 +2169,11 @@ pub(crate) fn direct_artifact(url: &str) -> DirectArtifact {
         Some(ext) if ext == "tgz" || (ext == "gz" && stem_is_tar()) => DirectArtifact::TarballGz,
         Some(ext) if ext == "txz" || (ext == "xz" && stem_is_tar()) => DirectArtifact::TarballXz,
         Some(ext) if ext == "tar" || stem_is_tar() => DirectArtifact::Unsupported,
+        Some("zip") => DirectArtifact::Zip,
         Some(
-            "zip" | "dmg" | "pkg" | "msi" | "msix" | "7z" | "rar" | "iso" | "deb" | "rpm" | "jar"
-            | "war" | "whl" | "apk" | "gem" | "snap" | "bz2" | "tbz2" | "tzst" | "tlz" | "lzma"
-            | "lz" | "zst" | "gz" | "xz",
+            "dmg" | "pkg" | "msi" | "msix" | "7z" | "rar" | "iso" | "deb" | "rpm" | "jar" | "war"
+            | "whl" | "apk" | "gem" | "snap" | "bz2" | "tbz2" | "tzst" | "tlz" | "lzma" | "lz"
+            | "zst" | "gz" | "xz",
         ) => DirectArtifact::Unsupported,
         _ => DirectArtifact::Binary,
     }
@@ -4665,7 +4714,11 @@ mod tests {
                 ("https://x.test/rg", DirectArtifact::Binary),
                 ("https://x.test/rg-1.0-x86_64", DirectArtifact::Binary),
                 ("https://x.test/rg.AppImage", DirectArtifact::Binary),
-                ("https://x.test/rg.zip", DirectArtifact::Unsupported),
+                ("https://x.test/rg.zip", DirectArtifact::Zip),
+                ("https://x.test/RG-1.0-WINDOWS.ZIP", DirectArtifact::Zip),
+                ("https://x.test/rg.zip?sig=1#frag", DirectArtifact::Zip),
+                ("https://x.test/rg.7z", DirectArtifact::Unsupported),
+                ("https://x.test/rg.exe", DirectArtifact::Binary),
                 ("https://x.test/rg-1.0.dmg", DirectArtifact::Unsupported),
                 ("https://x.test/rg.tar.bz2", DirectArtifact::Unsupported),
                 ("https://x.test/rg.tbz2", DirectArtifact::Unsupported),
@@ -4691,7 +4744,7 @@ mod tests {
 
         #[test]
         fn refuses_an_archive_url_the_pipeline_cannot_extract() {
-            let app = direct_app("https://example.com/rg-1.0.zip", None, None, &["rg"]);
+            let app = direct_app("https://example.com/rg-1.0.7z", None, None, &["rg"]);
             let error = plan_install(
                 &app,
                 &linux(DistroFamily::Debian),
@@ -4703,8 +4756,164 @@ mod tests {
                 "{error:?}"
             );
             let text = error.to_string();
-            assert!(text.contains("rg-1.0.zip"), "{text}");
+            assert!(text.contains("rg-1.0.7z"), "{text}");
             assert!(text.contains("cannot extract"), "{text}");
+            assert!(text.contains("zip archives"), "{text}");
+        }
+
+        fn windows() -> Target {
+            Target::new(Os::Windows, Arch::X86_64)
+        }
+
+        fn planned_bin_name(app: &App, target: Target) -> String {
+            let plan = plan_install(app, &target, &InstallOptions::default()).unwrap();
+            let Operation::DirectInstall { bin_name, .. } = plan.operation else {
+                panic!("direct plan carries a direct operation");
+            };
+            bin_name
+        }
+
+        #[test]
+        fn a_zip_with_declared_binaries_plans_the_entry_name_and_digest() {
+            let app = direct_app(
+                "https://example.com/dist/rg-14.1.0-x86_64-linux.zip",
+                Some(checksum(HELLO_SHA256)),
+                None,
+                &["rg"],
+            );
+            let plan = plan_install(
+                &app,
+                &linux(DistroFamily::Debian),
+                &InstallOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(plan.backend, BackendId::Direct);
+            assert_eq!(
+                plan.operation,
+                Operation::DirectInstall {
+                    url: "https://example.com/dist/rg-14.1.0-x86_64-linux.zip".to_owned(),
+                    checksum: Some(HELLO_SHA256.to_owned()),
+                    bin_name: "rg".to_owned(),
+                }
+            );
+            assert!(!plan.requires_elevation);
+        }
+
+        #[test]
+        fn a_zip_without_declared_binaries_refuses_at_plan_time() {
+            let app = direct_app("https://example.com/dist/rg-14.1.0.zip", None, None, &[]);
+            let error = plan_install(
+                &app,
+                &linux(DistroFamily::Debian),
+                &InstallOptions::default(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, Error::UnsupportedMethod { .. }),
+                "{error:?}"
+            );
+            let text = error.to_string();
+            assert!(text.contains("entry"), "{text}");
+            assert!(text.contains("binaries"), "{text}");
+        }
+
+        #[test]
+        fn a_zip_never_falls_back_to_the_archive_name() {
+            let app = direct_app("https://example.com/a/rg.zip", None, None, &[]);
+            assert_eq!(
+                direct_bin_name(
+                    &app,
+                    "https://example.com/a/rg.zip",
+                    DirectArtifact::Zip,
+                    Os::Linux
+                ),
+                None
+            );
+        }
+
+        #[test]
+        fn a_windows_target_installs_the_declared_binary_with_an_exe_suffix() {
+            let zip = direct_app(
+                "https://example.com/dist/rg-14.1.0-x86_64-pc-windows-msvc.zip",
+                None,
+                None,
+                &["rg"],
+            );
+            assert_eq!(planned_bin_name(&zip, windows()), "rg.exe");
+            let binary = direct_app("https://example.com/dist/rg-x86_64", None, None, &["rg"]);
+            assert_eq!(planned_bin_name(&binary, windows()), "rg.exe");
+            let tarball = direct_app("https://example.com/dist/rg.tar.gz", None, None, &["rg"]);
+            assert_eq!(planned_bin_name(&tarball, windows()), "rg.exe");
+        }
+
+        #[test]
+        fn a_windows_target_keeps_an_existing_executable_extension() {
+            for declared in ["rg.exe", "RG.EXE", "tool.cmd", "tool.bat", "tool.com"] {
+                let app = direct_app("https://example.com/dist/rg.zip", None, None, &[declared]);
+                assert_eq!(planned_bin_name(&app, windows()), declared);
+            }
+            let asset = direct_app("https://example.com/dist/rg.exe", None, None, &[]);
+            assert_eq!(planned_bin_name(&asset, windows()), "rg.exe");
+            let versioned =
+                direct_app("https://example.com/dist/rg-14.1.0-x86_64", None, None, &[]);
+            assert_eq!(
+                planned_bin_name(&versioned, windows()),
+                "rg-14.1.0-x86_64.exe",
+                "a dotted version is not an executable extension"
+            );
+        }
+
+        #[test]
+        fn a_non_windows_target_never_gains_an_exe_suffix() {
+            let app = direct_app("https://example.com/dist/rg.zip", None, None, &["rg"]);
+            assert_eq!(planned_bin_name(&app, linux(DistroFamily::Debian)), "rg");
+            assert_eq!(planned_bin_name(&app, Target::macos(Arch::Aarch64)), "rg");
+        }
+
+        #[test]
+        fn a_windows_target_skips_reserved_and_invalid_declared_names() {
+            let app = direct_app(
+                "https://example.com/dist/rg.zip",
+                None,
+                None,
+                &[
+                    "nul", "CON.exe", "com1", "Lpt9.txt", "rg.", "rg ", "r|g", "r?g", "rg",
+                ],
+            );
+            assert_eq!(planned_bin_name(&app, windows()), "rg.exe");
+            let only_reserved = direct_app("https://example.com/dist/rg.zip", None, None, &["aux"]);
+            let error =
+                plan_install(&only_reserved, &windows(), &InstallOptions::default()).unwrap_err();
+            assert!(
+                matches!(error, Error::UnsupportedMethod { .. }),
+                "{error:?}"
+            );
+        }
+
+        #[test]
+        fn windows_reserved_names_stay_installable_on_other_targets() {
+            let app = direct_app("https://example.com/dist/aux.zip", None, None, &["aux"]);
+            assert_eq!(planned_bin_name(&app, linux(DistroFamily::Debian)), "aux");
+        }
+
+        #[test]
+        fn a_drive_relative_or_control_character_name_is_never_a_single_component() {
+            for name in ["C:evil", "C:", "rg:stream", "r\0g", "r\ng", "a\\b"] {
+                assert!(!is_single_path_component(name), "{name:?}");
+            }
+            for name in ["rg", "rg.exe", "rg-14.1.0", "con"] {
+                assert!(is_single_path_component(name), "{name:?}");
+            }
+        }
+
+        #[test]
+        fn windows_file_names_refuse_device_names_with_any_extension() {
+            for name in ["CON", "con", "nul.exe", "Com9.tar.gz", "lpt1", "aux .exe"] {
+                assert!(!is_windows_file_name(name), "{name:?}");
+            }
+            for name in ["console", "nully.exe", "com10", "rg.exe", "lpt"] {
+                assert!(is_windows_file_name(name), "{name:?}");
+            }
         }
 
         #[test]
@@ -4715,7 +4924,8 @@ mod tests {
                 direct_bin_name(
                     &app,
                     "https://example.com/dist/rg-1.0",
-                    DirectArtifact::Binary
+                    DirectArtifact::Binary,
+                    Os::Linux
                 ),
                 None
             );
@@ -4724,22 +4934,38 @@ mod tests {
                 direct_bin_name(
                     &app,
                     "https://example.com/dist/rg-1.0",
-                    DirectArtifact::Binary
+                    DirectArtifact::Binary,
+                    Os::Linux
                 ),
                 Some("rg".to_owned()),
                 "a declared separator-carrying name is skipped, not trusted"
             );
             app.binaries = Vec::new();
             assert_eq!(
-                direct_bin_name(&app, "https://example.com/a/..", DirectArtifact::Binary),
+                direct_bin_name(
+                    &app,
+                    "https://example.com/a/..",
+                    DirectArtifact::Binary,
+                    Os::Linux
+                ),
                 None
             );
             assert_eq!(
-                direct_bin_name(&app, "https://example.com/a/b/", DirectArtifact::Binary),
+                direct_bin_name(
+                    &app,
+                    "https://example.com/a/b/",
+                    DirectArtifact::Binary,
+                    Os::Linux
+                ),
                 None
             );
             assert_eq!(
-                direct_bin_name(&app, "https://example.com/a/rg", DirectArtifact::Binary),
+                direct_bin_name(
+                    &app,
+                    "https://example.com/a/rg",
+                    DirectArtifact::Binary,
+                    Os::Linux
+                ),
                 Some("rg".to_owned()),
                 "an ordinary asset name still installs"
             );
@@ -4747,7 +4973,8 @@ mod tests {
                 direct_bin_name(
                     &app,
                     "https://example.com/a/rg.tar.gz",
-                    DirectArtifact::TarballGz
+                    DirectArtifact::TarballGz,
+                    Os::Linux
                 ),
                 None,
                 "a tarball never falls back to the archive's own name"

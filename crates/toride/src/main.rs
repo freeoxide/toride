@@ -12,6 +12,12 @@ use toride::app::App;
 #[cfg(target_os = "macos")]
 mod mac_install;
 
+#[cfg(any(windows, target_os = "linux"))]
+mod portable_install;
+#[cfg(windows)]
+mod windows_desktop;
+#[cfg(windows)]
+mod windows_install;
 mod workflow_cli;
 
 fn main() -> Result<()> {
@@ -23,8 +29,19 @@ fn main() -> Result<()> {
     {
         return workflow_cli::run(&verb);
     }
+    #[cfg(any(windows, target_os = "linux"))]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "install")
+    {
+        return portable_install::run();
+    }
     #[cfg(target_os = "macos")]
-    match std::env::args_os().nth(1).and_then(|s| s.into_string().ok()).as_deref() {
+    match std::env::args_os()
+        .nth(1)
+        .and_then(|s| s.into_string().ok())
+        .as_deref()
+    {
         Some("install") => return mac_install::run(),
         Some("doctor") => return mac_install::doctor(),
         _ => {}

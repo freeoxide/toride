@@ -806,6 +806,7 @@ fn uid_for_username(username: &str) -> Option<u32> {
     passwd_uid_for_username(username)
 }
 
+#[cfg(unix)]
 fn uid_to_username(uid: u32) -> Option<String> {
     if let Some(name) = nss_username_for_uid(uid) {
         return Some(name);
@@ -912,11 +913,6 @@ fn nss_username_for_uid(uid: u32) -> Option<String> {
     }
 }
 
-#[cfg(not(unix))]
-fn nss_username_for_uid(_uid: u32) -> Option<String> {
-    None
-}
-
 fn dscl_uid_for_username(username: &str, node: &str) -> Option<u32> {
     let out = std::process::Command::new("dscl")
         .args([node, "-read", &format!("/Users/{username}"), "UniqueID"])
@@ -931,6 +927,7 @@ fn dscl_uid_for_username(username: &str, node: &str) -> Option<u32> {
         .and_then(|v| v.trim().parse::<u32>().ok())
 }
 
+#[cfg(unix)]
 fn dscl_username_for_uid(uid: u32, node: &str) -> Option<String> {
     let out = std::process::Command::new("dscl")
         .args([node, "-search", "/Users", "UniqueID", &uid.to_string()])
@@ -961,6 +958,7 @@ fn id_uid_for_username(username: &str) -> Option<u32> {
     s.trim().parse::<u32>().ok()
 }
 
+#[cfg(unix)]
 fn getent_username_for_uid(uid: u32) -> Option<String> {
     if cfg!(target_os = "macos") {
         return None;
@@ -989,6 +987,7 @@ fn passwd_uid_for_username(username: &str) -> Option<u32> {
     })
 }
 
+#[cfg(unix)]
 fn passwd_username_for_uid(uid: u32) -> Option<String> {
     let contents = std::fs::read_to_string("/etc/passwd").ok()?;
     contents.lines().find_map(|line| {

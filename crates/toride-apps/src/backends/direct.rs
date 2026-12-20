@@ -4,8 +4,8 @@
 //! [`Operation::DirectUninstall`] over toride-installer's verified
 //! pipeline: a capped, time-boxed download; a sha256 check under
 //! [`Verifier::Strict`] ([`Verifier::Lenient`] only behind an explicit
-//! [`DirectBackend::with_verifier`] opt); tarball extraction for archive
-//! URLs; and the atomic `0o755` install write. No package manager is
+//! [`DirectBackend::with_verifier`] opt); tarball and zip extraction for
+//! archive URLs; and the atomic `0o755` install write. No package manager is
 //! involved: this is the one backend every platform shares.
 //!
 //! The manifest is the ledger: `list_installed` reports nothing (a
@@ -35,7 +35,7 @@ use crate::backend::{
 };
 use crate::error::{Error, Result};
 use crate::plan::{
-    DirectArtifact, Operation, Target, direct_artifact, is_single_path_component, url_asset_name,
+    DirectArtifact, Operation, Target, direct_artifact, is_installable_name, url_asset_name,
 };
 
 /// Direct-download installs over toride-installer's verified pipeline.
@@ -66,7 +66,7 @@ impl DirectBackend {
                 "no home directory for the default direct install dir".to_owned(),
             ))
         })?;
-        let dir = Utf8PathBuf::from_path_buf(home.join(".local/bin")).map_err(|_| {
+        let dir = Utf8PathBuf::from_path_buf(home.join(".local").join("bin")).map_err(|_| {
             Error::Command(toride_runner::Error::Other(
                 "the home directory is not valid UTF-8".to_owned(),
             ))
@@ -159,7 +159,12 @@ impl DirectBackend {
         else {
             return Err(misrouted_operation(&request.plan.operation));
         };
-        if !is_single_path_component(bin_name) {
+        let name_rules = if cfg!(windows) {
+            toride_registry::Os::Windows
+        } else {
+            request.target.os
+        };
+        if !is_installable_name(bin_name, name_rules) {
             return Err(Error::Command(toride_runner::Error::Other(format!(
                 "the direct bin_name `{bin_name}` is not a single path component: \
                  refusing a destination outside the install dir"
@@ -169,6 +174,7 @@ impl DirectBackend {
             DirectArtifact::Binary => ArtifactKind::Binary,
             DirectArtifact::TarballGz => ArtifactKind::tarball_gz(),
             DirectArtifact::TarballXz => ArtifactKind::tarball_xz(),
+            DirectArtifact::Zip => ArtifactKind::Zip,
             DirectArtifact::Unsupported => {
                 return Err(unsupported_archive(url));
             }
@@ -387,7 +393,7 @@ fn misrouted_operation(operation: &Operation) -> Error {
 fn unsupported_archive(url: &str) -> Error {
     Error::Command(toride_runner::Error::Other(format!(
         "the direct pipeline cannot extract the archive at {url}: \
-         it installs single binaries and tar.gz/tar.xz tarballs only"
+         it installs single binaries, tar.gz/tar.xz tarballs and zip archives only"
     )))
 }
 
@@ -502,6 +508,18 @@ mod tests {
         std::io::Write::write_all(&mut encoder, &tar_bytes).unwrap();
         encoder.finish().unwrap();
         gz_bytes
+    }
+
+    fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::{Cursor, Write};
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for &(name, bytes) in entries {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
     }
 
     fn sha256_hex(bytes: &[u8]) -> String {
@@ -628,11 +646,127 @@ mod tests {
         );
     }
 
+    fn windows_target() -> Target {
+        Target::new(toride_registry::Os::Windows, Arch::X86_64)
+    }
+
+    #[tokio::test]
+    async fn install_extracts_the_named_entry_from_a_zip_archive() {
+        let dir = temp_dir("zip");
+        let archive = stored_zip(&[
+            ("ripgrep-14.1.0/README.md", b"docs"),
+            ("ripgrep-14.1.0/rg", b"ZIP-RG-BYTES"),
+        ]);
+        let digest = sha256_hex(&archive);
+        let url = serve_body_once(archive, "rg-14.1.0.zip").await;
+        let backend = DirectBackend::at(&dir);
+        let plan = install_plan(&url, Some(digest), "rg");
+        backend
+            .install(InstallRequest::new(&plan, &host_target()))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("rg").as_std_path()).unwrap(),
+            b"ZIP-RG-BYTES",
+            "the entry lands under its bare name, stripped of the archive prefix"
+        );
+        assert!(
+            !dir.join("README.md").exists(),
+            "only the binary is written"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let mode = std::fs::metadata(dir.join("rg")).unwrap().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+    }
+
+    #[tokio::test]
+    async fn install_extracts_the_exe_entry_from_a_windows_zip() {
+        let dir = temp_dir("zip-windows");
+        let archive = stored_zip(&[(
+            "ripgrep-14.1.0-x86_64-pc-windows-msvc/rg.exe",
+            b"MZ-RG-BYTES",
+        )]);
+        let digest = sha256_hex(&archive);
+        let url = serve_body_once(archive, "rg-14.1.0-x86_64-pc-windows-msvc.zip").await;
+        let backend = DirectBackend::at(&dir);
+        let plan = install_plan(&url, Some(digest), "rg.exe");
+        backend
+            .install(InstallRequest::new(&plan, &windows_target()))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("rg.exe").as_std_path()).unwrap(),
+            b"MZ-RG-BYTES"
+        );
+    }
+
+    #[tokio::test]
+    async fn install_rejects_a_zip_checksum_mismatch_without_writing() {
+        let dir = temp_dir("zip-mismatch");
+        let archive = stored_zip(&[("rg", b"ZIP-RG-BYTES")]);
+        let url = serve_body_once(archive, "rg.zip").await;
+        let backend = DirectBackend::at(&dir);
+        let plan = install_plan(
+            &url,
+            Some("0000000000000000000000000000000000000000000000000000000000000000".to_owned()),
+            "rg",
+        );
+        let error = backend
+            .install(InstallRequest::new(&plan, &host_target()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::Direct(toride_installer::Error::ChecksumMismatch { .. })
+            ),
+            "{error:?}"
+        );
+        assert!(!dir.join("rg").exists(), "nothing is written on mismatch");
+    }
+
+    #[tokio::test]
+    async fn install_reports_a_zip_without_the_named_entry() {
+        let dir = temp_dir("zip-missing-entry");
+        let archive = stored_zip(&[("ripgrep-14.1.0/README.md", b"docs")]);
+        let digest = sha256_hex(&archive);
+        let url = serve_body_once(archive, "rg.zip").await;
+        let backend = DirectBackend::at(&dir);
+        let plan = install_plan(&url, Some(digest), "rg");
+        let error = backend
+            .install(InstallRequest::new(&plan, &host_target()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Direct(_)), "{error:?}");
+        assert!(!dir.join("rg").exists());
+    }
+
+    #[tokio::test]
+    async fn install_refuses_windows_device_names_for_a_windows_target() {
+        let dir = temp_dir("windows-reserved");
+        let backend = DirectBackend::at(&dir);
+        for bin_name in ["nul.exe", "CON", "com1.exe", "rg.", "r|g.exe"] {
+            let plan = install_plan("https://never-contacted.invalid/rg.zip", None, bin_name);
+            let error = backend
+                .install(InstallRequest::new(&plan, &windows_target()))
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::Command(_)), "{bin_name}: {error:?}");
+            assert!(
+                error.to_string().contains("single path component"),
+                "{error}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn install_refuses_a_bin_name_that_escapes_the_install_dir() {
         let dir = temp_dir("escape");
         let backend = DirectBackend::at(&dir);
-        for bin_name in ["sub/rg", "/etc/evil", ".."] {
+        for bin_name in ["sub/rg", "/etc/evil", "..", "C:evil", "sub\\rg"] {
             let plan = install_plan("https://never-contacted.invalid/rg", None, bin_name);
             let error = backend
                 .install(InstallRequest::new(&plan, &host_target()))
@@ -652,10 +786,10 @@ mod tests {
 
     #[tokio::test]
     async fn install_refuses_an_archive_the_pipeline_cannot_extract() {
-        let dir = temp_dir("zip-refusal");
+        let dir = temp_dir("archive-refusal");
         let backend = DirectBackend::at(&dir);
         for url in [
-            "https://never-contacted.invalid/rg.zip",
+            "https://never-contacted.invalid/rg.7z",
             "https://never-contacted.invalid/rg.tar.bz2",
         ] {
             let plan = install_plan(url, None, "rg");
@@ -866,7 +1000,7 @@ mod tests {
         let backend = DirectBackend::new().unwrap();
         assert_eq!(
             backend.install_dir().as_std_path(),
-            home.join(".local/bin"),
+            home.join(".local").join("bin"),
             "toride-installer's default install dir"
         );
         assert_eq!(DirectBackend::detect().unwrap().id(), BackendId::Direct);

@@ -137,8 +137,50 @@ fn obtain_password(host: &str) -> Result<(Zeroizing<String>, bool)> {
     Ok((password, false))
 }
 
+// The macOS command uses POSIX shell syntax and a Keychain prompt protocol.
+// Only send fixed, shell-independent arguments to other platforms.
+fn portable_command(subcommand: &str, args: &[String]) -> Option<&'static str> {
+    if subcommand != "install" {
+        return None;
+    }
+    if args == ["herdr-core"] {
+        Some("toride install herdr-core")
+    } else if args == ["herdr-core", "--no-path"] {
+        Some("toride install herdr-core --no-path")
+    } else if args == ["herdr-core", "--no-start"] {
+        Some("toride install herdr-core --no-start")
+    } else if args == ["herdr-core", "--no-path", "--no-start"]
+        || args == ["herdr-core", "--no-start", "--no-path"]
+    {
+        Some("toride install herdr-core --no-path --no-start")
+    } else {
+        None
+    }
+}
+
 pub(super) fn run(host: &str, subcommand: &str, forward_args: &[String]) -> Result<()> {
     ensure!(valid_host(host), "invalid SSH host: {host}");
+    if let Some(command) = portable_command(subcommand, forward_args) {
+        let ssh = || {
+            let mut cmd = Command::new("/usr/bin/ssh");
+            cmd.args(["-o", "BatchMode=yes", "--", host]);
+            cmd
+        };
+        let probe = ssh().arg("uname -s").output()?;
+        ensure!(
+            probe.status.code() != Some(255),
+            "SSH to {host} failed: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        if String::from_utf8_lossy(&probe.stdout).trim() != "Darwin" {
+            let status = ssh().arg(command).status()?;
+            ensure!(
+                status.success(),
+                "remote install on {host} failed with {status}. Check that toride is on the remote PATH."
+            );
+            return Ok(());
+        }
+    }
     let remote_cmd = build_remote_command(subcommand, forward_args);
     let mut child = Command::new("/usr/bin/ssh")
         .args(["-o", "BatchMode=yes", "--", host, &remote_cmd])
@@ -218,4 +260,21 @@ fn builds_escaped_remote_command_and_overrides_admin_prompt() {
 #[test]
 fn encodes_password_hex() {
     assert_eq!(hex_encode(b"a' b\n").as_str(), "612720620a");
+}
+
+#[test]
+fn portable_install_only_for_fixed_arguments() {
+    assert_eq!(
+        portable_command("install", &["herdr-core".into()]),
+        Some("toride install herdr-core")
+    );
+    assert_eq!(
+        portable_command("install", &["herdr-core".into(), "--no-path".into()]),
+        Some("toride install herdr-core --no-path")
+    );
+    assert_eq!(
+        portable_command("install", &["herdr-core & echo".into()]),
+        None
+    );
+    assert_eq!(portable_command("doctor", &["herdr-core".into()]), None);
 }

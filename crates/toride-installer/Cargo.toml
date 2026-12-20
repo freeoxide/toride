@@ -20,7 +20,15 @@ default = []
 # The HTTP/archive install engine (reqwest download, digest verify, gzip/xz
 # extraction, tools/mise wiring); off the default set per plan 3.1: the
 # default build is the offline detector only: no reqwest, no xz2, no C builds.
-http = ["dep:reqwest", "dep:sha2", "dep:tar", "dep:flate2", "dep:xz2", "dep:serde"]
+http = [
+    "dep:reqwest",
+    "dep:sha2",
+    "dep:tar",
+    "dep:flate2",
+    "dep:lzma-rust2",
+    "dep:zip",
+    "dep:serde",
+]
 
 [dependencies]
 thiserror = { workspace = true }
@@ -38,7 +46,8 @@ toride-runner = { path = "../toride-runner", version = "0.2.0", features = ["duc
 sha2 = { version = "0.10", optional = true }
 tar = { version = "0.4", optional = true }
 flate2 = { version = "1", optional = true }
-xz2 = { version = "0.1", optional = true }
+lzma-rust2 = { version = "0.25", optional = true, default-features = false, features = ["std", "xz"] }
+zip = { version = "9.10.0", optional = true, default-features = false, features = ["deflate-flate2"] }
 serde = { workspace = true, optional = true }
 tempfile = { workspace = true }
 
@@ -46,6 +55,7 @@ tempfile = { workspace = true }
 tokio = { workspace = true }
 camino = { workspace = true }
 serde_json = { workspace = true }
+lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "encoder", "xz"] }
 toride-runner = { path = "../toride-runner", version = "0.2.0", features = ["duct-runner", "fake"] }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 

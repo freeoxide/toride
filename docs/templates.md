@@ -99,7 +99,7 @@ name = "my-app"
 method = "direct"
 url = "https://example.com/dist/my-app-linux-amd64.tar.gz"
 sha256 = "3b5d2f…"          # exactly 64 hex chars; verified before install
-binary = "my-app"          # executable basename inside .tar.gz or .tar.xz
+binary = "my-app"          # executable basename inside .zip, .tar.gz or .tar.xz
 aliases = ["myapp"]        # optional Unix links beside binary, never overwrite
 
 [[firewall]]

@@ -166,6 +166,18 @@ pub enum Error {
         source: std::io::Error,
     },
 
+    #[error("unsafe archive entry `{entry}`: {reason}")]
+    UnsafeArchiveEntry { entry: String, reason: &'static str },
+
+    #[error("archive exceeds its {limit} limit of {max}")]
+    ArchiveLimit { limit: &'static str, max: u64 },
+
+    #[error("bundle destination {} {reason}", path.display())]
+    BundleDestination {
+        path: std::path::PathBuf,
+        reason: &'static str,
+    },
+
     /// The expected executable was not found inside a tarball.
     #[error("archive did not contain the expected entry `{bin_path}` for tool `{tool}`")]
     EntryNotFound {
