@@ -914,10 +914,18 @@ impl Apps {
         // identifiers, replayed verbatim.
         let plan = uninstall_plan_from_record(id, &record, options.zap)?;
         let backend = self.backend_for(plan.backend)?;
-        backend
-            .uninstall(UninstallRequest::new(&plan, &self.target).elevated(options.elevated))
-            .await?;
+        #[cfg(all(feature = "direct", target_os = "macos"))]
+        let removed = mac_bundle::uninstall(&record, self.direct_install_dir())?;
+        #[cfg(not(all(feature = "direct", target_os = "macos")))]
+        let removed = false;
+        if !removed {
+            backend
+                .uninstall(UninstallRequest::new(&plan, &self.target).elevated(options.elevated))
+                .await?;
+        }
         let mut warning = self.verify_absence(&record.ids).await;
+        #[cfg(all(feature = "direct", unix))]
+        remove_command_links(&record, &mut warning);
         self.records.remove(id);
         if let Err(error) = self.save_records().await {
             push_warning(
@@ -2371,7 +2379,165 @@ impl From<Apps> for AppsBlocking {
     }
 }
 
+#[cfg(all(feature = "direct", unix))]
+fn remove_command_links(record: &InstallRecord, warning: &mut Option<String>) {
+    let NativeIds::Direct { bin_path, .. } = &record.ids else {
+        return;
+    };
+    let path = std::path::Path::new(bin_path);
+    let Some(binary) = path.file_name() else {
+        return;
+    };
+    for alias in &record.command_links {
+        if !crate::plan::is_single_path_component(alias) {
+            continue;
+        }
+        let link = path.with_file_name(alias);
+        if std::fs::read_link(&link).is_ok_and(|target| target == std::path::Path::new(binary))
+            && let Err(error) = std::fs::remove_file(&link)
+        {
+            push_warning(
+                warning,
+                format!("could not remove {}: {error}", link.display()),
+            );
+        }
+    }
+}
+
+#[cfg(all(feature = "direct", target_os = "macos"))]
+mod mac_bundle;
+
 impl AppsBlocking {
+    /// Add relative links for an exact, recorded direct install. Existing links
+    /// are never adopted, and only links created here are removed on uninstall.
+    ///
+    /// # Errors
+    /// Rejects foreign installs, artifact mismatches and occupied paths.
+    #[cfg(all(feature = "direct", unix))]
+    pub fn ensure_command_links(&mut self, app: &App, aliases: &[String]) -> std::io::Result<()> {
+        use std::{io::Error, path::Path};
+        let plan = crate::plan_install(app, &self.target(), &crate::InstallOptions::new())
+            .map_err(Error::other)?;
+        let ids = self
+            .apps
+            .native_ids_from_executed(&plan)
+            .map_err(Error::other)?;
+        let NativeIds::Direct { bin_path, .. } = &ids else {
+            return Err(Error::other("expected direct installation"));
+        };
+        let mut record = self
+            .apps
+            .records
+            .get(&app.id)
+            .filter(|r| r.ids == ids)
+            .cloned()
+            .ok_or_else(|| Error::other("no matching direct install record"))?;
+        let path = Path::new(bin_path);
+        let binary = path
+            .file_name()
+            .ok_or_else(|| Error::other("invalid binary path"))?;
+        if !(path.symlink_metadata()?.is_file() || record.mac_bundle.is_some() && path.is_file()) {
+            return Err(Error::other("expected a regular file"));
+        }
+        let mut missing = Vec::new();
+        for alias in aliases {
+            if !crate::plan::is_single_path_component(alias) {
+                return Err(Error::other("invalid alias"));
+            }
+            let link = path.with_file_name(alias);
+            if std::fs::read_link(&link).is_ok_and(|target| target == Path::new(binary)) {
+                continue;
+            }
+            if link.symlink_metadata().is_ok() {
+                return Err(Error::other(format!("{} already exists", link.display())));
+            }
+            if !missing.contains(alias) {
+                missing.push(alias.clone());
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut created = Vec::new();
+        let result = (|| {
+            for alias in missing {
+                let link = path.with_file_name(&alias);
+                std::os::unix::fs::symlink(binary, &link)?;
+                created.push(link);
+                if !record.command_links.contains(&alias) {
+                    record.command_links.push(alias);
+                }
+            }
+            if let Some(old) = self.apps.records.insert(app.id.clone(), record)
+                && let Err(error) = self.apps.save_records_sync()
+            {
+                self.apps.records.insert(app.id.clone(), old);
+                return Err(Error::other(error));
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            for link in created {
+                if std::fs::read_link(&link).is_ok_and(|target| target == Path::new(binary)) {
+                    let _ = std::fs::remove_file(link);
+                }
+            }
+        }
+        result
+    }
+
+    /// Check that an install plan can be routed locally, without probing a manager.
+    ///
+    /// # Errors
+    /// Returns a planning, backend availability, or manifest conflict error.
+    pub fn check_install(&self, app: &App) -> AppsResult<()> {
+        let plan = plan_install(app, &self.apps.target, &InstallOptions::new())?;
+        self.apps.backend_for(plan.backend)?;
+        if let Some(record) = self.apps.records.get(&app.id)
+            && record.ids != self.apps.native_ids_from_executed(&plan)?
+        {
+            return Err(AppsError::UnrecordableOperation {
+                app: app.name.clone(),
+                operation: "another backend or artifact already owns this ID".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Replay a recorded digest-pinned executable install without first removing it.
+    ///
+    /// # Errors
+    /// Only the original strict direct operation may be replayed. Foreign installs,
+    /// app bundles and changed plans are refused.
+    #[cfg(feature = "direct")]
+    pub fn repair_direct(&self, app: &App) -> AppsResult<()> {
+        self.check_install(app)?;
+        let plan = plan_install(app, &self.apps.target, &InstallOptions::new())?;
+        let valid = self.apps.records.get(&app.id).is_some_and(|record| {
+            let NativeIds::Direct {
+                checksum: Some(_),
+                bin_path,
+                ..
+            } = &record.ids
+            else {
+                return false;
+            };
+            record.mac_bundle.is_none()
+                && record.plan.as_ref() == Some(&plan)
+                && std::fs::symlink_metadata(bin_path).is_ok_and(|m| m.is_file())
+        });
+        if !valid {
+            return Err(AppsError::UnrecordableOperation {
+                app: app.name.clone(),
+                operation: "repair requires the original tracked, pinned executable".into(),
+            });
+        }
+        self.apps
+            .backend_for(plan.backend)?
+            .install_sync(InstallRequest::new(&plan, &self.apps.target))?;
+        Ok(())
+    }
+
     /// Wrap a built facade.
     #[must_use]
     pub const fn new(apps: Apps) -> Self {
@@ -2555,10 +2721,18 @@ impl AppsBlocking {
         };
         let plan = uninstall_plan_from_record(id, &record, options.zap)?;
         let backend = self.apps.backend_for(plan.backend)?;
-        backend.uninstall_sync(
-            UninstallRequest::new(&plan, &self.apps.target).elevated(options.elevated),
-        )?;
+        #[cfg(all(feature = "direct", target_os = "macos"))]
+        let removed = mac_bundle::uninstall(&record, self.apps.direct_install_dir())?;
+        #[cfg(not(all(feature = "direct", target_os = "macos")))]
+        let removed = false;
+        if !removed {
+            backend.uninstall_sync(
+                UninstallRequest::new(&plan, &self.apps.target).elevated(options.elevated),
+            )?;
+        }
         let mut warning = self.apps.verify_absence_sync(&record.ids);
+        #[cfg(all(feature = "direct", unix))]
+        remove_command_links(&record, &mut warning);
         self.apps.records.remove(id);
         if let Err(error) = self.apps.save_records_sync() {
             push_warning(

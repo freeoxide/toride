@@ -4,6 +4,7 @@
 //! through toride-service over a sudo-wrapped runner, and config files
 //! through the setup-hint `O_EXCL` contract.
 
+pub mod recovery;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -147,6 +148,10 @@ impl ExecPaths {
 /// What one template apply did.
 #[derive(Debug, Clone, Default)]
 pub struct ApplyOutcome {
+    /// Unfinished steps and their dependencies.
+    pub blocked: Vec<String>,
+    /// Completed steps reused on resume.
+    pub reused: Vec<String>,
     /// Packages the facade installed, as `<name>: <backend>` lines.
     pub packages_installed: Vec<String>,
     /// Packages the facade found already satisfying the request.
@@ -178,6 +183,9 @@ pub struct ApplyOutcome {
 /// The persisted apply record a rollback replays.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TemplateApplyState {
+    /// Per-step recovery checkpoints, retained alongside rollback ownership.
+    #[serde(default)]
+    pub journal: super::workflow::Journal,
     /// Template the record belongs to.
     pub template_id: String,
     /// Unix seconds of the apply.
@@ -266,45 +274,17 @@ pub fn apply_template(
     deps: &ExecDeps,
     paths: &ExecPaths,
 ) -> Result<ApplyOutcome, TemplateError> {
-    let mut outcome = ApplyOutcome::default();
-    // Re-applying an already-applied template must not wipe the rollback
-    // record: packages that now report `Present` were installed by the
-    // earlier apply, and their names stay recorded for rollback.
-    let mut state = load_prior_state(paths, &template.id).unwrap_or(TemplateApplyState {
-        template_id: template.id.clone(),
-        applied_at: unix_now(),
-        rule_comments: Vec::new(),
-        sshd_applied: Vec::new(),
-        backup_dir: None,
-        packages_installed: Vec::new(),
-        packages_installed_ids: Vec::new(),
-        services_deployed: Vec::new(),
-        services_enabled: Vec::new(),
-        services_started: Vec::new(),
-    });
-    state.template_id.clone_from(&template.id);
-    state.applied_at = unix_now();
+    recovery::run_template(template, ranges, deps, paths, super::workflow::Mode::Apply)
+}
 
-    if !template.packages.is_empty() {
-        let mut apps = deps.apps()?;
-        for package in &template.packages {
-            match install_package(package, &mut apps) {
-                PackageResult::Installed(line) => {
-                    if !state.packages_installed.contains(&package.name) {
-                        state.packages_installed.push(package.name.clone());
-                        state
-                            .packages_installed_ids
-                            .push(TorideId::slugify(&package.name).as_str().to_owned());
-                    }
-                    outcome.packages_installed.push(line);
-                }
-                PackageResult::Present(line) => outcome.packages_present.push(line),
-                PackageResult::Failed(line) => outcome.packages_failed.push(line),
-            }
-        }
-        persist_state(&state, paths)?;
-    }
-
+fn apply_policy(
+    template: &UserTemplate,
+    ranges: &CloudflareRanges,
+    deps: &ExecDeps,
+    paths: &ExecPaths,
+    state: &mut TemplateApplyState,
+    outcome: &mut ApplyOutcome,
+) -> Result<(), TemplateError> {
     let rules = template
         .firewall_rules(ranges)
         .map_err(|e| TemplateError::Plan(template.id.clone(), Box::new(e)))?;
@@ -315,52 +295,21 @@ pub fn apply_template(
             &cf_preset_wipe_prefixes(&template.presets),
             deps,
             paths,
-            &mut outcome,
-            &mut state,
+            outcome,
+            state,
         )?;
     }
 
     apply_sshd_steps(
         &template.sshd,
         &template.id,
-        &mut state,
-        &mut outcome,
+        state,
+        outcome,
         paths,
         sshd_edit_blocking,
     )?;
 
-    for file in &template.files {
-        let written = write_file_step(&file.path, &file.content)?;
-        if written.written {
-            outcome.files_written.push(written.path);
-        } else {
-            outcome.files_skipped.push(written.path);
-        }
-    }
-
-    if !template.services.is_empty() {
-        let manager = deps.service_manager();
-        for svc in &template.services {
-            if let Some(contents) = &svc.contents {
-                manager
-                    .deploy_unit(&svc.name, contents)
-                    .map_err(TemplateError::from)?;
-                push_unique(&mut state.services_deployed, svc.name.clone());
-                outcome
-                    .service_actions
-                    .push(format!("deployed {} (reload, enable, start)", svc.name));
-                persist_state(&state, paths)?;
-            }
-            apply_service_state(&manager, svc, &mut state, &mut outcome)?;
-            persist_state(&state, paths)?;
-        }
-    }
-
-    outcome.manual.clone_from(&template.manual);
-
-    persist_state(&state, paths)?;
-    outcome.state = Some(state);
-    Ok(outcome)
+    Ok(())
 }
 
 /// Push `item` unless the list already holds it: re-applies re-record the
@@ -427,7 +376,9 @@ pub fn apply_setup_row(
                 match install_inner(spec.name, &spec.method, &mut apps) {
                     PackageResult::Installed(line) => outcome.installed.push(line),
                     PackageResult::Present(line) => outcome.present.push(line),
-                    PackageResult::Failed(line) => outcome.failed.push(line),
+                    PackageResult::Failed(line)
+                    | PackageResult::Retryable(line)
+                    | PackageResult::Unverified(line) => outcome.failed.push(line),
                 }
             }
         }
@@ -482,6 +433,7 @@ pub fn apply_setup_row(
             services_deployed: Vec::new(),
             services_enabled: Vec::new(),
             services_started: Vec::new(),
+            journal: super::workflow::Journal::default(),
         };
         apply_firewall(
             &firewall_rules,
@@ -526,17 +478,78 @@ enum PackageResult {
     Installed(String),
     Present(String),
     Failed(String),
+    Retryable(String),
+    Unverified(String),
+}
+
+/// Create links next to a recorded direct executable. Never replace another file.
+///
+/// # Errors
+/// Refuses foreign installs, mismatched records, and occupied link names.
+pub fn ensure_aliases(package: &TemplatePackage, apps: &mut AppsBlocking) -> std::io::Result<()> {
+    if package.aliases.is_empty() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    return apps.ensure_command_links(&package_app(package, &apps.target()), &package.aliases);
+    #[cfg(not(unix))]
+    Err(std::io::Error::other("command links require Unix"))
 }
 
 fn install_package(package: &TemplatePackage, apps: &mut AppsBlocking) -> PackageResult {
-    install_app(&package_app(package, &Target::host()), &package.name, apps)
+    let app = package_app(package, &Target::host());
+    if let Some(bundle) = &package.mac_bundle {
+        #[cfg(target_os = "macos")]
+        match apps.ensure_mac_bundle(&app, bundle) {
+            Ok(EnsureAppOutcome::Installed { .. }) => {
+                PackageResult::Installed(format!("{}: installed {}", package.name, bundle.name))
+            }
+            Ok(EnsureAppOutcome::AlreadyPresent(_)) => PackageResult::Present(package.name.clone()),
+            Err(error) => PackageResult::Failed(format!("{}: {error}", package.name)),
+        }
+        #[cfg(not(target_os = "macos"))]
+        PackageResult::Failed(format!("{} requires macOS", bundle.name))
+    } else {
+        install_app(&app, &package.name, apps, true)
+    }
+}
+
+fn retryable(error: &toride_installer::Error) -> bool {
+    use toride_installer::Error;
+    match error {
+        Error::HttpStatus {
+            status: 408 | 429 | 500 | 502 | 503 | 504,
+            ..
+        }
+        | Error::DownloadStalled { .. } => true,
+        Error::Download { source, .. } => source.is_timeout() || source.is_connect(),
+        _ => false,
+    }
+}
+
+/// Manager pins apply to the presence check as well as the install plan.
+pub fn package_version(method: &InstallMethod) -> Option<toride_apps::Version> {
+    match method {
+        InstallMethod::Cargo { version, .. }
+        | InstallMethod::Mise { version, .. }
+        | InstallMethod::Npm { version, .. }
+        | InstallMethod::Pnpm { version, .. }
+        | InstallMethod::Bun { version, .. }
+        | InstallMethod::Uv { version, .. } => version.clone().map(toride_apps::Version::new),
+        _ => None,
+    }
 }
 
 fn install_inner(name: &str, method: &InstallMethod, apps: &mut AppsBlocking) -> PackageResult {
-    install_app(&registry_app(name, method), name, apps)
+    install_app(&registry_app(name, method), name, apps, false)
 }
 
-fn install_app(app: &toride_registry::App, name: &str, apps: &mut AppsBlocking) -> PackageResult {
+fn install_app(
+    app: &toride_registry::App,
+    name: &str,
+    apps: &mut AppsBlocking,
+    template: bool,
+) -> PackageResult {
     let elevated = match plan_install(app, &Target::host(), &InstallOptions::new()) {
         Ok(plan) => plan.requires_elevation,
         Err(_) => matches!(app.install, InstallMethod::Distro { .. }),
@@ -546,8 +559,19 @@ fn install_app(app: &toride_registry::App, name: &str, apps: &mut AppsBlocking) 
             "{name}: requires root; run toride under sudo to install distro packages"
         ));
     }
-    let options = AppInstallOptions::new().elevated(elevated);
+    let mut options = AppInstallOptions::new().elevated(elevated);
+    if template {
+        options = options.version(package_version(&app.install));
+    }
     match apps.ensure_installed(app, options) {
+        Ok(EnsureAppOutcome::Installed {
+            verified: false, ..
+        }) if template => PackageResult::Unverified(format!(
+            "{name}: manager reported success but verification failed"
+        )),
+        Err(AppsError::Backend(AppsFacadeError::Direct(error))) if retryable(&error) => {
+            PackageResult::Retryable(format!("{name}: temporary download failure"))
+        }
         Ok(EnsureAppOutcome::Installed { backend, .. }) => {
             PackageResult::Installed(format!("{name}: installed via {backend}"))
         }
@@ -709,16 +733,6 @@ fn persist_state(state: &TemplateApplyState, paths: &ExecPaths) -> Result<(), Te
         .map_err(TemplateError::from)
 }
 
-/// The apply record a previous apply persisted for `template_id`, when
-/// one exists and parses: a re-apply starts from it so recorded packages,
-/// rules, units, and sshd notes survive (`Present` packages would
-/// otherwise rewrite `packages_installed` to empty). An unreadable or
-/// corrupt record is treated as no prior apply.
-fn load_prior_state(paths: &ExecPaths, template_id: &str) -> Option<TemplateApplyState> {
-    let body = std::fs::read_to_string(state_path(paths, template_id)).ok()?;
-    serde_json::from_str(&body).ok()
-}
-
 fn state_path(paths: &ExecPaths, template_id: &str) -> PathBuf {
     paths.state_dir.join(format!("{template_id}.json"))
 }
@@ -743,6 +757,7 @@ pub fn rollback_template(
     paths: &ExecPaths,
     options: RollbackOptions,
 ) -> Result<RollbackOutcome, TemplateError> {
+    let _lock = recovery::lock(paths)?;
     let path = state_path(paths, template_id);
     let body = std::fs::read_to_string(&path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {

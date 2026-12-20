@@ -92,6 +92,7 @@ toride-apps = { path = "../toride-apps", version = "0.2.0", features = ["mise", 
 toride-registry = { path = "../toride-registry", version = "0.2.0" }
 
 tempfile = "3"
+sha2 = "0.10"
 
 [dev-dependencies]
 insta = "1"

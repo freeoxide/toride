@@ -529,6 +529,48 @@ fn fake_world_in(
     }
 }
 
+// A successful command alone is insufficient. The post-install inventory
+// must also report the package, and uninstall must clear it.
+#[derive(Default)]
+struct Inventory(std::sync::Mutex<std::collections::BTreeSet<String>>);
+impl toride_runner::Runner for Inventory {
+    fn run(
+        &self,
+        spec: &toride_runner::CommandSpec,
+    ) -> toride_runner::Result<toride_runner::CommandOutput> {
+        let mut inventory = self.0.lock().unwrap();
+        let args = spec.args.join(" ");
+        let program = spec.program.as_str();
+        let output = match (program, args.as_str()) {
+            ("cargo", "install --list") if inventory.contains(program) => {
+                "hello-fake v1.0.0:\n    hello-fake\n"
+            }
+            ("bun", "pm -g ls") if inventory.contains(program) => {
+                "/x/install/global node_modules (1)\n└── typescript@5.4.5\n"
+            }
+            ("pnpm", "ls -g --json --depth 0") if inventory.contains(program) => {
+                r#"[{"dependencies":{"@types/node":{"version":"20.0.0"}}}]"#
+            }
+            (_, "install --list" | "pm -g ls" | "ls -g --json --depth 0") => "",
+            (_, a) if a.starts_with("add ") || a.starts_with("install ") => {
+                inventory.insert(program.to_owned());
+                ""
+            }
+            (_, a) if a.starts_with("remove ") || a.starts_with("uninstall ") => {
+                inventory.remove(program);
+                ""
+            }
+            _ => "",
+        };
+        Ok(toride_runner::CommandOutput::from_stdout(output))
+    }
+}
+fn verified_world() -> FakeWorld {
+    let mut world = fake_world();
+    world.deps.apps_runner = toride_apps::CommandRunner::new(Arc::new(Inventory::default()));
+    world
+}
+
 fn fake_world() -> FakeWorld {
     fake_world_with(ufw_status_fake(), Arc::new(service_active_fake()))
 }
@@ -714,7 +756,7 @@ fn failed_service_state_after_deploy_still_records_the_deployed_unit() {
 
 #[test]
 fn apply_template_installs_packages_through_the_facade() {
-    let world = fake_world();
+    let world = verified_world();
     let template = parse_str(
         "template = \"1\"\nid = \"pkg\"\nname = \"n\"\n[[packages]]\nname = \"hello-fake\"\nmethod = \"cargo\"\n",
     )
@@ -1448,15 +1490,26 @@ fn apply_template_installs_a_direct_package_into_the_test_dir() {
 /// Uninstall-mode rollback removes exactly the recorded packages and
 /// nothing else: the manifest record replays, the binary goes, the state
 /// file goes.
+#[cfg(unix)]
 #[test]
 fn rollback_with_uninstall_removes_the_recorded_packages() {
     let dir = TempDir::new().unwrap();
     let url = serve_bytes_once(HELLO_BYTES, "hello-tool");
     let world = fake_world_with_direct_dir(ufw_status_fake(), Arc::new(service_active_fake()), dir);
-    let template = direct_exec_template("direct-uninstall", &url);
+    let mut template = direct_exec_template("direct-uninstall", &url);
+    let dir = world.direct_dir.as_ref().unwrap().path();
+    template.packages[0].binary = Some("hello-tool".into());
+    template.packages[0].aliases = vec!["hello".into(), "existing".into(), "changed".into()];
+    std::os::unix::fs::symlink("hello-tool", dir.join("existing")).unwrap();
     let ranges = ufw_kit::cloudflare::embedded_fallback();
     apply_template(&template, &ranges, &world.deps, &world.paths).unwrap();
 
+    assert_eq!(
+        std::fs::read_link(dir.join("hello")).unwrap(),
+        std::path::Path::new("hello-tool")
+    );
+    std::fs::remove_file(dir.join("changed")).unwrap();
+    std::fs::write(dir.join("changed"), "user file").unwrap();
     let rolled = rollback_template(
         "direct-uninstall",
         &world.deps,
@@ -1466,6 +1519,12 @@ fn rollback_with_uninstall_removes_the_recorded_packages() {
         },
     )
     .unwrap();
+    assert!(!dir.join("hello").is_symlink());
+    assert!(dir.join("existing").is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("changed")).unwrap(),
+        "user file"
+    );
     assert!(rolled.packages_failed.is_empty(), "{rolled:?}");
     assert_eq!(rolled.packages_uninstalled.len(), 1, "{rolled:?}");
     assert!(
@@ -1802,7 +1861,7 @@ fn bun_and_pnpm_template_applies_and_rolls_back_through_the_fake_world() {
     // in this binary reads or writes the environment meanwhile.
     unsafe { std::env::set_var("PATH", std::env::join_paths(path_entries).unwrap()) };
     let _restore = RestorePath(original_path);
-    let world = fake_world();
+    let world = verified_world();
     let template = parse_str(
         "template = \"1\"\nid = \"bun-pnpm-exec\"\nname = \"n\"\n[[packages]]\nname = \"typescript\"\nmethod = \"bun\"\nversion = \"5.4.5\"\n[[packages]]\nname = \"@types/node\"\nmethod = \"pnpm\"\n",
     )
@@ -1846,6 +1905,7 @@ fn sshd_steps_persist_each_success_before_a_later_failure() {
         services_deployed: Vec::new(),
         services_enabled: Vec::new(),
         services_started: Vec::new(),
+        journal: super::workflow::Journal::default(),
     };
     let mut outcome = super::exec::ApplyOutcome::default();
     let steps = vec![
@@ -1880,4 +1940,42 @@ fn sshd_steps_persist_each_success_before_a_later_failure() {
         vec!["set PasswordAuthentication = \"no\"".to_string()]
     );
     assert_eq!(outcome.sshd_actions.len(), 1);
+}
+
+#[test]
+fn direct_archive_commands_are_validated() {
+    let base = direct_toml("tool", "https://example.test/tool.tar.gz", HELLO_SHA256);
+    let tpl = parse_str(&format!("{base}\nbinary = 'tool'\naliases = ['t']")).unwrap();
+    assert_eq!(
+        package_app(&tpl.packages[0], &Target::host()).binaries,
+        ["tool"]
+    );
+    for invalid in [
+        "binary = '../tool'",
+        "aliases = ['t']",
+        "binary = 'tool'\naliases = ['/etc/file']",
+        "binary = 'tool'\naliases = ['tool']",
+    ] {
+        assert!(parse_str(&format!("{base}\n{invalid}")).is_err());
+    }
+}
+
+#[test]
+fn successful_manager_exit_without_inventory_is_unhealthy() {
+    let world = fake_world();
+    let t=parse_str("template='1'\nid='missing'\nname='Missing'\n[[packages]]\nname='hello-fake'\nmethod='cargo'").unwrap();
+    let outcome = apply_template(
+        &t,
+        &ufw_kit::cloudflare::embedded_fallback(),
+        &world.deps,
+        &world.paths,
+    )
+    .unwrap();
+    assert_eq!(outcome.packages_failed.len(), 1);
+    let state = outcome.state.unwrap();
+    assert_eq!(
+        state.journal.steps["hello-fake"].status,
+        super::workflow::Status::Unhealthy
+    );
+    assert_eq!(state.packages_installed, ["hello-fake"]);
 }

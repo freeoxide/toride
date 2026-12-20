@@ -12,7 +12,17 @@ use toride::app::App;
 #[cfg(target_os = "macos")]
 mod mac_install;
 
+mod workflow_cli;
+
 fn main() -> Result<()> {
+    if let Some(verb) = std::env::args().nth(1)
+        && matches!(
+            verb.as_str(),
+            "plan" | "apply" | "resume" | "health" | "heal"
+        )
+    {
+        return workflow_cli::run(&verb);
+    }
     #[cfg(target_os = "macos")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("install")) {
         return mac_install::run();

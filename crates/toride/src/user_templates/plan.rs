@@ -100,7 +100,7 @@ pub fn preview(
             PackagePreview {
                 name: pkg.name.clone(),
                 plan: plan_install(&app, target, &InstallOptions::new())
-                    .map(|plan| plan.summary())
+                    .map(|plan| package_summary(pkg, plan.summary()))
                     .map_err(|e| e.to_string()),
             }
         })
@@ -167,4 +167,19 @@ fn state_phrase(state: super::model::ServiceState) -> &'static str {
         super::model::ServiceState::Stopped => "stop",
         super::model::ServiceState::Restarted => "restart",
     }
+}
+
+fn package_summary(pkg: &super::model::TemplatePackage, mut summary: String) -> String {
+    use std::fmt::Write;
+    if let Some(bundle) = &pkg.mac_bundle {
+        let _ = write!(
+            summary,
+            " (signed bundle {} by {})",
+            bundle.name, bundle.team
+        );
+    }
+    if !pkg.aliases.is_empty() {
+        let _ = write!(summary, " (links: {})", pkg.aliases.join(", "));
+    }
+    summary
 }

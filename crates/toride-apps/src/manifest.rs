@@ -289,11 +289,29 @@ pub struct InstallRecord {
     /// Install time as Unix epoch seconds (`SystemTime::now` since
     /// `UNIX_EPOCH`; a clock before 1970 records `0`).
     pub installed_at: u64,
+    /// Relative command links created by Toride beside a direct binary.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command_links: Vec<String>,
+    /// Signed application owning this direct executable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_bundle: Option<MacBundle>,
     /// The executed plan, verbatim: the record's source note; `None` on
     /// adopted records (a claimed detection executed nothing). Persists
     /// through the plan's serde round-trip the A1 interface notes
     /// sanctioned for the manifest layer.
     pub plan: Option<InstallPlan>,
+}
+
+/// A signed macOS application and the identity required for installation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MacBundle {
+    /// The .app directory at the root of the release archive.
+    pub name: String,
+    /// Code signing identifier.
+    pub identifier: String,
+    /// Apple developer team identifier.
+    pub team: String,
 }
 
 impl InstallRecord {
@@ -307,6 +325,8 @@ impl InstallRecord {
             ids,
             version,
             installed_at: epoch_now(),
+            command_links: Vec::new(),
+            mac_bundle: None,
             plan: Some(plan),
         }
     }
@@ -322,6 +342,8 @@ impl InstallRecord {
             ids,
             version,
             installed_at: epoch_now(),
+            command_links: Vec::new(),
+            mac_bundle: None,
             plan: None,
         }
     }

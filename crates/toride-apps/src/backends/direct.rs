@@ -110,6 +110,45 @@ impl DirectBackend {
         self
     }
 
+    /// Stage an intact, digest-verified archive in a private directory.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn stage_archive(
+        &self,
+        url: &str,
+        digest: &str,
+        dir: &Path,
+        target: Target,
+    ) -> Result<()> {
+        let dir = Utf8PathBuf::from_path_buf(dir.to_owned()).map_err(|_| {
+            Error::Command(toride_runner::Error::Other(
+                "non-UTF8 staging directory".into(),
+            ))
+        })?;
+        let tool = Tool::builder()
+            .name("archive".to_owned())
+            .artifact(ArtifactKind::Binary)
+            .bin_name("archive".to_owned())
+            .checksum(Checksum::Digest(digest.to_owned()))
+            .default_install_dir(dir.clone())
+            .build()?;
+        let resolver = UrlResolver {
+            url: url.to_owned(),
+        };
+        start_runtime()?.block_on(
+            self.installer
+                .clone()
+                .with_verifier(Verifier::Strict)
+                .install_with_resolver(
+                    &tool,
+                    artifact_target(target),
+                    "direct",
+                    Some(&dir),
+                    &resolver,
+                ),
+        )?;
+        Ok(())
+    }
+
     /// The shared install body both spellings dispatch through.
     async fn install_inner(&self, request: &InstallRequest<'_>) -> Result<InstallOutcome> {
         let Operation::DirectInstall {

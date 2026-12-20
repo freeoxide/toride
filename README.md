@@ -26,7 +26,59 @@ toride-apps = "0.2"
 
 The release process (ordering, version lockstep, changelog conventions) is documented in [docs/publishing.md](docs/publishing.md).
 
-## macOS cask installation
+## Recoverable templates
+
+Use `toride plan FILE` before `toride apply FILE --yes`. Review saved results
+with `toride health FILE --history`, then continue with `toride resume FILE --yes`
+or repair eligible direct installs with `toride heal FILE --yes`.
+See [workflow recovery, validation and remaining work](docs/workflow-recovery.md).
+
+## macOS package installation
+
+```sh
+toride install herdr-core
+toride install ripgrep
+toride install node@24
+toride install --via cargo bat
+toride install --via npm typescript
+toride install --from package.toml
+```
+
+Toride checks the dedicated package directory for a matching
+`<name>.toml` first. It lives in `$XDG_CONFIG_HOME/toride/packages`
+or, by default on macOS, `~/Library/Application Support/toride/packages`.
+Each file contains [one package](docs/templates.md). Use `--from FILE`
+to select a definition by path.
+
+The built-in `herdr-core` recipe selects the Apple Silicon or Intel release.
+Toride verifies the archive checksum, app identifier and Apple developer
+team, installs `~/Applications/Toride/Herdr Core.app` and links `hc`
+and `herdr-core` in `~/.local/bin`. See the [macOS test report](docs/macos-herdr-test.md).
+
+Chrome (`google-chrome`), Slack and Visual Studio Code
+(`visual-studio-code`) select casks. Node, Python and Go select mise.
+Other bare names use `brew info --json=v2` to choose a formula or cask.
+Use lowercase tokens or select a backend explicitly with `--via`.
+
+| Backend | Missing prerequisite installed with `--bootstrap` |
+| --- | --- |
+| `brew`, `cask` | Apple Command Line Tools and Homebrew as needed |
+| `mise`, `uv`, `pipx` | Corresponding Homebrew formula |
+| `cargo` | Homebrew Rust |
+| `npm` | Homebrew Node |
+| `pnpm` | Node if missing and the pnpm formula |
+| `bun` | Bun through npm, including Node if necessary |
+| `direct` | None. Use `herdr-core` or a pinned definition via `--from` |
+
+For example, `toride install --via npm typescript --bootstrap` installs
+missing prerequisites through Toride before installing TypeScript.
+Without the flag, missing managers produce an error. Direct downloads
+do not require Homebrew. The CLI adds standard command directories to
+zsh, Bash or fish startup files for new shells when needed. Pass
+`--no-path` to leave shell files untouched. Custom manager prefixes
+may need separate configuration.
+
+### Homebrew bootstrap
 
 Run the macOS build from the logged-in desktop session. Background SSH sessions can fail to display the authorization prompt.
 

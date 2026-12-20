@@ -37,6 +37,7 @@ use crate::ui::responsive::truncate_str;
 use crate::ui::theme::Palette;
 use crate::ui::widgets::render_titled_panel;
 use crate::ui::widgets::{ConfirmModal, ConfirmResult};
+use crate::user_templates::workflow::Mode;
 
 // ── Presentation types ──────────────────────────────────────────────────────
 
@@ -99,7 +100,7 @@ pub enum TemplatesPane {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UtKind {
     /// Apply the captured template end to end.
-    Apply,
+    Apply(Mode),
     /// Roll the captured template's last apply back; recorded packages
     /// stay installed.
     Rollback,
@@ -114,6 +115,7 @@ enum UtKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UtAction {
     kind: UtKind,
+    revision: String,
     template_id: String,
 }
 
@@ -291,8 +293,10 @@ impl TemplatesContent {
         if self.ut_detail {
             match code {
                 KeyCode::Char('a') => {
-                    self.open_confirm(UtKind::Apply);
+                    self.open_confirm(UtKind::Apply(Mode::Apply));
                 }
+                KeyCode::Char('c') => self.open_confirm(UtKind::Apply(Mode::Resume)),
+                KeyCode::Char('H') => self.open_confirm(UtKind::Apply(Mode::Heal)),
                 KeyCode::Char('r') => {
                     self.open_confirm(UtKind::Rollback);
                 }
@@ -316,7 +320,9 @@ impl TemplatesContent {
                     self.ut_detail = true;
                 }
             }
-            KeyCode::Char('a') => self.open_confirm(UtKind::Apply),
+            KeyCode::Char('a') => self.open_confirm(UtKind::Apply(Mode::Apply)),
+            KeyCode::Char('c') => self.open_confirm(UtKind::Apply(Mode::Resume)),
+            KeyCode::Char('H') => self.open_confirm(UtKind::Apply(Mode::Heal)),
             KeyCode::Char('r') => self.open_confirm(UtKind::Rollback),
             KeyCode::Char('R') => self.open_confirm(UtKind::RollbackAndUninstall),
             KeyCode::Esc => return Some(Action::Back),
@@ -332,9 +338,23 @@ impl TemplatesContent {
         let Ok(template) = &entry.result else {
             return;
         };
+        if let UtKind::Apply(mode) = kind
+            && (!entry.blockers.is_empty() || (mode != Mode::Apply && entry.progress.is_none()))
+        {
+            self.ut_detail = true;
+            return;
+        }
         let message = match kind {
-            UtKind::Apply => {
-                let mut message = format!("apply template '{}'?", template.id);
+            UtKind::Apply(mode) => {
+                let verb = match mode {
+                    Mode::Apply => "apply",
+                    Mode::Resume => "resume",
+                    Mode::Heal => "repair pinned executables and resume",
+                };
+                let mut message = format!("{verb} template '{}'?", template.id);
+                if template.workflow.steps.iter().any(|s| s.health.is_some()) {
+                    message.push_str(" checks commands");
+                }
                 if !template.sshd.is_empty() {
                     message.push_str(" edits /etc/ssh/sshd_config (privileged)");
                 }
@@ -370,13 +390,18 @@ impl TemplatesContent {
             ConfirmModal::new(message.clone()).dimensions(confirm_width(&message), 7),
             UtAction {
                 kind,
+                revision: template.workflow.revision.clone(),
                 template_id: template.id.clone(),
             },
         ));
     }
 
     fn run_ut_action(&mut self, action: UtAction) {
-        let UtAction { kind, template_id } = action;
+        let UtAction {
+            kind,
+            template_id,
+            revision,
+        } = action;
         let Some(entry) = self
             .user_templates
             .iter()
@@ -387,9 +412,13 @@ impl TemplatesContent {
         let Ok(template) = &entry.result else {
             return;
         };
+        if template.workflow.revision != revision {
+            return;
+        }
         let op = match kind {
-            UtKind::Apply => crate::write_ops::WriteOp::TemplateApply {
-                template: template.clone(),
+            UtKind::Apply(mode) => crate::write_ops::WriteOp::TemplateApply {
+                mode,
+                template: Box::new(template.clone()),
             },
             UtKind::Rollback => crate::write_ops::WriteOp::TemplateRollback {
                 template_id: template_id.clone(),
@@ -537,7 +566,7 @@ impl TemplatesContent {
 
     fn build_user_list_lines(&self, p: Palette) -> Vec<Line<'static>> {
         let mut lines = vec![Line::from(Span::styled(
-            "enter: detail   a: apply   r: rollback   R: rollback + uninstall packages",
+            "enter: detail   a: apply   c: resume   H: heal   r: rollback   R: rollback + uninstall packages",
             Style::new().fg(p.text_muted),
         ))];
         if self.user_templates.is_empty() {
@@ -616,6 +645,7 @@ impl TemplatesContent {
             )));
             return lines;
         };
+        lines.extend(workflow_lines(template, entry, p));
         for warning in &preview.warnings {
             lines.push(Line::from(Span::styled(
                 format!("! {warning}"),
@@ -664,7 +694,7 @@ impl TemplatesContent {
         }
         lines.push(Line::raw(""));
         lines.push(Line::from(Span::styled(
-            "a: apply   r: rollback last apply   R: rollback + uninstall packages   esc: back",
+            "a: apply   c: resume   H: heal   r: rollback last apply   R: rollback + uninstall packages   esc: back",
             Style::new().fg(p.text_muted),
         )));
         lines
@@ -890,6 +920,47 @@ fn difficulty_style(difficulty: &str, p: Palette) -> (ratatui::style::Color, &st
         "Hard" => (p.err, "Hard"),
         _ => (p.text_dim, "—"),
     }
+}
+
+fn workflow_lines(
+    t: &crate::user_templates::UserTemplate,
+    entry: &UserTemplateEntry,
+    p: Palette,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for blocker in &entry.blockers {
+        lines.push(Line::from(Span::styled(
+            format!("Blocked: {blocker}"),
+            Style::new().fg(p.err),
+        )));
+    }
+    if let Some(progress) = &entry.progress {
+        for step in &t.workflow.steps {
+            let status = progress
+                .steps
+                .get(&step.key)
+                .map_or_else(|| "pending".into(), |r| format!("{:?}", r.status));
+            lines.push(Line::from(format!("{}  {status}", step.key)));
+        }
+    }
+    for step in &t.workflow.steps {
+        if !step.needs.is_empty() {
+            lines.push(Line::from(format!(
+                "{} requires {}",
+                step.key,
+                step.needs.join(", ")
+            )));
+        }
+        if let Some(check) = &step.health {
+            lines.push(Line::from(format!(
+                "{} check {:?} ({}s)",
+                step.key,
+                check.check,
+                check.timeout.unwrap_or(3)
+            )));
+        }
+    }
+    lines
 }
 
 /// Confirm-modal width fitting the whole message on one line (the widget
@@ -1215,6 +1286,8 @@ mod tests {
             result: crate::user_templates::parse_template(std::path::Path::new("t.toml"), &text),
             preview: None,
             needs_live_ranges: false,
+            blockers: Vec::new(),
+            progress: None,
         }
     }
 
@@ -1256,7 +1329,7 @@ mod tests {
 
         c.handle_key(KeyCode::Char('y'));
         match c.drain_write_ops().first() {
-            Some(crate::write_ops::WriteOp::TemplateApply { template }) => {
+            Some(crate::write_ops::WriteOp::TemplateApply { template, .. }) => {
                 assert_eq!(template.id, "alpha");
             }
             other => panic!("expected the captured apply op, got {other:?}"),
@@ -1290,6 +1363,8 @@ mod tests {
             result: crate::user_templates::parse_template(std::path::Path::new("t.toml"), &text),
             preview: None,
             needs_live_ranges: false,
+            blockers: Vec::new(),
+            progress: None,
         }
     }
 
@@ -1350,6 +1425,8 @@ mod tests {
             result: crate::user_templates::parse_template(std::path::Path::new("t.toml"), &text),
             preview: None,
             needs_live_ranges: false,
+            blockers: Vec::new(),
+            progress: None,
         }
     }
 

@@ -1,0 +1,11 @@
+template = "1"
+id = "herdr-core"
+name = "Herdr Core"
+[[packages]]
+name = "herdr-core"
+method = "direct"
+url = "https://releases.herdr.dev/core/0.1.23/herdr-core-macos-x86_64.tar.gz"
+sha256 = "e0fb56a1ed6209bfff082ad78344e2b5847fbe3122db55df355d5bbb4c2a8e33"
+binary = "herdr-core"
+aliases = ["hc"]
+mac_bundle = { name = "Herdr Core.app", identifier = "dev.herdr.core", team = "2W9652Q7QR" }

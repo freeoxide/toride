@@ -13,7 +13,11 @@ Open the **Templates** section in
 the TUI: `Tab` reaches *Your templates*, where `enter` shows the dry-run
 preview and `a` applies after a confirm.
 
-Applying is idempotent and reversible:
+Use `c` to resume or `H` to heal a matching checkpoint. See
+[workflow recovery](workflow-recovery.md) for dependencies, verification
+levels, permissions and limitations.
+
+Each operation has its own rollback behavior.
 
 - **Packages** install through the toride-apps facade and are recorded in
   `data_dir/toride/apps-manifest.json`; re-apply reports "already present".
@@ -95,6 +99,8 @@ name = "my-app"
 method = "direct"
 url = "https://example.com/dist/my-app-linux-amd64.tar.gz"
 sha256 = "3b5d2f…"          # exactly 64 hex chars; verified before install
+binary = "my-app"          # executable basename inside .tar.gz or .tar.xz
+aliases = ["myapp"]        # optional Unix links beside binary, never overwrite
 
 [[firewall]]
 action = "allow"            # allow | deny | limit | reject
@@ -159,3 +165,36 @@ you.
 
 See `docs/examples/web-base.toml` and
 `docs/examples/cloudflare-ssh-lockdown.toml` in the repository.
+
+
+### Direct executable aliases
+
+Use `binary` for a tarball. For a standalone executable it overrides the
+URL filename. Aliases require an explicit binary. Toride records only
+links it creates. Uninstall removes each recorded link if its target
+still matches. An occupied name leaves the installed binary intact and
+reports the conflict. Resolve the conflict and repeat the installation.
+
+On macOS, `toride install --from package.toml` accepts a template with
+exactly one package and no other steps. See the [Apple Silicon Herdr Core
+recipe](../crates/toride/src/herdr-core.toml). Use the [Intel recipe](../crates/toride/src/herdr-intel.toml) on Intel Macs.
+Prefer `toride install herdr-core` to select the host build automatically.
+
+### Signed macOS application bundles
+
+For an HTTPS tar.gz release containing a top-level application directory,
+add the following field to a direct package with a pinned SHA-256 and
+explicit `binary`.
+
+```toml
+mac_bundle = { name = "Herdr Core.app", identifier = "dev.herdr.core", team = "2W9652Q7QR" }
+```
+
+The binary must be under `Contents/MacOS`. Toride verifies the bundle
+signature and required identity before publishing under
+`~/Applications/Toride`. Archives with links inside the bundle, more than
+50,000 entries or over 1 GiB of selected files are rejected. Uninstall
+checks that the signature and executable link still match. An existing
+flat install migrates only when its Toride record and executable match
+the pinned release. CLI PATH setup is optional via `--no-path`.
+The TUI requires existing managers. The macOS CLI supports explicit bootstrap.

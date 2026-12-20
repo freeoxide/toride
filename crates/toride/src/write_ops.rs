@@ -13,8 +13,7 @@ use crate::setup_bundles::InstallAction;
 use crate::ui::helpers::abbreviate_home;
 use crate::user_templates::{
     ExecDeps, ExecPaths, RollbackOptions, TemplateError, UserTemplate,
-    apply_managed_firewall_rules, apply_setup_row, apply_template, rollback_template,
-    uses_cloudflare,
+    apply_managed_firewall_rules, apply_setup_row, rollback_template, uses_cloudflare,
 };
 
 /// One system mutation requested by a TUI section.
@@ -31,7 +30,9 @@ pub enum WriteOp {
     /// Apply a validated user template end to end.
     TemplateApply {
         /// The parsed template.
-        template: UserTemplate,
+        template: Box<UserTemplate>,
+        /// Fresh apply, checkpoint resume or authorized repair.
+        mode: crate::user_templates::workflow::Mode,
     },
     /// Roll a previously applied template back (rules + services, plus the
     /// recorded packages when `uninstall_packages` is set — a destructive
@@ -102,7 +103,7 @@ impl WriteOp {
     fn needs_live_ranges(&self) -> bool {
         match self {
             Self::CloudflareSsh { .. } | Self::CloudflareProxy { .. } => true,
-            Self::TemplateApply { template } => uses_cloudflare(template),
+            Self::TemplateApply { template, .. } => uses_cloudflare(template),
             _ => false,
         }
     }
@@ -112,7 +113,7 @@ impl WriteOp {
     pub fn tag(&self) -> String {
         match self {
             Self::SetupRow { row_id, .. } => row_id.clone(),
-            Self::TemplateApply { template } => format!("template:{}", template.id),
+            Self::TemplateApply { template, .. } => format!("template:{}", template.id),
             Self::TemplateRollback { template_id, .. } => {
                 format!("template-rollback:{template_id}")
             }
@@ -173,9 +174,11 @@ fn execute_blocking(op: WriteOp, ranges: &CloudflareRanges) -> Result<WriteOutco
                 &outcome.hints_skipped,
             )
         }
-        WriteOp::TemplateApply { template } => {
-            let outcome = apply_template(&template, ranges, &deps, &paths)
-                .map_err(write_error(&tag, &template.id))?;
+        WriteOp::TemplateApply { template, mode } => {
+            let outcome = crate::user_templates::exec::recovery::run_template(
+                &template, ranges, &deps, &paths, mode,
+            )
+            .map_err(write_error(&tag, &template.id))?;
             summarize_template_apply(&template.id, &outcome)
         }
         WriteOp::TemplateRollback {
@@ -408,12 +411,16 @@ fn summarize_template_apply(
         outcome.files_written.len(),
         outcome.service_actions.len()
     );
+    if !outcome.blocked.is_empty() {
+        summary.push_str(", blocked: ");
+        summary.push_str(&outcome.blocked.join(", "));
+    }
     if let Some(first) = outcome.packages_failed.first() {
         summary = format!("package FAILED: {first} ({summary})");
     }
     WriteOutcome {
         summary,
-        ok: outcome.packages_failed.is_empty(),
+        ok: outcome.packages_failed.is_empty() && outcome.blocked.is_empty(),
     }
 }
 

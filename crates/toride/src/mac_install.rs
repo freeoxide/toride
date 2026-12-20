@@ -1,7 +1,10 @@
-//! macOS cask installation. macOS owns all credential prompts.
+//! macOS package installation. macOS owns all credential prompts.
+mod provision;
 use color_eyre::eyre::{Result, ensure, eyre};
 use std::{env, path::Path, process::Command};
-use toride::user_templates::{TemplatePackage, package_app};
+use toride::user_templates::{
+    TemplatePackage, ensure_aliases, managed_package, package_app, parse_template,
+};
 use toride_apps::{AppInstallOptions, Apps, AppsBlocking, EnsureAppOutcome, InstallMethod, Target};
 
 const PKG: &str = "https://github.com/Homebrew/brew/releases/download/7.0.21/Homebrew.pkg";
@@ -186,18 +189,110 @@ fn selects_only_latest_apple_tools() {
     assert_eq!(latest_tools("* Label: Safari"), None);
 }
 
-pub(super) fn run() -> Result<()> {
-    let usage = "Usage: toride install --cask TOKEN [--bootstrap]";
-    let args: Vec<_> = env::args().skip(2).collect();
+const USAGE: &str = "Usage: toride install [--via brew|cask|mise|cargo|npm|bun|pnpm|pipx|uv|direct] NAME [--bootstrap] [--no-path]
+       toride install --from PACKAGE.toml [--bootstrap] [--no-path]
+       toride install --cask TOKEN [--bootstrap]";
+
+fn from_template(path: &Path, text: &str) -> Result<TemplatePackage> {
+    let mut template = parse_template(path, text)?;
     ensure!(
-        matches!(args.len(), 2 | 3)
-            && args[0] == "--cask"
-            && valid_token(&args[1])
-            && (args.len() == 2 || args[2] == "--bootstrap"),
-        "{usage}"
+        template.packages.len() == 1
+            && template.workflow.steps.iter().all(|s| s.health.is_none())
+            && template.files.is_empty()
+            && template.services.is_empty()
+            && template.rules.is_empty()
+            && template.presets.is_empty()
+            && template.manual.is_empty()
+            && template.sshd.is_empty(),
+        "expected a package-only template with one package, use toride apply for health checks"
     );
-    let token = &args[1];
-    if args.len() == 3 {
+    Ok(template.packages.remove(0))
+}
+
+fn resolve_with_options(args: &[String], bootstrap: bool) -> Result<TemplatePackage> {
+    // Only the dedicated package directory participates in name lookup.
+    // A general template may contain privileged or unrelated steps.
+    if let [token] = args
+        && valid_token(token)
+        && let Some(root) = toride_fs::xdg::config_dir()
+    {
+        let file = root.join("toride/packages").join(format!("{token}.toml"));
+        if file.try_exists()? {
+            eprintln!("Using package definition {}", file.display());
+            return from_template(&file, &std::fs::read_to_string(&file)?);
+        }
+    }
+    let (method, token) = match args {
+        [flag, path] if flag == "--from" => {
+            return from_template(Path::new(path), &std::fs::read_to_string(path)?);
+        }
+        [flag, token] if flag == "--cask" => ("cask", token),
+        [flag, method, token] if flag == "--via" => (method.as_str(), token),
+        [token] => (
+            match token.as_str() {
+                "google-chrome" | "slack" | "visual-studio-code" => "cask",
+                "herdr-core" => "direct",
+                "node" | "python" | "go" => "mise",
+                name if name.starts_with("node@")
+                    || name.starts_with("python@")
+                    || name.starts_with("go@") =>
+                {
+                    "mise"
+                }
+                _ => provision::discover(token, bootstrap)?,
+            },
+            token,
+        ),
+        _ => return Err(eyre!("{USAGE}")),
+    };
+    if method == "direct" {
+        ensure!(
+            token == "herdr-core",
+            "unknown direct package, use --from PACKAGE.toml"
+        );
+        #[cfg(target_arch = "x86_64")]
+        return from_template(
+            Path::new("herdr-intel.toml"),
+            include_str!("herdr-intel.toml"),
+        );
+        #[cfg(not(target_arch = "x86_64"))]
+        return from_template(
+            Path::new("herdr-core.toml"),
+            include_str!("herdr-core.toml"),
+        );
+    }
+    ensure!(
+        matches!(
+            method,
+            "brew" | "cask" | "mise" | "cargo" | "npm" | "bun" | "pnpm" | "pipx" | "uv"
+        ),
+        "{USAGE}"
+    );
+    ensure!(!token.starts_with('-') && !token.is_empty(), "{USAGE}");
+    if matches!(method, "brew" | "cask") {
+        ensure!(valid_token(token), "{USAGE}");
+        return Ok(managed_package(method, token, None)?);
+    }
+    let (name, version) = match token.rsplit_once('@') {
+        Some((name, version)) if !name.is_empty() => {
+            ensure!(!version.is_empty(), "missing version");
+            (name, Some(version.to_owned()))
+        }
+        _ => (token.as_str(), None),
+    };
+    Ok(managed_package(method, name, version)?)
+}
+
+pub(super) fn prepare_template(method: &InstallMethod) -> Result<()> {
+    if matches!(method, InstallMethod::Homebrew { .. }) {
+        prepare_brew(true)
+    } else {
+        provision::prepare(method, true, true)
+    }
+}
+
+fn prepare_brew(allow_bootstrap: bool) -> Result<()> {
+    if allow_bootstrap {
         bootstrap()?;
     }
     let binary = brew().ok_or_else(|| eyre!("Missing Homebrew. Retry with --bootstrap"))?;
@@ -217,38 +312,98 @@ pub(super) fn run() -> Result<()> {
             "brew is not executable"
         );
         return Err(Command::new(env::current_exe()?)
-            .args(["install", "--cask", token])
+            .args(env::args_os().skip(1))
             .env("PATH", env::join_paths(paths)?)
+            .env("TORIDE_ADDED_BREW_PATH", "1")
             .exec()
             .into());
     }
-    let app = package_app(
-        &TemplatePackage {
-            name: token.clone(),
-            method: InstallMethod::Homebrew {
-                token: token.clone(),
-                cask: true,
-            },
-        },
-        &Target::host(),
-    );
+    Ok(())
+}
+
+pub(super) fn run() -> Result<()> {
+    let mut args: Vec<_> = env::args().skip(2).collect();
+    if args == ["--help"] {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let mut allow_bootstrap = false;
+    let mut manage_path = true;
+    while let Some(arg) = args.last() {
+        match arg.as_str() {
+            "--bootstrap" if !allow_bootstrap => allow_bootstrap = true,
+            "--no-path" if manage_path => manage_path = false,
+            _ => break,
+        }
+        args.pop();
+    }
+    let package = resolve_with_options(&args, allow_bootstrap)?;
+    let token = &package.name;
+    let app = package_app(&package, &Target::host());
+    let plan =
+        toride_apps::plan_install(&app, &Target::host(), &toride_apps::InstallOptions::new())?;
+    eprintln!("{}", plan.summary());
+    if let Some(bundle) = &package.mac_bundle {
+        eprintln!(
+            "Verifying {} against {} (team {})",
+            bundle.name, bundle.identifier, bundle.team
+        );
+    }
+    let brew_kind = match package.method {
+        InstallMethod::Homebrew { cask, .. } => Some(if cask { "--cask" } else { "--formula" }),
+        _ => None,
+    };
+    if brew_kind.is_some() {
+        prepare_brew(allow_bootstrap)?;
+    } else {
+        provision::prepare(&package.method, allow_bootstrap, manage_path)?;
+    }
     let runner = toride_apps::CommandRunner::builder()
         .runner(std::sync::Arc::new(
             toride_runner::DuctRunner::builder()
-                .default_timeout(std::time::Duration::from_secs(1800))
+                .default_timeout(std::time::Duration::from_mins(30))
                 .build(),
         ))
         .build();
     // First launch can print Ruby download progress. Complete it on a command
     // that succeeds with an empty inventory before probing individual tokens.
-    runner.run_checked_sync(toride_apps::command(
-        "brew",
-        ["list", "--cask", "--versions"],
-    ))?;
+    if let Some(kind) = brew_kind {
+        runner.run_checked_sync(toride_apps::command("brew", ["list", kind, "--versions"]))?;
+    }
     let mut apps = AppsBlocking::new(Apps::builder().runner(runner).detect_backends()?.build()?);
-    eprintln!("Installing {token} through Toride's Homebrew backend");
-    match apps.ensure_installed(&app, AppInstallOptions::new())? {
-        EnsureAppOutcome::Installed { .. } => println!("Installed {token}"),
+
+    if let Some((_, record)) = apps.records().into_iter().find(|(id, _)| **id == app.id) {
+        ensure!(
+            record.backend == plan.backend,
+            "{token} is already tracked via {}",
+            record.backend
+        );
+        if let toride_apps::NativeIds::Homebrew { cask, .. } = record.ids {
+            ensure!(
+                Some(if cask { "--cask" } else { "--formula" }) == brew_kind,
+                "existing Homebrew record has a different package kind"
+            );
+        }
+    }
+    let version = toride::user_templates::exec::package_version(&package.method);
+    let result = if let Some(bundle) = &package.mac_bundle {
+        apps.ensure_mac_bundle(&app, bundle)?
+    } else {
+        apps.ensure_installed(&app, AppInstallOptions::new().version(version))?
+    };
+    ensure_aliases(&package, &mut apps)
+        .map_err(|e| eyre!("{token} installed but alias setup failed: {e}"))?;
+    if manage_path {
+        provision::persist(&package.method)
+            .map_err(|error| eyre!("{token} installed, PATH setup failed: {error}"))?;
+    }
+    match result {
+        EnsureAppOutcome::Installed { warning, .. } => {
+            if let Some(warning) = warning {
+                eprintln!("Warning: {warning}");
+            }
+            println!("Installed {token}");
+        }
         EnsureAppOutcome::AlreadyPresent(_) => println!("{token} already present"),
     }
     Ok(())
@@ -260,4 +415,24 @@ fn cask_tokens_exclude_options_and_paths() {
     for bad in ["", "--force", "../foo", "x;y", "a b"] {
         assert!(!valid_token(bad));
     }
+}
+
+#[test]
+fn resolves_managers_and_pins() {
+    let resolve = |args: &[String]| resolve_with_options(args, false);
+    for method in [
+        "brew", "cask", "mise", "npm", "bun", "pnpm", "cargo", "pipx", "uv",
+    ] {
+        let package = resolve(&["--via".into(), method.into(), "demo".into()]).unwrap();
+        assert_eq!(package, managed_package(method, "demo", None).unwrap());
+    }
+    assert_eq!(
+        resolve(&["node@24".into()]).unwrap(),
+        managed_package("mise", "node", Some("24".into())).unwrap()
+    );
+    assert_eq!(
+        resolve(&["--via".into(), "npm".into(), "@scope/pkg@1.2.3".into()]).unwrap(),
+        managed_package("npm", "@scope/pkg", Some("1.2.3".into())).unwrap()
+    );
+    assert!(resolve(&["--via".into(), "direct".into(), "unknown".into()]).is_err());
 }

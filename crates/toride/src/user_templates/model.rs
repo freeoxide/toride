@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use ipnet::IpNet;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use toride_apps::{DistroFamily, InstallMethod, Target};
 use toride_registry::{App, Artifact, ArtifactKind, Checksum, ChecksumAlgo, Platform};
 use ufw_kit::cloudflare::{CF_PROXY_COMMENT_PREFIX, CF_SSH_COMMENT_PREFIX, CloudflareRanges};
@@ -86,6 +87,8 @@ fn invalid(id: &str, detail: impl Into<String>) -> TemplateError {
 /// A validated user template, ready to preview or apply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserTemplate {
+    /// Execution policy and dependency order bound to this template revision.
+    pub workflow: super::workflow::Workflow,
     /// Slug from the `id` key; namespaces the template's firewall comments.
     pub id: String,
     /// Display name.
@@ -122,6 +125,12 @@ pub struct TemplatePackage {
     pub name: String,
     /// Backend-native method, version pin included when declared.
     pub method: InstallMethod,
+    /// Executable to select from a direct archive.
+    pub binary: Option<String>,
+    /// Relative command links beside the installed executable.
+    pub aliases: Vec<String>,
+    /// Signed macOS application to preserve during a direct install.
+    pub mac_bundle: Option<toride_apps::manifest::MacBundle>,
 }
 
 /// One `[[firewall]]` step before `$cloudflare` expansion.
@@ -196,6 +205,8 @@ pub struct TemplateService {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawTemplate {
+    #[serde(default)]
+    workflow: super::workflow::Policy,
     template: String,
     id: String,
     name: String,
@@ -224,6 +235,10 @@ struct RawTemplate {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPackage {
+    health: Option<super::workflow::Health>,
+    step: Option<String>,
+    #[serde(default)]
+    depends_on: Vec<String>,
     name: String,
     method: String,
     #[serde(default)]
@@ -232,6 +247,10 @@ struct RawPackage {
     url: Option<String>,
     #[serde(default)]
     sha256: Option<String>,
+    binary: Option<String>,
+    #[serde(default)]
+    aliases: Vec<String>,
+    mac_bundle: Option<toride_apps::manifest::MacBundle>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -268,6 +287,9 @@ struct RawSshd {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawFile {
+    step: Option<String>,
+    #[serde(default)]
+    depends_on: Vec<String>,
     path: String,
     content: String,
 }
@@ -275,6 +297,9 @@ struct RawFile {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawService {
+    step: Option<String>,
+    #[serde(default)]
+    depends_on: Vec<String>,
     name: String,
     #[serde(default)]
     contents: Option<String>,
@@ -298,7 +323,10 @@ pub fn parse_template(path: &std::path::Path, text: &str) -> Result<UserTemplate
         path: path.display().to_string(),
         detail: e.to_string(),
     })?;
-    validate(raw)
+
+    let mut template = validate(raw)?;
+    template.workflow.revision = format!("{:x}", Sha256::digest(text.as_bytes()));
+    Ok(template)
 }
 
 fn validate(raw: RawTemplate) -> Result<UserTemplate, TemplateError> {
@@ -341,6 +369,9 @@ fn validate(raw: RawTemplate) -> Result<UserTemplate, TemplateError> {
         .map(|pkg| {
             parse_package_method(pkg, &id).map(|method| TemplatePackage {
                 name: pkg.name.clone(),
+                binary: pkg.binary.clone(),
+                aliases: pkg.aliases.clone(),
+                mac_bundle: pkg.mac_bundle.clone(),
                 method,
             })
         })
@@ -359,7 +390,9 @@ fn validate(raw: RawTemplate) -> Result<UserTemplate, TemplateError> {
     let admin = parse_admin_cidrs(&raw.admin_cidrs, &id)?;
     validate_cf_ssh_escape(&raw.presets, &admin, raw.ssh_via_cloudflare, &id)?;
 
+    let workflow = compile_workflow(&raw)?;
     Ok(UserTemplate {
+        workflow,
         id,
         name: raw.name,
         description: raw.description,
@@ -380,6 +413,50 @@ fn validate(raw: RawTemplate) -> Result<UserTemplate, TemplateError> {
         admin,
         ssh_via_cloudflare: raw.ssh_via_cloudflare,
     })
+}
+
+fn compile_workflow(raw: &RawTemplate) -> Result<super::workflow::Workflow, TemplateError> {
+    use super::workflow::{Kind, Step, Workflow};
+    let mut steps = Vec::new();
+    for (i, pkg) in raw.packages.iter().enumerate() {
+        steps.push(Step {
+            key: pkg.step.clone().unwrap_or_else(|| pkg.name.clone()),
+            kind: Kind::Package(i),
+            needs: pkg.depends_on.clone(),
+            health: pkg.health.clone(),
+        });
+    }
+    if !raw.firewall.is_empty() || !raw.presets.is_empty() || !raw.sshd.is_empty() {
+        steps.push(Step {
+            key: "system-policy".into(),
+            kind: Kind::System,
+            needs: vec![],
+            health: None,
+        });
+    }
+    for (i, file) in raw.files.iter().enumerate() {
+        steps.push(Step {
+            key: file
+                .step
+                .clone()
+                .unwrap_or_else(|| format!("file-{}", i + 1)),
+            kind: Kind::File(i),
+            needs: file.depends_on.clone(),
+            health: None,
+        });
+    }
+    for (i, service) in raw.services.iter().enumerate() {
+        steps.push(Step {
+            key: service
+                .step
+                .clone()
+                .unwrap_or_else(|| format!("service-{}", i + 1)),
+            kind: Kind::Service(i),
+            needs: service.depends_on.clone(),
+            health: None,
+        });
+    }
+    Workflow::compile(raw.workflow.clone(), &steps).map_err(|e| invalid(&raw.id, e))
 }
 
 fn validate_services(
@@ -492,6 +569,61 @@ fn valid_slug(id: &str) -> bool {
         && !id.contains("--")
 }
 
+/// Construct a manager request using the same validation as a template.
+///
+/// # Errors
+/// Returns an error for unsupported methods, versions or package names.
+pub fn managed_package(
+    method: &str,
+    name: &str,
+    version: Option<String>,
+) -> Result<TemplatePackage, TemplateError> {
+    let raw = RawPackage {
+        health: None,
+        step: None,
+        depends_on: Vec::new(),
+        name: name.into(),
+        method: method.into(),
+        version,
+        url: None,
+        sha256: None,
+        binary: None,
+        aliases: Vec::new(),
+        mac_bundle: None,
+    };
+    Ok(TemplatePackage {
+        method: parse_package_method(&raw, "install")?,
+        name: raw.name,
+        binary: None,
+        aliases: Vec::new(),
+        mac_bundle: None,
+    })
+}
+
+fn validate_commands(pkg: &RawPackage, id: &str) -> Result<(), TemplateError> {
+    if pkg.binary.is_some() || !pkg.aliases.is_empty() || pkg.mac_bundle.is_some() {
+        let valid = |name: &str| {
+            name.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c))
+        };
+        if pkg.method != "direct"
+            || !pkg.binary.as_deref().is_some_and(valid)
+            || pkg
+                .aliases
+                .iter()
+                .any(|a| !valid(a) || Some(a) == pkg.binary.as_ref())
+        {
+            return Err(invalid(
+                id,
+                "binary and aliases require direct installation with distinct, safe executable names",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn parse_package_method(pkg: &RawPackage, id: &str) -> Result<InstallMethod, TemplateError> {
     if pkg.name.trim().is_empty() || pkg.name.contains(char::is_whitespace) {
         return Err(invalid(
@@ -499,6 +631,7 @@ fn parse_package_method(pkg: &RawPackage, id: &str) -> Result<InstallMethod, Tem
             format!("package name {:?} must be a single token", pkg.name),
         ));
     }
+    validate_commands(pkg, id)?;
     let version_rejected = || {
         invalid(
             id,
@@ -655,6 +788,7 @@ pub fn package_app(package: &TemplatePackage, target: &Target) -> App {
     let InstallMethod::Direct { url, checksum, .. } = &package.method else {
         return app;
     };
+    app.binaries.extend(package.binary.iter().cloned());
     app.install = InstallMethod::Direct {
         url: url.clone(),
         checksum: checksum.clone(),

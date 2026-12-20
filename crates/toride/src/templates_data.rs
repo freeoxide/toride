@@ -61,6 +61,10 @@ use crate::user_templates::{
 /// parse result and (for valid templates) the embedded-ranges preview.
 #[derive(Debug)]
 pub struct UserTemplateEntry {
+    /// Local preflight failures captured by the background collector.
+    pub blockers: Vec<String>,
+    /// Matching checkpoint status, if the template was previously applied.
+    pub progress: Option<crate::user_templates::workflow::Journal>,
     /// The `.toml` file the template came from.
     pub path: String,
     /// The parsed template, or why parsing failed.
@@ -306,7 +310,13 @@ async fn collect_real_templates(
                 .as_ref()
                 .ok()
                 .and_then(|t| preview(t, &ranges, &crate::user_templates::plan_target()).ok());
+            let (blockers, progress) = loaded
+                .template
+                .as_ref()
+                .map_or_else(|_| (vec![], None), readiness);
             UserTemplateEntry {
+                blockers,
+                progress,
                 path: loaded.path.display().to_string(),
                 result: loaded.template,
                 preview,
@@ -340,6 +350,29 @@ async fn collect_real_templates(
             )
         }
     }
+}
+
+fn readiness(
+    t: &UserTemplate,
+) -> (
+    Vec<String>,
+    Option<crate::user_templates::workflow::Journal>,
+) {
+    use crate::user_templates::{ExecPaths, exec::recovery};
+    let mut problems = recovery::blockers(t);
+    let Some(paths) = ExecPaths::system() else {
+        problems.push("no writable state directory".to_owned());
+        return (problems, None);
+    };
+    let progress = match recovery::checkpoint(t, &paths) {
+        Ok(Some(state)) if state.journal.revision == t.workflow.revision => Some(state.journal),
+        Err(e) => {
+            problems.push(e.to_string());
+            None
+        }
+        _ => None,
+    };
+    (problems, progress)
 }
 
 /// Empty bundle used when the collection task panicked (`spawn_blocking`
