@@ -1,4 +1,4 @@
-use super::{AdminPrompt, InstallMethod, brew, checked, valid_token};
+use super::{AdminPrompt, InstallMethod, brew, checked, valid_brew_token};
 use color_eyre::eyre::{Result, ensure, eyre};
 use std::{
     env, fs,
@@ -10,7 +10,7 @@ use std::{
 
 pub(super) fn discover(token: &str, bootstrap: bool, auth: AdminPrompt) -> Result<&'static str> {
     ensure!(
-        valid_token(token),
+        valid_brew_token(token),
         "invalid package name, use --via for a manager-specific name"
     );
     super::prepare_brew(bootstrap, auth)?;
