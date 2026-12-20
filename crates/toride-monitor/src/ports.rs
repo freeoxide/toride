@@ -550,15 +550,11 @@ fn lookup_process_name(pid: u32) -> Option<String> {
 fn lookup_process_name_macos(pid: u32) -> Option<String> {
     use std::ffi::CStr;
     let mut buf: [std::os::raw::c_char; 256] = [0; 256];
+    let pid = i32::try_from(pid).ok()?;
+    let buf_len = u32::try_from(std::mem::size_of_val(&buf)).ok()?;
     // Safety: proc_name is a well-documented libc call. We provide a valid
     // PID and a buffer with known size.
-    let len = unsafe {
-        libc::proc_name(
-            pid as i32,
-            buf.as_mut_ptr() as *mut _,
-            std::mem::size_of_val(&buf) as u32,
-        )
-    };
+    let len = unsafe { libc::proc_name(pid, buf.as_mut_ptr().cast(), buf_len) };
     if len <= 0 {
         return None;
     }

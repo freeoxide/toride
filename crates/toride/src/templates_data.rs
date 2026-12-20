@@ -63,6 +63,8 @@ use crate::user_templates::{
 pub struct UserTemplateEntry {
     /// Local preflight failures captured by the background collector.
     pub blockers: Vec<String>,
+    /// Non-blocking permission notice when privileged steps need sudo.
+    pub permission_note: Option<String>,
     /// Matching checkpoint status, if the template was previously applied.
     pub progress: Option<crate::user_templates::workflow::Journal>,
     /// The `.toml` file the template came from.
@@ -72,6 +74,8 @@ pub struct UserTemplateEntry {
     /// The apply preview rendered against the embedded Cloudflare snapshot;
     /// `None` for invalid templates or when previewing failed.
     pub preview: Option<TemplatePreview>,
+    /// Error returned by `preview()` when previewing a valid template failed.
+    pub preview_error: Option<String>,
     /// Whether applying this template needs live Cloudflare ranges at
     /// apply time (the preview may show the embedded fallback).
     pub needs_live_ranges: bool,
@@ -114,20 +118,24 @@ pub struct TemplatesDataBundle {
 /// readiness findings so the `which` sweep is not re-run on every 2s refresh
 /// tick.
 pub struct TemplatesCollector {
-    /// Carries the bundle AND whether the cached findings were reused for this
-    /// poll. The freshness timestamp must only be advanced when the sweep was
-    /// actually re-run (`used_cache == false`); otherwise every cache-hit poll
-    /// would reset the TTL clock with the SAME (already-cached) findings and
-    /// the cache would never expire for the lifetime of the app.
-    rx: Option<oneshot::Receiver<(TemplatesDataBundle, bool)>>,
+    /// Carries the bundle, whether cached findings were reused, and any freshly
+    /// probed `sudo -n -v` result (`None` when reused or unnecessary).
+    rx: Option<oneshot::Receiver<(TemplatesDataBundle, bool, Option<bool>)>>,
     /// Cached readiness findings from the last sweep.
     cached_findings: Option<Vec<FindingEntry>>,
     /// When the findings cache was last refreshed.
     findings_fresh_at: Option<std::time::Instant>,
+    /// Cached `sudo -n -v` availability from the last probe.
+    cached_sudo: Option<bool>,
+    /// When `cached_sudo` was last probed.
+    sudo_fresh_at: Option<std::time::Instant>,
 }
 
 /// How long to keep cached findings before re-running the `which` sweep.
 const FINDINGS_TTL: Duration = Duration::from_secs(60);
+
+/// How long to reuse a cached `sudo -n -v` probe across 2s refresh ticks.
+const SUDO_CACHE_TTL: Duration = Duration::from_secs(30);
 
 impl TemplatesCollector {
     /// Create a new collector with no pending collection.
@@ -137,6 +145,8 @@ impl TemplatesCollector {
             rx: None,
             cached_findings: None,
             findings_fresh_at: None,
+            cached_sudo: None,
+            sudo_fresh_at: None,
         }
     }
 
@@ -161,14 +171,18 @@ impl TemplatesCollector {
                 .findings_fresh_at
                 .is_some_and(|t| t.elapsed() < FINDINGS_TTL);
         let cached_findings = self.cached_findings.clone();
+        let cached_sudo = self
+            .cached_sudo
+            .filter(|_| self.sudo_fresh_at.is_some_and(|t| t.elapsed() < SUDO_CACHE_TTL));
         self.rx = Some(rx);
         tokio::spawn(async move {
             #[allow(
                 clippy::similar_names,
                 reason = "use_cache (input) vs used_cache (output) are distinct domain flags"
             )]
-            let (bundle, used_cache) = collect_real_templates(use_cache, cached_findings).await;
-            let _ = tx.send((bundle, used_cache));
+            let (bundle, used_cache, probed_sudo) =
+                collect_real_templates(use_cache, cached_findings, cached_sudo).await;
+            let _ = tx.send((bundle, used_cache, probed_sudo));
         });
     }
 
@@ -184,25 +198,31 @@ impl TemplatesCollector {
         match &mut self.rx {
             Some(rx) => {
                 let result = rx.await.ok();
-                if let Some((ref bundle, used_cache)) = result
+                if let Some((ref bundle, used_cache, probed_sudo)) = result
                     && bundle.available
                 {
                     self.cached_findings = Some(bundle.findings.clone());
                     if !used_cache {
                         self.findings_fresh_at = Some(std::time::Instant::now());
                     }
+                    if let Some(sudo_ok) = probed_sudo {
+                        self.cached_sudo = Some(sudo_ok);
+                        self.sudo_fresh_at = Some(std::time::Instant::now());
+                    }
                 }
                 self.rx = None;
-                result.map(|(bundle, _)| bundle)
+                result.map(|(bundle, _, _)| bundle)
             }
             None => None,
         }
     }
 
-    /// Invalidate the findings cache so the next collection re-runs the sweep.
+    /// Invalidate the findings and sudo caches so the next collection re-runs them.
     pub fn invalidate_findings_cache(&mut self) {
         self.cached_findings = None;
         self.findings_fresh_at = None;
+        self.cached_sudo = None;
+        self.sudo_fresh_at = None;
     }
 }
 
@@ -240,7 +260,8 @@ impl Default for TemplatesCollector {
 async fn collect_real_templates(
     use_cache: bool,
     cached_findings: Option<Vec<FindingEntry>>,
-) -> (TemplatesDataBundle, bool) {
+    cached_sudo: Option<bool>,
+) -> (TemplatesDataBundle, bool, Option<bool>) {
     // The catalogue definitions are pure static data (a `const` slice): no
     // backend, no I/O: so total_count is known without any probe.
     let defs = templates_convert::catalogue();
@@ -299,27 +320,33 @@ async fn collect_real_templates(
         // (no network in the collector; live ranges are fetched at apply
         // time, and the preview carries a staleness warning for those).
         let ranges = ufw_kit::cloudflare::embedded_fallback();
+        let mut probed_sudo: Option<bool> = None;
+        let mut sudo_ok = cached_sudo;
         let user_templates = load_user_templates(
             &templates_dir().unwrap_or_else(|| std::path::PathBuf::from("/nonexistent")),
         )
         .into_iter()
         .map(|loaded: LoadedTemplate| {
             let needs_live_ranges = loaded.template.as_ref().is_ok_and(uses_cloudflare);
-            let preview = loaded
+            let (preview, preview_error) = match loaded.template.as_ref() {
+                Ok(t) => match preview(t, &ranges, &crate::user_templates::plan_target()) {
+                    Ok(p) => (Some(p), None),
+                    Err(e) => (None, Some(e.to_string())),
+                },
+                Err(_) => (None, None),
+            };
+            let (blockers, permission_note, progress) = loaded
                 .template
                 .as_ref()
-                .ok()
-                .and_then(|t| preview(t, &ranges, &crate::user_templates::plan_target()).ok());
-            let (blockers, progress) = loaded
-                .template
-                .as_ref()
-                .map_or_else(|_| (vec![], None), readiness);
+                .map_or_else(|_| (vec![], None, None), |t| readiness(t, &mut sudo_ok, &mut probed_sudo));
             UserTemplateEntry {
                 blockers,
+                permission_note,
                 progress,
                 path: loaded.path.display().to_string(),
                 result: loaded.template,
                 preview,
+                preview_error,
                 needs_live_ranges,
             }
         })
@@ -336,17 +363,19 @@ async fn collect_real_templates(
                 user_templates,
             },
             used_cache,
+            probed_sudo,
         )
     })
     .await;
 
     match result {
-        Ok((bundle, used_cache)) => (bundle, used_cache),
+        Ok((bundle, used_cache, probed_sudo)) => (bundle, used_cache, probed_sudo),
         Err(e) => {
             tracing::warn!("templates data collection panicked: {e}");
             (
                 empty_bundle_with_reason(format!("templates data collection panicked: {e}")),
                 false,
+                None,
             )
         }
     }
@@ -354,15 +383,28 @@ async fn collect_real_templates(
 
 fn readiness(
     t: &UserTemplate,
+    sudo_ok: &mut Option<bool>,
+    probed_sudo: &mut Option<bool>,
 ) -> (
     Vec<String>,
+    Option<String>,
     Option<crate::user_templates::workflow::Journal>,
 ) {
     use crate::user_templates::{ExecPaths, exec::recovery};
     let mut problems = recovery::blockers(t);
+    let permission_note = if recovery::needs_privileges(t) {
+        let ok = *sudo_ok.get_or_insert_with(|| {
+            let result = recovery::sudo_available();
+            *probed_sudo = Some(result);
+            result
+        });
+        (!ok).then(|| recovery::SUDO_BLOCKER_MSG.to_owned())
+    } else {
+        None
+    };
     let Some(paths) = ExecPaths::system() else {
         problems.push("no writable state directory".to_owned());
-        return (problems, None);
+        return (problems, permission_note, None);
     };
     let progress = match recovery::checkpoint(t, &paths) {
         Ok(Some(state)) if state.journal.revision == t.workflow.revision => Some(state.journal),
@@ -372,7 +414,7 @@ fn readiness(
         }
         _ => None,
     };
-    (problems, progress)
+    (problems, permission_note, progress)
 }
 
 /// Empty bundle used when the collection task panicked (`spawn_blocking`
@@ -519,7 +561,7 @@ mod tests {
         let mut collector = TemplatesCollector::new();
         collector.rx = Some(rx);
         let bundle = empty_bundle_with_reason("templates data collection panicked: boom".into());
-        tx.send((bundle, false)).unwrap();
+        tx.send((bundle, false, None)).unwrap();
 
         let polled = collector
             .poll()

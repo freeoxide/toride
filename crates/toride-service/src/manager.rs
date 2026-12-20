@@ -99,15 +99,19 @@ fn classify_is_active(output: &toride_runner::CommandOutput) -> ServiceStatus {
 /// Whether a unit file's `[Service]` section declares `Type=oneshot`.
 fn is_oneshot_unit(contents: &str) -> bool {
     let mut in_service = false;
+    let mut is_oneshot = false;
     for line in contents.lines() {
         let line = line.trim();
         if line.starts_with('[') {
             in_service = line.eq_ignore_ascii_case("[service]");
-        } else if in_service && let Some(value) = line.strip_prefix("Type=") {
-            return value.trim() == "oneshot";
+        } else if in_service
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim() == "Type"
+        {
+            is_oneshot = value.trim() == "oneshot";
         }
     }
-    false
+    is_oneshot
 }
 
 // ---------------------------------------------------------------------------
@@ -536,29 +540,36 @@ impl ServiceManager {
 
     fn backup_unit(&self, name: &str) -> Result<PathBuf> {
         let source = self.unit_path(name);
-        let dest = self
-            .units_root
-            .join(format!("{name}.bak.{}", unix_timestamp_nanos()));
         let file_type = fs::symlink_metadata(&source)
             .map_err(|e| Error::BackupFailed(format!("cannot stat {}: {e}", source.display())))?
             .file_type();
-        let copied = if file_type.is_symlink() {
-            backup_symlink(&source, &dest)
-        } else if file_type.is_file() {
-            fs::copy(&source, &dest).map(|_| ())
-        } else {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "unit path is neither a regular file nor a symlink",
-            ))
+        let mut stamp = unix_timestamp_nanos();
+        let dest = loop {
+            let candidate = self.units_root.join(format!("{name}.bak.{stamp}"));
+            let copied = if file_type.is_symlink() {
+                backup_symlink(&source, &candidate)
+            } else if file_type.is_file() {
+                backup_regular_file(&source, &candidate)
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "unit path is neither a regular file nor a symlink",
+                ))
+            };
+            match copied {
+                Ok(()) => break candidate,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    stamp = stamp.saturating_add(1);
+                }
+                Err(e) => {
+                    return Err(Error::BackupFailed(format!(
+                        "failed to back up {} to {}: {e}",
+                        source.display(),
+                        candidate.display()
+                    )));
+                }
+            }
         };
-        copied.map_err(|e| {
-            Error::BackupFailed(format!(
-                "failed to back up {} to {}: {e}",
-                source.display(),
-                dest.display()
-            ))
-        })?;
         tracing::info!(
             from = %source.display(),
             to = %dest.display(),
@@ -804,8 +815,31 @@ fn command_failed(subcommand: &str, service: &str, output: &toride_runner::Comma
 fn rollback_unit(unit_path: &Path, backup: Option<&Path>) -> Result<()> {
     match backup {
         Some(backup_path) => restore_unit_from_backup(backup_path, unit_path),
-        None => fs::remove_file(unit_path).map_err(Error::Io),
+        None => match fs::remove_file(unit_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Error::Io(e)),
+        },
     }
+}
+
+fn backup_regular_file(source: &Path, dest: &Path) -> std::io::Result<()> {
+    let mut backup_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)?;
+    let copy_result = (|| -> std::io::Result<()> {
+        let mut source_file = fs::File::open(source)?;
+        let perms = source_file.metadata()?.permissions();
+        std::io::copy(&mut source_file, &mut backup_file)?;
+        backup_file.set_permissions(perms)?;
+        Ok(())
+    })();
+    if let Err(e) = copy_result {
+        let _ = fs::remove_file(dest);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn restore_unit_from_backup(backup_path: &Path, unit_path: &Path) -> Result<()> {

@@ -697,6 +697,7 @@ fn apply_service_state(
     svc: &super::model::TemplateService,
     state: &mut TemplateApplyState,
     outcome: &mut ApplyOutcome,
+    paths: &ExecPaths,
 ) -> Result<(), TemplateError> {
     let name = svc.name.as_str();
     match svc.state {
@@ -704,6 +705,7 @@ fn apply_service_state(
             manager.enable(name).map_err(TemplateError::from)?;
             push_unique(&mut state.services_enabled, name.to_string());
             outcome.service_actions.push(format!("enabled {name}"));
+            persist_state(state, paths)?;
         }
         ServiceState::Disabled => {
             manager.disable(name).map_err(TemplateError::from)?;
@@ -713,6 +715,7 @@ fn apply_service_state(
             manager.start(name).map_err(TemplateError::from)?;
             push_unique(&mut state.services_started, name.to_string());
             outcome.service_actions.push(format!("started {name}"));
+            persist_state(state, paths)?;
         }
         ServiceState::Stopped => {
             manager.stop(name).map_err(TemplateError::from)?;

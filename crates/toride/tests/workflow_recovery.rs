@@ -250,3 +250,120 @@ fn killed_download_releases_lock_and_resumes_from_checkpoint() {
     );
     assert!(root.join("downstream").exists());
 }
+
+#[test]
+fn live_health_detects_damage_and_step_heal_repairs_selected_step() {
+    if toride::user_templates::process_is_root() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let good = b"#!/bin/sh\necho demo 1.2.3\n";
+    fixture(root, &release(good, vec![200, 200]), good);
+    let out = run(root, "apply");
+    assert!(out.status.success(), "{out:?}");
+
+    let bin = root.join(".local/bin/demo");
+    fs::write(&bin, b"#!/bin/sh\nexit 1\n").unwrap();
+
+    let live = Command::new(env!("CARGO_BIN_EXE_toride"))
+        .env_clear()
+        .env("HOME", root)
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("PATH", "/usr/bin:/bin")
+        .args(["health", root.join("work.toml").to_str().unwrap(), "--live"])
+        .output()
+        .unwrap();
+    assert!(!live.status.success(), "{live:?}");
+    let live_out = String::from_utf8_lossy(&live.stdout);
+    assert!(
+        live_out.contains("demo  live Unhealthy") && live_out.contains("damaged:"),
+        "{live:?}"
+    );
+
+    let bad_step = Command::new(env!("CARGO_BIN_EXE_toride"))
+        .env_clear()
+        .env("HOME", root)
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("PATH", "/usr/bin:/bin")
+        .args([
+            "heal",
+            root.join("work.toml").to_str().unwrap(),
+            "--yes",
+            "--step",
+            "does-not-exist",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_step.status.success(), "{bad_step:?}");
+    assert!(
+        String::from_utf8_lossy(&bad_step.stderr).contains("unknown step"),
+        "{bad_step:?}"
+    );
+
+    let healed = Command::new(env!("CARGO_BIN_EXE_toride"))
+        .env_clear()
+        .env("HOME", root)
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("PATH", "/usr/bin:/bin")
+        .args([
+            "heal",
+            root.join("work.toml").to_str().unwrap(),
+            "--yes",
+            "--step",
+            "demo",
+        ])
+        .output()
+        .unwrap();
+    assert!(healed.status.success(), "{healed:?}");
+    assert_eq!(fs::read(bin).unwrap(), good);
+}
+
+#[test]
+fn migrate_plan_reports_direct_artifact_change_without_mutating_state() {
+    if toride::user_templates::process_is_root() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let good = b"#!/bin/sh\necho demo 1.2.3\n";
+    let template = fixture(root, &release(good, vec![200]), good);
+    let out = run(root, "apply");
+    assert!(out.status.success(), "{out:?}");
+
+    let clean = Command::new(env!("CARGO_BIN_EXE_toride"))
+        .env_clear()
+        .env("HOME", root)
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("PATH", "/usr/bin:/bin")
+        .args(["migrate", root.join("work.toml").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(clean.status.success(), "{clean:?}");
+    assert!(
+        String::from_utf8_lossy(&clean.stdout).contains("No migrations required"),
+        "{clean:?}"
+    );
+
+    let other_digest = format!("{:x}", Sha256::digest(b"different-artifact"));
+    let old_digest = format!("{:x}", Sha256::digest(good));
+    fs::write(
+        root.join("work.toml"),
+        template.replace(&old_digest, &other_digest),
+    )
+    .unwrap();
+    let changed = Command::new(env!("CARGO_BIN_EXE_toride"))
+        .env_clear()
+        .env("HOME", root)
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("PATH", "/usr/bin:/bin")
+        .args(["migrate", root.join("work.toml").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(changed.status.success(), "{changed:?}");
+    assert!(
+        String::from_utf8_lossy(&changed.stdout).contains("DirectArtifactChange"),
+        "{changed:?}"
+    );
+    assert_eq!(fs::read(root.join(".local/bin/demo")).unwrap(), good);
+}

@@ -101,6 +101,8 @@ pub enum TemplatesPane {
 enum UtKind {
     /// Apply the captured template end to end.
     Apply(Mode),
+    /// Bootstrap missing macOS managers and apply the template in a child process.
+    BootstrapApply,
     /// Roll the captured template's last apply back; recorded packages
     /// stay installed.
     Rollback,
@@ -117,6 +119,7 @@ struct UtAction {
     kind: UtKind,
     revision: String,
     template_id: String,
+    only_steps: Vec<String>,
 }
 
 /// Hardening-recipes catalogue content rendered inside the dashboard content
@@ -154,10 +157,14 @@ pub struct TemplatesContent {
     ut_sel: usize,
     /// Whether the user-template detail (preview) view is open.
     ut_detail: bool,
+    /// Selected step index in detail view for targeted repair (`None` = all).
+    ut_step_sel: Option<usize>,
     /// Write ops queued by apply/rollback, drained by the app loop.
     pending_ops: Vec<crate::write_ops::WriteOp>,
     /// Open confirm dialog and the action it would perform.
     confirm: Option<(ConfirmModal, UtAction)>,
+    /// Transient notice shown in the user-templates pane (e.g. cancelled action).
+    ut_notice: Option<String>,
 }
 
 impl Default for TemplatesContent {
@@ -182,8 +189,10 @@ impl TemplatesContent {
             user_templates: Vec::new(),
             ut_sel: 0,
             ut_detail: false,
+            ut_step_sel: None,
             pending_ops: Vec::new(),
             confirm: None,
+            ut_notice: None,
         }
     }
 
@@ -223,7 +232,24 @@ impl TemplatesContent {
 
     /// Replace the user-template entries and clamp the selection.
     pub fn set_user_templates(&mut self, entries: Vec<UserTemplateEntry>) {
+        let prev_id = self
+            .user_templates
+            .get(self.ut_sel)
+            .and_then(|e| e.result.as_ref().ok())
+            .map(|t| t.id.clone());
         self.ut_sel = self.ut_sel.min(entries.len().saturating_sub(1));
+        let next_template = entries
+            .get(self.ut_sel)
+            .and_then(|e| e.result.as_ref().ok());
+        let same_template =
+            prev_id.is_some() && next_template.map(|t| t.id.as_str()) == prev_id.as_deref();
+        if !same_template
+            || self
+                .ut_step_sel
+                .is_some_and(|i| next_template.is_none_or(|t| i >= t.workflow.steps.len()))
+        {
+            self.ut_step_sel = None;
+        }
         self.user_templates = entries;
     }
 
@@ -261,6 +287,8 @@ impl TemplatesContent {
                 TemplatesPane::UserTemplates => TemplatesPane::Catalogue,
             };
             self.ut_detail = false;
+            self.ut_step_sel = None;
+            self.scroll = 0;
             return None;
         }
         if self.pane == TemplatesPane::UserTemplates {
@@ -295,15 +323,23 @@ impl TemplatesContent {
                 KeyCode::Char('a') => {
                     self.open_confirm(UtKind::Apply(Mode::Apply));
                 }
+                KeyCode::Char('b') => {
+                    self.open_confirm(UtKind::BootstrapApply);
+                }
                 KeyCode::Char('c') => self.open_confirm(UtKind::Apply(Mode::Resume)),
                 KeyCode::Char('H') => self.open_confirm(UtKind::Apply(Mode::Heal)),
+                KeyCode::Char('s') => self.cycle_selected_step(),
                 KeyCode::Char('r') => {
                     self.open_confirm(UtKind::Rollback);
                 }
                 KeyCode::Char('R') => {
                     self.open_confirm(UtKind::RollbackAndUninstall);
                 }
-                KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('h') => self.ut_detail = false,
+                KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('h') => {
+                    self.ut_detail = false;
+                    self.ut_step_sel = None;
+                    self.scroll = 0;
+                }
                 _ => {}
             }
             return None;
@@ -318,6 +354,7 @@ impl TemplatesContent {
             KeyCode::Enter => {
                 if rows > 0 {
                     self.ut_detail = true;
+                    self.scroll = 0;
                 }
             }
             KeyCode::Char('a') => self.open_confirm(UtKind::Apply(Mode::Apply)),
@@ -331,6 +368,30 @@ impl TemplatesContent {
         None
     }
 
+    fn cycle_selected_step(&mut self) {
+        let count = self
+            .user_templates
+            .get(self.ut_sel)
+            .and_then(|e| e.result.as_ref().ok())
+            .map_or(0, |t| t.workflow.steps.len());
+        if count == 0 {
+            self.ut_step_sel = None;
+            return;
+        }
+        self.ut_step_sel = match self.ut_step_sel {
+            None => Some(0),
+            Some(i) if i + 1 < count => Some(i + 1),
+            Some(_) => None,
+        };
+    }
+
+    fn enter_ut_detail(&mut self) {
+        if !self.ut_detail {
+            self.ut_detail = true;
+            self.scroll = 0;
+        }
+    }
+
     fn open_confirm(&mut self, kind: UtKind) {
         let Some(entry) = self.user_templates.get(self.ut_sel) else {
             return;
@@ -338,60 +399,44 @@ impl TemplatesContent {
         let Ok(template) = &entry.result else {
             return;
         };
+        if kind == UtKind::BootstrapApply {
+            if !cfg!(target_os = "macos") {
+                self.ut_notice = Some("manager bootstrap is only supported on macOS".to_owned());
+                self.enter_ut_detail();
+                return;
+            }
+            if !can_bootstrap_managers(entry) {
+                self.ut_notice = Some(
+                    "bootstrap requires only 'missing manager ...' blockers".to_owned(),
+                );
+                self.enter_ut_detail();
+                return;
+            }
+        }
         if let UtKind::Apply(mode) = kind
-            && (!entry.blockers.is_empty() || (mode != Mode::Apply && entry.progress.is_none()))
+            && (!entry.blockers.is_empty()
+                || (entry.permission_note.is_some() && !self.ut_detail)
+                || (mode != Mode::Apply && entry.progress.is_none()))
         {
-            self.ut_detail = true;
+            self.enter_ut_detail();
             return;
         }
-        let message = match kind {
-            UtKind::Apply(mode) => {
-                let verb = match mode {
-                    Mode::Apply => "apply",
-                    Mode::Resume => "resume",
-                    Mode::Heal => "repair pinned executables and resume",
-                };
-                let mut message = format!("{verb} template '{}'?", template.id);
-                if template.workflow.steps.iter().any(|s| s.health.is_some()) {
-                    message.push_str(" checks commands");
-                }
-                if !template.sshd.is_empty() {
-                    message.push_str(" edits /etc/ssh/sshd_config (privileged)");
-                }
-                if !template.packages.is_empty() {
-                    message.push_str(" installs packages");
-                }
-                if !template.rules.is_empty() || !template.presets.is_empty() {
-                    message.push_str(" changes firewall");
-                }
-                if !template.files.is_empty() {
-                    message.push_str(" writes files");
-                }
-                if !template.services.is_empty() {
-                    message.push_str(" manages services");
-                }
-                message
-            }
-            UtKind::Rollback => format!(
-                "roll back template '{}'? deletes its rules, undoes services; \
-                 packages stay installed",
-                template.id
-            ),
-            UtKind::RollbackAndUninstall => {
-                let count = template.packages.len();
-                format!(
-                    "roll back template '{}' AND uninstall its {} package(s)? \
-                     deletes its rules, undoes services, uninstalls the packages",
-                    template.id, count
-                )
-            }
+        self.ut_notice = None;
+        let only_steps = if kind == UtKind::Apply(Mode::Heal) {
+            self.ut_step_sel
+                .and_then(|i| template.workflow.steps.get(i))
+                .map_or_default(|s| vec![s.key.clone()])
+        } else {
+            Vec::new()
         };
+        let message = confirm_message(kind, template, entry.permission_note.is_some(), &only_steps);
         self.confirm = Some((
             ConfirmModal::new(message.clone()).dimensions(confirm_width(&message), 7),
             UtAction {
                 kind,
                 revision: template.workflow.revision.clone(),
                 template_id: template.id.clone(),
+                only_steps,
             },
         ));
     }
@@ -401,24 +446,37 @@ impl TemplatesContent {
             kind,
             template_id,
             revision,
+            only_steps,
         } = action;
         let Some(entry) = self
             .user_templates
             .iter()
             .find(|e| e.result.as_ref().is_ok_and(|t| t.id == template_id))
         else {
+            self.ut_notice = Some(format!(
+                "cancelled: template '{template_id}' is no longer available"
+            ));
             return;
         };
         let Ok(template) = &entry.result else {
+            self.ut_notice = Some(format!("cancelled: template '{template_id}' is invalid"));
             return;
         };
         if template.workflow.revision != revision {
+            self.ut_notice = Some(format!(
+                "cancelled: template '{template_id}' changed since confirmation opened"
+            ));
             return;
         }
         let op = match kind {
             UtKind::Apply(mode) => crate::write_ops::WriteOp::TemplateApply {
                 mode,
                 template: Box::new(template.clone()),
+                only_steps,
+            },
+            UtKind::BootstrapApply => crate::write_ops::WriteOp::TemplateBootstrapApply {
+                template_id: template_id.clone(),
+                template_path: entry.path.clone(),
             },
             UtKind::Rollback => crate::write_ops::WriteOp::TemplateRollback {
                 template_id: template_id.clone(),
@@ -569,6 +627,12 @@ impl TemplatesContent {
             "enter: detail   a: apply   c: resume   H: heal   r: rollback   R: rollback + uninstall packages",
             Style::new().fg(p.text_muted),
         ))];
+        if let Some(notice) = &self.ut_notice {
+            lines.push(Line::from(Span::styled(
+                notice.clone(),
+                Style::new().fg(p.warn),
+            )));
+        }
         if self.user_templates.is_empty() {
             lines.push(Line::from(Span::styled(
                 crate::user_templates::templates_dir().map_or_else(
@@ -605,7 +669,7 @@ impl TemplatesContent {
                 Err(error) => Line::from(vec![
                     Span::styled(prefix.to_string(), Style::new().fg(p.accent)),
                     Span::styled(
-                        format!("{:<20}", truncate_str(&entry.path, 20)),
+                        format!("{:<20}", truncate_str(&entry_file_name(&entry.path), 20)),
                         Style::new().fg(p.err),
                     ),
                     Span::styled(truncate_str(&error.to_string(), 60), Style::new().fg(p.err)),
@@ -620,13 +684,35 @@ impl TemplatesContent {
         let Some(entry) = self.user_templates.get(self.ut_sel) else {
             return Vec::new();
         };
-        let Ok(template) = &entry.result else {
-            return vec![Line::from(Span::styled(
-                "template is invalid — fix the file and it reloads on the next sweep",
-                Style::new().fg(p.err),
-            ))];
+        let template = match &entry.result {
+            Ok(t) => t,
+            Err(error) => {
+                let mut lines = vec![
+                    Line::from(Span::styled(
+                        format!(
+                            "{}: template is invalid — fix the file and it reloads on the next sweep",
+                            entry_file_name(&entry.path)
+                        ),
+                        Style::new().fg(p.err),
+                    )),
+                    Line::from(Span::styled(error.to_string(), Style::new().fg(p.text_dim))),
+                ];
+                if let Some(notice) = &self.ut_notice {
+                    lines.insert(
+                        0,
+                        Line::from(Span::styled(notice.clone(), Style::new().fg(p.warn))),
+                    );
+                }
+                return lines;
+            }
         };
         let mut lines = Vec::new();
+        if let Some(notice) = &self.ut_notice {
+            lines.push(Line::from(Span::styled(
+                notice.clone(),
+                Style::new().fg(p.warn),
+            )));
+        }
         lines.push(Line::from(Span::styled(
             format!("{} — {}", template.name, template.id),
             Style::new().fg(p.text).add_modifier(Modifier::BOLD),
@@ -639,62 +725,23 @@ impl TemplatesContent {
         }
         lines.push(Line::raw(""));
         let Some(preview) = &entry.preview else {
-            lines.push(Line::from(Span::styled(
-                "preview unavailable",
-                Style::new().fg(p.warn),
-            )));
+            let text = match &entry.preview_error {
+                Some(err) => format!("preview unavailable: {err}"),
+                None => "preview unavailable".to_owned(),
+            };
+            lines.push(Line::from(Span::styled(text, Style::new().fg(p.warn))));
             return lines;
         };
-        lines.extend(workflow_lines(template, entry, p));
-        for warning in &preview.warnings {
-            lines.push(Line::from(Span::styled(
-                format!("! {warning}"),
-                Style::new().fg(p.warn),
-            )));
-        }
-        for package in &preview.packages {
-            let text = match &package.plan {
-                Ok(summary) => format!("install {} — {summary}", package.name),
-                Err(reason) => format!("install {} — REFUSED: {reason}", package.name),
-            };
-            lines.push(Line::from(Span::styled(
-                truncate_str(&text, 110),
-                Style::new().fg(p.text),
-            )));
-        }
-        for rule in &preview.firewall {
-            lines.push(Line::from(Span::styled(
-                truncate_str(rule, 110),
-                Style::new().fg(p.text),
-            )));
-        }
-        for step in &preview.sshd {
-            lines.push(Line::from(Span::styled(
-                truncate_str(&format!("sshd: {step}"), 110),
-                Style::new().fg(p.text),
-            )));
-        }
-        for file in &preview.files {
-            lines.push(Line::from(Span::styled(
-                format!("write {} (skip if exists)", file.path),
-                Style::new().fg(p.text),
-            )));
-        }
-        for service in &preview.services {
-            lines.push(Line::from(Span::styled(
-                format!("service: {service}"),
-                Style::new().fg(p.text),
-            )));
-        }
-        for step in &preview.manual {
-            lines.push(Line::from(Span::styled(
-                format!("manual: {step}"),
-                Style::new().fg(p.text_dim),
-            )));
-        }
+        lines.extend(workflow_lines(template, entry, self.ut_step_sel, p));
+        push_preview_lines(&mut lines, preview, p);
         lines.push(Line::raw(""));
+        let footer = if cfg!(target_os = "macos") && can_bootstrap_managers(entry) {
+            "b: bootstrap + apply   s: select step   a: apply   c: resume   H: heal   r: rollback last apply   R: rollback + uninstall packages   esc: back"
+        } else {
+            "s: select step   a: apply   c: resume   H: heal   r: rollback last apply   R: rollback + uninstall packages   esc: back"
+        };
         lines.push(Line::from(Span::styled(
-            "a: apply   c: resume   H: heal   r: rollback last apply   R: rollback + uninstall packages   esc: back",
+            footer,
             Style::new().fg(p.text_muted),
         )));
         lines
@@ -922,9 +969,146 @@ fn difficulty_style(difficulty: &str, p: Palette) -> (ratatui::style::Color, &st
     }
 }
 
+fn entry_file_name(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path)
+        .to_owned()
+}
+
+fn confirm_message(
+    kind: UtKind,
+    template: &crate::user_templates::UserTemplate,
+    needs_sudo_note: bool,
+    only_steps: &[String],
+) -> String {
+    match kind {
+        UtKind::BootstrapApply => format!(
+            "bootstrap missing macOS managers and apply '{}'? may request desktop authorization",
+            template.id
+        ),
+        UtKind::Apply(mode) => {
+            let verb = match mode {
+                Mode::Apply => "apply",
+                Mode::Resume => "resume",
+                Mode::Heal => {
+                    if only_steps.is_empty() {
+                        "repair pinned executables and resume"
+                    } else {
+                        "repair selected step"
+                    }
+                }
+            };
+            let mut message = if only_steps.is_empty() {
+                format!("{verb} template '{}'?", template.id)
+            } else {
+                format!("{verb} '{}' in template '{}'?", only_steps[0], template.id)
+            };
+            if template.workflow.steps.iter().any(|s| s.health.is_some()) {
+                message.push_str(" checks commands");
+            }
+            if !template.sshd.is_empty() {
+                message.push_str(" edits /etc/ssh/sshd_config (privileged)");
+            }
+            if !template.packages.is_empty() {
+                message.push_str(" installs packages");
+            }
+            if !template.rules.is_empty() || !template.presets.is_empty() {
+                message.push_str(" changes firewall");
+            }
+            if !template.files.is_empty() {
+                message.push_str(" writes files");
+            }
+            if !template.services.is_empty() {
+                message.push_str(" manages services");
+            }
+            if needs_sudo_note {
+                message.push_str(" (needs sudo -n)");
+            }
+            message
+        }
+        UtKind::Rollback => format!(
+            "roll back template '{}'? deletes its rules, undoes services; \
+             packages stay installed",
+            template.id
+        ),
+        UtKind::RollbackAndUninstall => {
+            let count = template.packages.len();
+            format!(
+                "roll back template '{}' AND uninstall its {} package(s)? \
+                 deletes its rules, undoes services, uninstalls the packages",
+                template.id, count
+            )
+        }
+    }
+}
+
+fn push_preview_lines(
+    lines: &mut Vec<Line<'static>>,
+    preview: &crate::user_templates::TemplatePreview,
+    p: Palette,
+) {
+    for warning in &preview.warnings {
+        lines.push(Line::from(Span::styled(
+            format!("! {warning}"),
+            Style::new().fg(p.warn),
+        )));
+    }
+    for package in &preview.packages {
+        let text = match &package.plan {
+            Ok(summary) => format!("install {} — {summary}", package.name),
+            Err(reason) => format!("install {} — REFUSED: {reason}", package.name),
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_str(&text, 110),
+            Style::new().fg(p.text),
+        )));
+    }
+    for rule in &preview.firewall {
+        lines.push(Line::from(Span::styled(
+            truncate_str(rule, 110),
+            Style::new().fg(p.text),
+        )));
+    }
+    for step in &preview.sshd {
+        lines.push(Line::from(Span::styled(
+            truncate_str(&format!("sshd: {step}"), 110),
+            Style::new().fg(p.text),
+        )));
+    }
+    for file in &preview.files {
+        lines.push(Line::from(Span::styled(
+            format!("write {} (skip if exists)", file.path),
+            Style::new().fg(p.text),
+        )));
+    }
+    for service in &preview.services {
+        lines.push(Line::from(Span::styled(
+            format!("service: {service}"),
+            Style::new().fg(p.text),
+        )));
+    }
+    for step in &preview.manual {
+        lines.push(Line::from(Span::styled(
+            format!("manual: {step}"),
+            Style::new().fg(p.text_dim),
+        )));
+    }
+}
+
+fn can_bootstrap_managers(entry: &UserTemplateEntry) -> bool {
+    !entry.blockers.is_empty()
+        && entry
+            .blockers
+            .iter()
+            .all(|b| b.starts_with("missing manager "))
+}
+
 fn workflow_lines(
     t: &crate::user_templates::UserTemplate,
     entry: &UserTemplateEntry,
+    selected_step: Option<usize>,
     p: Palette,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
@@ -934,14 +1118,54 @@ fn workflow_lines(
             Style::new().fg(p.err),
         )));
     }
+    if let Some(note) = &entry.permission_note {
+        lines.push(Line::from(Span::styled(
+            format!("Permission: {note}"),
+            Style::new().fg(p.warn),
+        )));
+    }
     if let Some(progress) = &entry.progress {
-        for step in &t.workflow.steps {
-            let status = progress
-                .steps
-                .get(&step.key)
-                .map_or_else(|| "pending".into(), |r| format!("{:?}", r.status));
-            lines.push(Line::from(format!("{}  {status}", step.key)));
+        for (idx, step) in t.workflow.steps.iter().enumerate() {
+            let marker = if selected_step == Some(idx) {
+                "▸ "
+            } else {
+                "  "
+            };
+            if let Some(report) = progress.steps.get(&step.key) {
+                let version = report.version.as_deref().unwrap_or("unknown");
+                lines.push(Line::from(format!(
+                    "{marker}{}  {:?}  attempts {}  version {version}",
+                    step.key, report.status, report.attempts
+                )));
+                let prev = progress
+                    .history
+                    .iter()
+                    .rev()
+                    .find(|event| {
+                        event.key == step.key
+                            && event.report.status
+                                == crate::user_templates::workflow::Status::Complete
+                            && event.report.version.is_some()
+                            && event.report.version != report.version
+                    })
+                    .and_then(|event| event.report.version.as_deref());
+                if let Some(hint) =
+                    crate::user_templates::exec::recovery::repair_hint(report.status, prev)
+                {
+                    lines.push(Line::from(Span::styled(
+                        format!("    {hint}"),
+                        Style::new().fg(p.text_dim),
+                    )));
+                }
+            } else {
+                lines.push(Line::from(format!("{marker}{}  pending", step.key)));
+            }
         }
+    } else if let Some(step) = selected_step.and_then(|i| t.workflow.steps.get(i)) {
+        lines.push(Line::from(Span::styled(
+            format!("Selected step: {}", step.key),
+            Style::new().fg(p.accent),
+        )));
     }
     for step in &t.workflow.steps {
         if !step.needs.is_empty() {
@@ -1285,8 +1509,10 @@ mod tests {
             path: format!("{id}.toml"),
             result: crate::user_templates::parse_template(std::path::Path::new("t.toml"), &text),
             preview: None,
+            preview_error: None,
             needs_live_ranges: false,
             blockers: Vec::new(),
+            permission_note: None,
             progress: None,
         }
     }
@@ -1362,8 +1588,10 @@ mod tests {
             path: format!("{id}.toml"),
             result: crate::user_templates::parse_template(std::path::Path::new("t.toml"), &text),
             preview: None,
+            preview_error: None,
             needs_live_ranges: false,
             blockers: Vec::new(),
+            permission_note: None,
             progress: None,
         }
     }
@@ -1424,8 +1652,10 @@ mod tests {
             path: format!("{id}.toml"),
             result: crate::user_templates::parse_template(std::path::Path::new("t.toml"), &text),
             preview: None,
+            preview_error: None,
             needs_live_ranges: false,
             blockers: Vec::new(),
+            permission_note: None,
             progress: None,
         }
     }
@@ -1514,6 +1744,123 @@ mod tests {
             out.contains("R: rollback + uninstall packages"),
             "the detail footer must advertise shift-R: {out}"
         );
+    }
+
+    #[test]
+    fn permission_note_renders_in_detail_and_gates_quick_apply() {
+        let mut c = TemplatesContent::new();
+        c.set_available(true);
+        c.pane = TemplatesPane::UserTemplates;
+        let mut entry = ut_entry_with_sshd("hardened");
+        entry.permission_note = Some("privileged steps need noninteractive sudo access".into());
+        entry.preview = Some(crate::user_templates::TemplatePreview {
+            packages: Vec::new(),
+            firewall: Vec::new(),
+            sshd: Vec::new(),
+            files: Vec::new(),
+            services: Vec::new(),
+            manual: Vec::new(),
+            warnings: Vec::new(),
+        });
+        c.set_user_templates(vec![entry]);
+        c.handle_key(KeyCode::Char('a'));
+        assert!(c.confirm.is_none());
+        assert!(c.ut_detail);
+        let out = render_to_string(&mut c, 120, 30);
+        assert!(out.contains("Permission: privileged steps need noninteractive sudo access"));
+    }
+
+    #[test]
+    fn step_selection_targets_single_step_on_heal() {
+        let mut c = TemplatesContent::new();
+        c.set_available(true);
+        c.pane = TemplatesPane::UserTemplates;
+        let mut entry = ut_entry_with_package("demo");
+        let template = entry.result.as_ref().unwrap();
+        let key = template.workflow.steps[0].key.clone();
+        let mut steps = std::collections::BTreeMap::new();
+        steps.insert(
+            key.clone(),
+            crate::user_templates::workflow::Report {
+                status: crate::user_templates::workflow::Status::Unhealthy,
+                attempts: 2,
+                time: 100,
+                version: Some("1.1.0".into()),
+            },
+        );
+        entry.progress = Some(crate::user_templates::workflow::Journal {
+            revision: template.workflow.revision.clone(),
+            steps,
+            history: vec![crate::user_templates::workflow::Event {
+                key: key.clone(),
+                report: crate::user_templates::workflow::Report {
+                    status: crate::user_templates::workflow::Status::Complete,
+                    attempts: 1,
+                    time: 90,
+                    version: Some("1.0.0".into()),
+                },
+            }],
+        });
+        entry.preview = Some(crate::user_templates::TemplatePreview {
+            packages: Vec::new(),
+            firewall: Vec::new(),
+            sshd: Vec::new(),
+            files: Vec::new(),
+            services: Vec::new(),
+            manual: Vec::new(),
+            warnings: Vec::new(),
+        });
+        c.set_user_templates(vec![entry]);
+        c.handle_key(KeyCode::Enter);
+        c.handle_key(KeyCode::Char('s'));
+        let out = render_to_string(&mut c, 120, 30);
+        assert!(out.contains("attempts 2"));
+        assert!(out.contains("version 1.1.0"));
+        assert!(out.contains("previous successful version 1.0.0"));
+        c.handle_key(KeyCode::Char('H'));
+        c.handle_key(KeyCode::Char('y'));
+        match c.drain_write_ops().first() {
+            Some(crate::write_ops::WriteOp::TemplateApply {
+                mode: Mode::Heal,
+                only_steps,
+                ..
+            }) => {
+                assert_eq!(only_steps, &vec![key]);
+            }
+            other => panic!("expected targeted heal op, got {other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bootstrap_confirm_queues_bootstrap_apply_op_for_missing_managers() {
+        let mut c = TemplatesContent::new();
+        c.set_available(true);
+        c.pane = TemplatesPane::UserTemplates;
+        let mut entry = ut_entry_with_package("cargo-tool");
+        entry.blockers = vec!["missing manager cargo on PATH".into()];
+        entry.preview = Some(crate::user_templates::TemplatePreview {
+            packages: Vec::new(),
+            firewall: Vec::new(),
+            sshd: Vec::new(),
+            files: Vec::new(),
+            services: Vec::new(),
+            manual: Vec::new(),
+            warnings: Vec::new(),
+        });
+        c.set_user_templates(vec![entry]);
+        c.handle_key(KeyCode::Enter);
+        let out = render_to_string(&mut c, 140, 30);
+        assert!(out.contains("b: bootstrap + apply"));
+        c.handle_key(KeyCode::Char('b'));
+        assert!(c.confirm.is_some());
+        c.handle_key(KeyCode::Char('y'));
+        match c.drain_write_ops().first() {
+            Some(crate::write_ops::WriteOp::TemplateBootstrapApply { template_id, .. }) => {
+                assert_eq!(template_id, "cargo-tool");
+            }
+            other => panic!("expected bootstrap apply op, got {other:?}"),
+        }
     }
 
     // ── Full-screen insta snapshots ─────────────────────────────────────────

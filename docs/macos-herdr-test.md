@@ -50,3 +50,6 @@ The live remote installation also migrated in place. A fresh SSH session
 resolved both commands, the app passed strict signature verification,
 and a retry reported the existing installation. A separate test with an
 incorrect team ID failed verification before publishing any app or link.
+
+Still open items (Intel hardware and live installs across every manager chain)
+are tracked in [remaining-work.md](remaining-work.md).

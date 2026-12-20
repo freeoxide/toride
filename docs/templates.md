@@ -13,7 +13,9 @@ Open the **Templates** section in
 the TUI: `Tab` reaches *Your templates*, where `enter` shows the dry-run
 preview and `a` applies after a confirm.
 
-Use `c` to resume or `H` to heal a matching checkpoint. See
+Use `c` to resume, `s` to select a single step, or `H` to heal a matching
+checkpoint. On macOS, when the only blockers are missing package managers, `b`
+bootstraps them and applies the template in a child CLI process. See
 [workflow recovery](workflow-recovery.md) for dependencies, verification
 levels, permissions and limitations.
 
@@ -25,11 +27,12 @@ Each operation has its own rollback behavior.
   `toride:tpl:<id>:`; a re-apply wipes that namespace first so stale rules
   never orphan. A ufw config backup lands in `data_dir/toride/ufw-backups/`
   before the first mutation.
-- **Files** are only ever created fresh (`O_EXCL`, mode 0600): an existing
-  file is never touched, never appended to, and reported as skipped. A path
-  may name `~`, `$HOME` and the four `$XDG_*` variables (brace forms
-  included); an unset XDG variable falls back to its specification default
-  (`~/.config`, `~/.local/share`, `~/.cache`, `~/.local/state`).
+- **Files** are only ever created fresh (mode 0600, published atomically from
+  a synced sibling temp file via `hard_link` so partial writes never appear):
+  an existing file is never touched, never appended to, and reported as
+  skipped. A path may name `~`, `$HOME` and the four `$XDG_*` variables (brace
+  forms included); an unset XDG variable falls back to its specification
+  default (`~/.config`, `~/.local/share`, `~/.cache`, `~/.local/state`).
 - **Services** deploy through `systemd` (`deploy` = write unit, daemon-reload,
   enable, start, verify-active; on failure the previous unit and enablement
   state is restored).
@@ -58,11 +61,14 @@ to record the moves and exports a given host still needs.
 
 ## Privileges
 
-There is no password prompt (a recorded toride ruling: toride never acquires
-elevation itself). ufw, systemctl, and `sshd_config` writes run under
+There is no password prompt in the TUI (a recorded toride ruling: the TUI never
+acquires elevation itself). ufw, systemctl, and `sshd_config` writes run under
 `sudo -n`: keep your sudo credential cached (`sudo -v`) or run toride as
-root. Distro package installs additionally require the process itself to be
-root.
+root. Planning (`toride plan` and the TUI Templates detail view) surfaces a
+permission notice when noninteractive sudo is not yet active. Distro package
+installs additionally require the process itself to be root. On macOS,
+`toride install --bootstrap` / `toride apply --yes --bootstrap` (and `b` in the
+TUI) can request desktop authorization for missing package managers.
 
 ## Format
 

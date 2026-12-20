@@ -862,13 +862,51 @@ impl From<&std::fs::FileType> for EntryKind {
 /// One entry found in the audited directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
-    /// File name, leading dot included.
+    /// File name, leading dot included (or non-dot when opted in).
     pub name: String,
     /// What the entry is.
     pub kind: EntryKind,
     /// The rule that classifies the name, when the table has one.
     pub rule: Option<&'static Rule>,
+    /// Optional recursive byte size, populated only when
+    /// [`AuditOptions::include_sizes`] is enabled.
+    pub size_bytes: Option<u64>,
 }
+
+/// Optional controls for [`audit_with_options`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AuditOptions<'a> {
+    /// Compute recursive sizes for non-symlink entries (slower on large dirs).
+    pub include_sizes: bool,
+    /// Exact entry names to omit from the report.
+    pub ignore: &'a [&'a str],
+    /// Include non-dot entries classified by [`NON_DOT_RULES`] (or unknown).
+    pub include_non_dot: bool,
+}
+
+/// Rules for common non-dot entries under `$HOME`, consulted only when
+/// [`AuditOptions::include_non_dot`] is enabled.
+pub static NON_DOT_RULES: &[Rule] = &[
+    relocate(
+        "go",
+        "go",
+        "GOPATH=\"$XDG_DATA_HOME/go\"",
+        Some("set GOMODCACHE=\"$XDG_CACHE_HOME/go/mod\" as well"),
+    ),
+    keep(
+        "Applications",
+        "macOS",
+        "per-user application bundles live here",
+    ),
+    keep("Desktop", "OS", "standard user desktop directory"),
+    keep("Documents", "OS", "standard user documents directory"),
+    keep("Downloads", "OS", "standard user downloads directory"),
+    keep("Library", "macOS", "standard macOS user library directory"),
+    keep("Movies", "OS", "standard user movies directory"),
+    keep("Music", "OS", "standard user music directory"),
+    keep("Pictures", "OS", "standard user pictures directory"),
+    keep("Public", "OS", "standard user public share directory"),
+];
 
 impl Entry {
     /// Whether the entry can be moved; `None` when no rule classifies it.
@@ -918,6 +956,15 @@ impl Report {
 ///
 /// Returns [`Error::Io`] when `home` cannot be read.
 pub fn audit(home: &Path) -> Result<Report> {
+    audit_with_options(home, AuditOptions::default())
+}
+
+/// Audit `home` with opt-in size calculation, ignore list, and non-dot rules.
+///
+/// # Errors
+///
+/// Returns [`Error::Io`] when `home` cannot be read.
+pub fn audit_with_options(home: &Path, options: AuditOptions<'_>) -> Result<Report> {
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(home).map_err(Error::Io)? {
         let entry = match entry {
@@ -927,7 +974,14 @@ pub fn audit(home: &Path) -> Result<Report> {
                 continue;
             }
         };
-        if !is_audited(&entry.file_name()) {
+        let os_name = entry.file_name();
+        let name = os_name.to_string_lossy().into_owned();
+        if options.ignore.contains(&name.as_str()) {
+            continue;
+        }
+        let audited = is_audited(&os_name)
+            || (options.include_non_dot && !name.starts_with('.') && !name.is_empty());
+        if !audited {
             continue;
         }
         let kind = match entry.file_type() {
@@ -937,15 +991,425 @@ pub fn audit(home: &Path) -> Result<Report> {
                 continue;
             }
         };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let rule = rule_for(&name);
-        entries.push(Entry { name, kind, rule });
+        let rule = if name.starts_with('.') {
+            rule_for(&name)
+        } else {
+            NON_DOT_RULES.iter().find(|r| r.path == name)
+        };
+        let size_bytes = if options.include_sizes && kind != EntryKind::Symlink {
+            Some(entry_size(&entry.path(), kind))
+        } else {
+            None
+        };
+        entries.push(Entry {
+            name,
+            kind,
+            rule,
+            size_bytes,
+        });
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(Report {
         home: home.to_path_buf(),
         entries,
     })
+}
+
+fn entry_size(path: &Path, kind: EntryKind) -> u64 {
+    match kind {
+        EntryKind::File => std::fs::symlink_metadata(path).map_or(0, |m| m.len()),
+        EntryKind::Dir => {
+            let mut total = 0u64;
+            let Ok(read) = std::fs::read_dir(path) else {
+                return 0;
+            };
+            for item in read.flatten() {
+                let Ok(ft) = item.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_file() {
+                    total = total.saturating_add(item.metadata().map_or(0, |m| m.len()));
+                } else if ft.is_dir() {
+                    total = total.saturating_add(entry_size(&item.path(), EntryKind::Dir));
+                }
+            }
+            total
+        }
+        EntryKind::Symlink | EntryKind::Other => 0,
+    }
+}
+
+/// Outcome of creating the create-only XDG exports snippet file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportsFileResult {
+    /// Destination path (`<config_dir>/toride/xdg-exports.sh`).
+    pub path: PathBuf,
+    /// `true` when the file was newly created, `false` when it already existed.
+    pub written: bool,
+    /// Export lines derived from relocatable rules in the report.
+    pub exports: Vec<String>,
+    /// Single line the user may add to their shell rc file.
+    pub rc_line: String,
+}
+
+/// Extract deduplicated `export VAR=...` lines from relocatable entries.
+#[must_use]
+pub fn render_xdg_exports(report: &Report) -> Vec<String> {
+    let mut lines = std::collections::BTreeSet::new();
+    for entry in report.relocatable() {
+        let Some(rule) = entry.rule else {
+            continue;
+        };
+        if let Some(assign) = parse_env_assignment(rule.fix) {
+            lines.insert(format!("export {assign}"));
+        }
+    }
+    lines.into_iter().collect()
+}
+
+fn parse_env_assignment(fix: &str) -> Option<&str> {
+    let candidate = fix.split_whitespace().next()?;
+    let (var, val) = candidate.split_once('=')?;
+    if var.is_empty()
+        || val.is_empty()
+        || !var.starts_with(|c: char| c.is_ascii_uppercase())
+        || !var
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// Write `<config_dir>/toride/xdg-exports.sh` create-only (never overwriting).
+///
+/// # Errors
+/// Returns [`Error::Io`] if the parent directory or file cannot be created.
+pub fn write_xdg_exports(report: &Report, config_dir: &Path) -> Result<ExportsFileResult> {
+    use std::io::{ErrorKind, Write};
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let exports = render_xdg_exports(report);
+    let rc_line =
+        "[ -f \"${XDG_CONFIG_HOME:-$HOME/.config}/toride/xdg-exports.sh\" ] && . \"${XDG_CONFIG_HOME:-$HOME/.config}/toride/xdg-exports.sh\"".to_string();
+    let dir = config_dir.join("toride");
+    let path = dir.join("xdg-exports.sh");
+    if path.exists() {
+        return Ok(ExportsFileResult {
+            path,
+            written: false,
+            exports,
+            rc_line,
+        });
+    }
+    std::fs::create_dir_all(&dir).map_err(Error::Io)?;
+    let mut body = String::from(
+        "# Generated by Toride — create-only XDG environment exports.\n\
+         # Source this file from your shell profile to apply these settings.\n",
+    );
+    for line in &exports {
+        body.push_str(line);
+        body.push('\n');
+    }
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        ".toride-xdg-exports-{}-{seq}.tmp",
+        std::process::id()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp).map_err(Error::Io)?;
+    let write_res = file
+        .write_all(body.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::Io(e));
+    }
+    let written = match std::fs::hard_link(&tmp, &path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Error::Io(e));
+        }
+    };
+    let _ = std::fs::remove_file(&tmp);
+    Ok(ExportsFileResult {
+        path,
+        written,
+        exports,
+        rc_line,
+    })
+}
+
+/// One proposed relocation move in a dry-run [`RelocationPlan`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelocationItem {
+    /// Entry name under `$HOME`.
+    pub name: String,
+    /// Existing source path inside `$HOME`.
+    pub source: PathBuf,
+    /// Proposed XDG destination path.
+    pub target: PathBuf,
+    /// Optional `export VAR=...` line from the rule.
+    pub export: Option<String>,
+}
+
+/// Dry-run plan listing explicitly consented relocation moves.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RelocationPlan {
+    /// Eligible moves (non-symlink, target does not already exist).
+    pub items: Vec<RelocationItem>,
+}
+
+/// One completed relocation move recorded for rollback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelocatedEntry {
+    /// Original path under `$HOME`.
+    pub source: PathBuf,
+    /// New path under an XDG base directory.
+    pub target: PathBuf,
+    /// Backup path recorded under `data_dir/toride/home-relocate-backups/`.
+    pub backup: PathBuf,
+}
+
+/// Persisted rollback record for [`apply_relocation`] / [`rollback_relocation`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RelocationRecord {
+    /// Moves recorded in this batch.
+    pub moves: Vec<RelocatedEntry>,
+}
+
+const RELOCATE_STATE_FILE: &str = "home-relocate-state.tsv";
+
+fn parse_xdg_target(fix: &str) -> Option<PathBuf> {
+    let raw = if let Some(rest) = fix.strip_prefix("move to ") {
+        rest.split_whitespace().next()?
+    } else {
+        parse_env_assignment(fix)?
+            .split_once('=')?
+            .1
+            .trim_matches('"')
+    };
+    let (var, suffix) = if let Some(rest) = raw.strip_prefix("$XDG_CONFIG_HOME/") {
+        (crate::xdg::config_dir()?, rest)
+    } else if let Some(rest) = raw.strip_prefix("$XDG_DATA_HOME/") {
+        (crate::xdg::data_dir()?, rest)
+    } else if let Some(rest) = raw.strip_prefix("$XDG_CACHE_HOME/") {
+        (crate::xdg::cache_dir()?, rest)
+    } else {
+        let rest = raw.strip_prefix("$XDG_STATE_HOME/")?;
+        (crate::xdg::state_dir()?, rest)
+    };
+    if suffix.is_empty() || suffix.contains("..") {
+        return None;
+    }
+    Some(var.join(suffix))
+}
+
+fn path_is_safe_for_tsv(path: &Path) -> bool {
+    path.to_str()
+        .is_some_and(|s| !s.contains(['\n', '\r', '\t', '\0']))
+}
+
+/// Build a dry-run relocation plan for explicitly selected entry names.
+/// Never reads contents, follows symlinks, or modifies the filesystem.
+#[must_use]
+pub fn plan_relocation(report: &Report, selected: &[&str]) -> RelocationPlan {
+    let mut items = Vec::new();
+    for entry in report.relocatable() {
+        if !selected.contains(&entry.name.as_str()) || entry.kind == EntryKind::Symlink {
+            continue;
+        }
+        let Some(rule) = entry.rule else {
+            continue;
+        };
+        let Some(target) = parse_xdg_target(rule.fix) else {
+            continue;
+        };
+        let source = report.home.join(&entry.name);
+        if !source.exists()
+            || target.exists()
+            || !path_is_safe_for_tsv(&source)
+            || !path_is_safe_for_tsv(&target)
+        {
+            continue;
+        }
+        let export = parse_env_assignment(rule.fix).map(|a| format!("export {a}"));
+        items.push(RelocationItem {
+            name: entry.name.clone(),
+            source,
+            target,
+            export,
+        });
+    }
+    RelocationPlan { items }
+}
+
+fn copy_entry(src: &Path, dst: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(src).map_err(Error::Io)?;
+    if meta.is_symlink() {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to copy symlink during relocation backup",
+        )));
+    }
+    if meta.is_file() {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).map_err(Error::Io)?;
+        }
+        std::fs::copy(src, dst).map_err(Error::Io)?;
+        return Ok(());
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(dst).map_err(Error::Io)?;
+        for item in std::fs::read_dir(src).map_err(Error::Io)? {
+            let item = item.map_err(Error::Io)?;
+            copy_entry(&item.path(), &dst.join(item.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Apply a dry-run [`RelocationPlan`], backing up each item under `data_dir`
+/// and recording a rollback file before moving. Never overwrites existing targets.
+///
+/// # Errors
+/// Returns [`Error::Io`] on any refused overwrite, symlink, backup, or move failure.
+pub fn apply_relocation(plan: &RelocationPlan, data_dir: &Path) -> Result<RelocationRecord> {
+    static BACKUP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let base = data_dir.join("toride");
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = BACKUP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let backup_root = base
+        .join("home-relocate-backups")
+        .join(format!("{ts}-{}-{seq}", std::process::id()));
+    let state_path = base.join(RELOCATE_STATE_FILE);
+    std::fs::create_dir_all(&base).map_err(Error::Io)?;
+    let mut record = RelocationRecord::default();
+    for item in &plan.items {
+        if std::fs::symlink_metadata(&item.target).is_ok() {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("relocation target already exists: {}", item.target.display()),
+            )));
+        }
+        let backup = backup_root.join(&item.name);
+        if !path_is_safe_for_tsv(&backup) {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "backup path contains control characters",
+            )));
+        }
+        copy_entry(&item.source, &backup)?;
+        if let Some(parent) = item.target.parent() {
+            std::fs::create_dir_all(parent).map_err(Error::Io)?;
+        }
+        if let Err(e) = std::fs::rename(&item.source, &item.target) {
+            let _ = if backup.is_dir() {
+                std::fs::remove_dir_all(&backup)
+            } else {
+                std::fs::remove_file(&backup)
+            };
+            if e.kind() == std::io::ErrorKind::CrossesDevices {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::CrossesDevices,
+                    format!(
+                        "cannot move {} to {} across filesystems; move manually after reviewing the backup plan",
+                        item.source.display(),
+                        item.target.display()
+                    ),
+                )));
+            }
+            return Err(Error::Io(e));
+        }
+        record.moves.push(RelocatedEntry {
+            source: item.source.clone(),
+            target: item.target.clone(),
+            backup,
+        });
+        persist_relocation_record(&state_path, &record)?;
+    }
+    Ok(record)
+}
+
+fn persist_relocation_record(path: &Path, record: &RelocationRecord) -> Result<()> {
+    use std::fmt::Write as _;
+    let mut body = String::from("version=1\n");
+    for m in &record.moves {
+        let _ = writeln!(
+            body,
+            "{}\t{}\t{}",
+            m.source.display(),
+            m.target.display(),
+            m.backup.display()
+        );
+    }
+    crate::atomic_write(path, &body)
+}
+
+/// Undo moves recorded in `<data_dir>/toride/home-relocate-state.tsv`.
+/// Leaves any entry whose original source path now exists untouched.
+///
+/// # Errors
+/// Returns [`Error::Io`] if the state file is unreadable or a move fails.
+pub fn rollback_relocation(data_dir: &Path) -> Result<usize> {
+    let state_path = data_dir.join("toride").join(RELOCATE_STATE_FILE);
+    let body = std::fs::read_to_string(&state_path).map_err(Error::Io)?;
+    let mut lines = body.lines();
+    if lines.next() != Some("version=1") {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unsupported relocation state version",
+        )));
+    }
+    let mut undone = 0usize;
+    let mut remaining = RelocationRecord::default();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split('\t');
+        let (Some(src), Some(dst), Some(bak)) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "malformed relocation state record",
+            )));
+        };
+        let source = PathBuf::from(src);
+        let target = PathBuf::from(dst);
+        let backup = PathBuf::from(bak);
+        if std::fs::symlink_metadata(&source).is_ok() || std::fs::symlink_metadata(&target).is_err()
+        {
+            remaining.moves.push(RelocatedEntry {
+                source,
+                target,
+                backup,
+            });
+            continue;
+        }
+        std::fs::rename(&target, &source).map_err(Error::Io)?;
+        undone += 1;
+    }
+    if remaining.moves.is_empty() {
+        let _ = std::fs::remove_file(&state_path);
+    } else {
+        persist_relocation_record(&state_path, &remaining)?;
+    }
+    Ok(undone)
 }
 
 /// Whether an entry name takes part in the audit: a dot-entry that is not
@@ -1146,5 +1610,160 @@ mod tests {
         assert_eq!(report.entries.len(), 1);
         assert_eq!(report.entries[0].name, ".\u{fffd}x");
         assert_eq!(report.entries[0].verdict(), None);
+    }
+
+    #[test]
+    fn audit_with_options_supports_sizes_ignore_and_non_dot_rules() {
+        let home = TempDir::new().expect("temp dir creation should succeed");
+        fs::create_dir(home.path().join("go")).unwrap();
+        fs::write(home.path().join("go/pkg.txt"), b"12345").unwrap();
+        fs::create_dir(home.path().join("Desktop")).unwrap();
+        fs::write(home.path().join(".gitconfig"), b"abc").unwrap();
+        fs::write(home.path().join(".ignored"), b"zzz").unwrap();
+
+        let report = audit_with_options(
+            home.path(),
+            AuditOptions {
+                include_sizes: true,
+                ignore: &[".ignored"],
+                include_non_dot: true,
+            },
+        )
+        .unwrap();
+        assert!(report.entries.iter().all(|e| e.name != ".ignored"));
+        let go = report.entries.iter().find(|e| e.name == "go").unwrap();
+        assert_eq!(go.verdict(), Some(Verdict::Relocatable));
+        assert_eq!(go.size_bytes, Some(5));
+        let desktop = report.entries.iter().find(|e| e.name == "Desktop").unwrap();
+        assert_eq!(desktop.verdict(), Some(Verdict::Keep));
+        let git = report
+            .entries
+            .iter()
+            .find(|e| e.name == ".gitconfig")
+            .unwrap();
+        assert_eq!(git.size_bytes, Some(3));
+    }
+
+    #[test]
+    fn write_xdg_exports_is_create_only() {
+        let home = seeded_home();
+        let cfg = TempDir::new().unwrap();
+        let report = audit(home.path()).unwrap();
+
+        let first = write_xdg_exports(&report, cfg.path()).unwrap();
+        assert!(first.written);
+        assert!(first.exports.iter().any(|l| l.starts_with("export HISTFILE=")));
+        assert!(first.rc_line.contains("xdg-exports.sh"));
+
+        fs::write(&first.path, "# user edit\n").unwrap();
+        let second = write_xdg_exports(&report, cfg.path()).unwrap();
+        assert!(!second.written);
+        assert_eq!(fs::read_to_string(&first.path).unwrap(), "# user edit\n");
+    }
+
+    #[test]
+    fn relocation_dry_run_apply_backup_and_rollback() {
+        let _guard = crate::test_env::EnvGuard::new(&[
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+        ]);
+        let root = TempDir::new().unwrap();
+        let home = root.path().join("home");
+        let cfg = root.path().join("xdg-config");
+        let data = root.path().join("xdg-data");
+        let state = root.path().join("xdg-state");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join(".bash_history"), "echo hi\n").unwrap();
+        fs::write(home.join(".inputrc"), "set editing-mode vi\n").unwrap();
+        _guard.set("XDG_CONFIG_HOME", Some(cfg.as_os_str()));
+        _guard.set("XDG_DATA_HOME", Some(data.as_os_str()));
+        _guard.set("XDG_STATE_HOME", Some(state.as_os_str()));
+
+        let report = audit(&home).unwrap();
+        let plan = plan_relocation(&report, &[".bash_history"]);
+        assert_eq!(plan.items.len(), 1);
+        assert_eq!(plan.items[0].name, ".bash_history");
+        assert_eq!(plan.items[0].target, state.join("bash/history"));
+        assert!(home.join(".bash_history").exists());
+
+        let record = apply_relocation(&plan, &data).unwrap();
+        assert_eq!(record.moves.len(), 1);
+        assert!(!home.join(".bash_history").exists());
+        assert!(state.join("bash/history").exists());
+        assert!(record.moves[0].backup.exists());
+
+        let undone = rollback_relocation(&data).unwrap();
+        assert_eq!(undone, 1);
+        assert_eq!(
+            fs::read_to_string(home.join(".bash_history")).unwrap(),
+            "echo hi\n"
+        );
+        assert!(!state.join("bash/history").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relocation_apply_and_rollback_refuse_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempDir::new().unwrap();
+        let home = root.path().join("home");
+        let target = root.path().join("xdg-state/bash/history");
+        let data = root.path().join("xdg-data");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(home.join(".bash_history"), "echo hi\n").unwrap();
+        symlink("/nonexistent/dangling-target", &target).unwrap();
+
+        let plan = RelocationPlan {
+            items: vec![RelocationItem {
+                name: ".bash_history".to_string(),
+                source: home.join(".bash_history"),
+                target: target.clone(),
+                export: None,
+            }],
+        };
+        let err = apply_relocation(&plan, &data).expect_err("dangling symlink target must fail");
+        assert!(err.to_string().contains("already exists"), "error: {err}");
+        assert!(fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
+
+        // Now move cleanly, place a dangling symlink at source, and verify rollback leaves both untouched.
+        fs::remove_file(&target).unwrap();
+        apply_relocation(&plan, &data).unwrap();
+        symlink("/nonexistent/dangling-source", home.join(".bash_history")).unwrap();
+        let undone = rollback_relocation(&data).unwrap();
+        assert_eq!(undone, 0);
+        assert!(
+            fs::symlink_metadata(home.join(".bash_history"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(target.exists());
+    }
+
+    #[test]
+    fn apply_relocation_uses_unique_backup_roots_within_same_second() {
+        let root = TempDir::new().unwrap();
+        let home = root.path().join("home");
+        let data = root.path().join("xdg-data");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join(".bash_history"), "one\n").unwrap();
+        let target = root.path().join("xdg-state/bash/history");
+        let plan = RelocationPlan {
+            items: vec![RelocationItem {
+                name: ".bash_history".to_string(),
+                source: home.join(".bash_history"),
+                target: target.clone(),
+                export: None,
+            }],
+        };
+
+        let first = apply_relocation(&plan, &data).unwrap();
+        rollback_relocation(&data).unwrap();
+        let second = apply_relocation(&plan, &data).unwrap();
+        assert_ne!(first.moves[0].backup, second.moves[0].backup);
     }
 }

@@ -476,6 +476,10 @@ pub(super) fn run() -> Result<()> {
     if brew_kind.is_some() {
         runner.run_checked_sync(toride_apps::command("brew", ["config"]))?;
     }
+    let _workflow_lock = toride::user_templates::ExecPaths::system()
+        .map(|paths| toride::user_templates::exec::recovery::lock(&paths))
+        .transpose()
+        .map_err(|e| eyre!("cannot lock package operations: {e}"))?;
     let mut apps = AppsBlocking::new(Apps::builder().runner(runner).detect_backends()?.build()?);
 
     if let Some((_, record)) = apps.records().into_iter().find(|(id, _)| **id == app.id) {

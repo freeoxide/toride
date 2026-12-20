@@ -124,18 +124,27 @@ fn check_existing(
         {
             return Err(Error::other("different installation already recorded"));
         }
-        if old.mac_bundle.is_some() && dest.exists() {
-            verify(dest, bundle)?;
-            if !exe.is_file() {
-                return Err(Error::other("missing application executable"));
+        if old.mac_bundle.is_some() {
+            if dest.exists() {
+                verify(dest, bundle)?;
+                if !exe.is_file() {
+                    return Err(Error::other("missing application executable"));
+                }
+                if bin.symlink_metadata().is_err() {
+                    symlink(exe, bin)?;
+                }
+                if fs::read_link(bin)? != exe {
+                    return Err(Error::other("command link changed"));
+                }
+                return Ok(None);
             }
-            if bin.symlink_metadata().is_err() {
-                symlink(exe, bin)?;
+            if let Ok(meta) = bin.symlink_metadata()
+                && meta.file_type().is_symlink()
+                && !bin.exists()
+                && fs::read_link(bin)? == exe
+            {
+                fs::remove_file(bin)?;
             }
-            if fs::read_link(bin)? != exe {
-                return Err(Error::other("command link changed"));
-            }
-            return Ok(None);
         }
     }
     let migrate = bin.symlink_metadata().is_ok();
@@ -174,6 +183,15 @@ impl AppsBlocking {
             return Err(Error::other("expected an HTTPS tar.gz release"));
         }
         let bin = Path::new(bin_path);
+        let backend = self
+            .apps
+            .backends
+            .direct
+            .as_ref()
+            .ok_or_else(|| Error::other("missing direct backend"))?;
+        if bin.parent() != Some(backend.install_dir().as_std_path()) {
+            return Err(Error::other("bundle command path outside install dir"));
+        }
         let (dest, exe) = location(bundle, bin)?;
         let prior = self.apps.records.get(&app.id).cloned();
         let Some(migrate) = check_existing(prior.as_ref(), &ids, bundle, bin, &dest, &exe)? else {
@@ -187,12 +205,6 @@ impl AppsBlocking {
             .ok_or_else(|| Error::other("invalid destination"))?;
         fs::create_dir_all(parent)?;
         let stage = tempfile::tempdir_in(parent)?;
-        let backend = self
-            .apps
-            .backends
-            .direct
-            .as_ref()
-            .ok_or_else(|| Error::other("missing direct backend"))?;
         backend
             .stage_archive(url, digest, stage.path(), self.target())
             .map_err(Error::other)?;
@@ -237,13 +249,20 @@ impl AppsBlocking {
             if let Some(old) = prior {
                 self.apps.records.insert(app.id.clone(), old);
             }
-            if migrate {
-                fs::rename(backup, bin)?;
+            let restore_bin = if migrate {
+                fs::rename(backup, bin)
             } else {
-                fs::remove_file(bin)?;
+                fs::remove_file(bin)
+            };
+            let restore_app = fs::rename(&dest, &staged);
+            let mut details = vec![error.to_string()];
+            if let Err(e) = restore_bin {
+                details.push(format!("rollback command failed: {e}"));
             }
-            fs::rename(&dest, &staged)?;
-            return Err(Error::other(error));
+            if let Err(e) = restore_app {
+                details.push(format!("rollback app failed: {e}"));
+            }
+            return Err(Error::other(details.join("; ")));
         }
         Ok(EnsureAppOutcome::Installed {
             backend: BackendId::Direct,

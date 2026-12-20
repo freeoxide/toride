@@ -159,7 +159,15 @@ pub(super) fn run(host: &str, subcommand: &str, forward_args: &[String]) -> Resu
     while reader.read_line(&mut line)? > 0 {
         if line.trim() == super::AUTH_SENTINEL {
             if let Some(mut stdin) = child_stdin.take() {
-                let (password, cached) = obtain_password(host)?;
+                let (password, cached) = match obtain_password(host) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        drop(stdin);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(err);
+                    }
+                };
                 from_keychain = cached;
                 stdin.write_all(password.as_bytes())?;
                 stdin.write_all(b"\n")?;

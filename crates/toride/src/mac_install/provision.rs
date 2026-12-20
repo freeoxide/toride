@@ -201,7 +201,7 @@ fn shell_profile(home: &Path, expr: &str) -> Result<(PathBuf, bool)> {
             let file = [".bash_profile", ".bash_login", ".profile"]
                 .into_iter()
                 .map(|name| home.join(name))
-                .find(|p| p.exists())
+                .find(|p| p.symlink_metadata().is_ok())
                 .unwrap_or_else(|| home.join(".bash_profile"));
             Ok((file, false))
         }
@@ -223,34 +223,28 @@ pub(super) fn persist_dir(dir: &Path) -> Result<()> {
 
 pub(super) fn persist(method: &InstallMethod) -> Result<()> {
     let home = home()?;
-    let expr = if let Some(relative) = output_dir(method) {
-        let dir = home.join(relative);
-        if in_path(&dir) && !matches!(method, InstallMethod::Pnpm { .. }) {
-            return Ok(());
-        }
-        if matches!(method, InstallMethod::Pnpm { .. })
-            && env::var_os("PNPM_HOME").is_some_and(|p| Path::new(&p) != dir)
-        {
-            return Ok(());
-        }
-        format!("$HOME/{relative}")
-    } else if matches!(
-        method,
-        InstallMethod::Homebrew { .. } | InstallMethod::Npm { .. }
-    ) {
-        let Some(binary) = brew() else { return Ok(()) };
-        let Some(dir) = binary.parent() else {
-            return Ok(());
-        };
-        if !matches!(dir.to_str(), Some("/opt/homebrew/bin" | "/usr/local/bin"))
-            || env::var_os("TORIDE_ADDED_BREW_PATH").is_none()
-        {
-            return Ok(());
-        }
-        dir.display().to_string()
-    } else {
+    if env::var_os("TORIDE_ADDED_BREW_PATH").is_some()
+        && let Some(binary) = brew()
+        && let Some(dir) = binary.parent()
+        && matches!(dir.to_str(), Some("/opt/homebrew/bin" | "/usr/local/bin"))
+    {
+        let expr = dir.display().to_string();
+        let (profile, fish) = shell_profile(&home, &expr)?;
+        append_profile(&profile, &expr, fish)?;
+    }
+    let Some(relative) = output_dir(method) else {
         return Ok(());
     };
+    let dir = home.join(relative);
+    if in_path(&dir) && !matches!(method, InstallMethod::Pnpm { .. }) {
+        return Ok(());
+    }
+    if matches!(method, InstallMethod::Pnpm { .. })
+        && env::var_os("PNPM_HOME").is_some_and(|p| Path::new(&p) != dir)
+    {
+        return Ok(());
+    }
+    let expr = format!("$HOME/{relative}");
     let (profile, fish) = shell_profile(&home, &expr)?;
     append_profile(&profile, &expr, fish)
 }

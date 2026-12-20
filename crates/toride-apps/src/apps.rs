@@ -814,10 +814,12 @@ impl Apps {
             _ => None,
         };
         let recorded_version = verified_version.or(outcome.version);
-        self.records.insert(
-            id.clone(),
-            InstallRecord::new(plan, ids.clone(), recorded_version.clone()),
-        );
+        let mut record = InstallRecord::new(plan, ids.clone(), recorded_version.clone());
+        if let Some(old) = self.records.get(id) {
+            record.command_links.clone_from(&old.command_links);
+            record.mac_bundle.clone_from(&old.mac_bundle);
+        }
+        self.records.insert(id.clone(), record);
         if let Err(error) = self.save_records().await {
             push_warning(
                 &mut warning,
@@ -915,7 +917,17 @@ impl Apps {
         let plan = uninstall_plan_from_record(id, &record, options.zap)?;
         let backend = self.backend_for(plan.backend)?;
         #[cfg(all(feature = "direct", target_os = "macos"))]
-        let removed = mac_bundle::uninstall(&record, self.direct_install_dir())?;
+        let removed = {
+            let record = record.clone();
+            let dir = self.direct_install_dir().cloned();
+            tokio::task::spawn_blocking(move || mac_bundle::uninstall(&record, dir.as_ref()))
+                .await
+                .map_err(|error| {
+                    BackendError::Command(toride_runner::Error::Other(format!(
+                        "mac bundle uninstall task failed: {error}"
+                    )))
+                })??
+        };
         #[cfg(not(all(feature = "direct", target_os = "macos")))]
         let removed = false;
         if !removed {
@@ -2652,10 +2664,12 @@ impl AppsBlocking {
         };
         let recorded_version = verified_version.or(outcome.version);
         let record_key = plan.app.clone();
-        self.apps.records.insert(
-            record_key,
-            InstallRecord::new(plan, ids.clone(), recorded_version.clone()),
-        );
+        let mut record = InstallRecord::new(plan, ids.clone(), recorded_version.clone());
+        if let Some(old) = self.apps.records.get(&record_key) {
+            record.command_links.clone_from(&old.command_links);
+            record.mac_bundle.clone_from(&old.mac_bundle);
+        }
+        self.apps.records.insert(record_key, record);
         if let Err(error) = self.apps.save_records_sync() {
             push_warning(
                 &mut warning,

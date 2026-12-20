@@ -105,7 +105,7 @@ pub struct App {
     write_done_tx: mpsc::UnboundedSender<WriteDone>,
     write_ops_in_flight: usize,
     write_task: Option<tokio::task::JoinHandle<()>>,
-    pending_persist: Option<PersistOp>,
+    pending_persist: Vec<PersistOp>,
     dashboard_grace: u8,
 }
 
@@ -223,7 +223,7 @@ impl App {
             tools_collector: ToolsCollector::new(),
             setup_collector: SetupCollector::new(),
             ssh_write_cooldown: None,
-            pending_persist: None,
+            pending_persist: Vec::new(),
         }
     }
 
@@ -359,7 +359,7 @@ impl App {
                 self.welcome.set_border_color(next.palette().accent);
                 self.dashboard.set_active_theme(next);
                 self.invalidate_all_caches();
-                self.pending_persist = Some(PersistOp::Theme(next));
+                self.pending_persist.push(PersistOp::Theme(next));
             }
             Action::ToggleAnimations => {
                 self.anim_pref = match self.anim_pref {
@@ -369,7 +369,8 @@ impl App {
                 };
                 self.recompute_reduced_motion();
                 self.invalidate_all_caches();
-                self.pending_persist = Some(PersistOp::Animations(self.anim_pref));
+                self.pending_persist
+                    .push(PersistOp::Animations(self.anim_pref));
             }
             Action::Redraw => {
                 self.needs_redraw = true;
@@ -515,7 +516,7 @@ impl App {
     /// `pending_persist` so the event loop's fire-and-forget save picks it up.
     fn drain_dismissed_persist(&mut self) {
         if let Some(ids) = self.dashboard.take_dismissed_persist() {
-            self.pending_persist = Some(PersistOp::Dismissed(ids));
+            self.pending_persist.push(PersistOp::Dismissed(ids));
         }
     }
 
@@ -611,7 +612,14 @@ impl App {
         self.setup_collector.start();
         self.templates_collector.start();
         self.ufw_kit_collector.start();
-        self.ssh_collector.start();
+        let skip_ssh = Self::should_skip_ssh_refresh(
+            self.ssh_ops_in_flight,
+            self.ssh_write_cooldown.map(|t| t.elapsed().as_secs()),
+        );
+        if !skip_ssh {
+            self.ssh_write_cooldown = None;
+            self.ssh_collector.start();
+        }
     }
 
     /// Run the main event loop.
@@ -682,8 +690,13 @@ impl App {
                         self.update(action);
                         self.needs_redraw = true;
                     }
-                    if let Some(op) = self.pending_persist.take() {
-                        drop(tokio::task::spawn_blocking(move || op.run()));
+                    if !self.pending_persist.is_empty() {
+                        let ops = std::mem::take(&mut self.pending_persist);
+                        drop(tokio::task::spawn_blocking(move || {
+                            for op in ops {
+                                op.run();
+                            }
+                        }));
                     }
                 }
 
@@ -906,8 +919,14 @@ impl App {
             }
 
             if self.should_quit {
-                if let Some(op) = self.pending_persist.take() {
-                    let _ = tokio::task::spawn_blocking(move || op.run()).await;
+                if !self.pending_persist.is_empty() {
+                    let ops = std::mem::take(&mut self.pending_persist);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for op in ops {
+                            op.run();
+                        }
+                    })
+                    .await;
                 }
                 if let Some(mut handle) = self.write_task.take() {
                     const WRITE_DRAIN_TIMEOUT: std::time::Duration =
@@ -1075,8 +1094,8 @@ mod tests {
         );
 
         assert_eq!(
-            app.pending_persist,
-            Some(PersistOp::Animations(AnimPref::Auto)),
+            app.pending_persist.last(),
+            Some(&PersistOp::Animations(AnimPref::Auto)),
             "ToggleAnimations must defer a persistence write of the new pref"
         );
     }
@@ -1086,12 +1105,12 @@ mod tests {
         let mut app = App::new_for_test(AnimPref::Off, true);
         app.update(Action::CycleTheme);
         assert!(
-            app.pending_persist.is_some(),
+            !app.pending_persist.is_empty(),
             "CycleTheme must defer a persistence write"
         );
         assert_eq!(
             app.pending_persist,
-            Some(PersistOp::Theme(app.active_theme)),
+            vec![PersistOp::Theme(app.active_theme)],
             "deferred write must match the newly active theme"
         );
     }
@@ -1103,7 +1122,7 @@ mod tests {
             app.dashboard.take_dismissed_persist().is_none(),
             "a fresh app must not queue a dismissal save"
         );
-        assert!(app.pending_persist.is_none());
+        assert!(app.pending_persist.is_empty());
     }
 
     #[test]
@@ -1115,7 +1134,7 @@ mod tests {
         app.drain_dismissed_persist();
         assert_eq!(
             app.pending_persist,
-            Some(PersistOp::Dismissed(ids)),
+            vec![PersistOp::Dismissed(ids)],
             "the drained request must become the pending persistence write"
         );
         assert!(
@@ -1125,7 +1144,7 @@ mod tests {
 
         // A later drain with nothing queued must not clobber the pending op.
         app.drain_dismissed_persist();
-        assert!(app.pending_persist.is_some(), "pending write survives");
+        assert!(!app.pending_persist.is_empty(), "pending write survives");
     }
 
     #[test]

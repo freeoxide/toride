@@ -616,11 +616,25 @@ const READER_CLEAN_WAIT: Duration = Duration::from_secs(2);
 /// path (timeout or breach). Short: partial output is discarded anyway.
 const READER_DETACH_WAIT: Duration = Duration::from_millis(200);
 
+/// Whether `err` represents "no such process" (`ESRCH` on Unix).
+fn is_no_such_process(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        // POSIX ESRCH is 3 across Linux, macOS, and BSDs (avoids a `libc` dep).
+        const ESRCH: i32 = 3;
+        err.raw_os_error() == Some(ESRCH)
+    }
+    #[cfg(not(unix))]
+    {
+        err.kind() == std::io::ErrorKind::NotFound
+    }
+}
+
 /// Kill and reap a Duct handle for cleanup, warning on unexpected failures.
 /// A "no such process" failure is expected (the handle may already be dead).
 fn kill_and_reap(handle: &duct::Handle, displayed: &str) {
     if let Err(err) = handle.kill()
-        && !err.to_string().contains("No such process")
+        && !is_no_such_process(&err)
     {
         tracing::warn!(
             command = %displayed,
@@ -629,7 +643,7 @@ fn kill_and_reap(handle: &duct::Handle, displayed: &str) {
         );
     }
     if let Err(err) = handle.wait()
-        && !err.to_string().contains("No such process")
+        && !is_no_such_process(&err)
     {
         tracing::warn!(
             command = %displayed,
@@ -683,7 +697,7 @@ fn spawn_reader(
                 Ok(n) => n,
             };
             let prev = counter.fetch_add(n, Ordering::AcqRel);
-            if prev + n > cap {
+            if prev.saturating_add(n) > cap {
                 let _ = killed.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire);
                 let _ = handle.kill();
                 return;
