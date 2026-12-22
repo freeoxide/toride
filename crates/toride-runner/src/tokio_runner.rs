@@ -284,7 +284,6 @@ async fn run_tokio_command(
         detail: e.to_string(),
     })?;
 
-    write_stdin(&mut child, spec).await?;
     // The pipes are owned separately from `&mut child`, so the reads below
     // do not alias the borrow that `child.wait()` needs.
     let stdout_pipe = child.stdout.take();
@@ -294,31 +293,13 @@ async fn run_tokio_command(
     // returns deadlocks on a child that fills the ~64 KB pipe buffer and
     // blocks on write.
     let run = async {
-        use tokio::io::AsyncReadExt;
+        write_stdin(&mut child, spec).await?;
 
-        let read_stdout = async {
-            match stdout_pipe {
-                Some(mut pipe) => {
-                    let mut buf = Vec::new();
-                    let _ = pipe.read_to_end(&mut buf).await;
-                    buf
-                }
-                None => Vec::new(),
-            }
-        };
-        let read_stderr = async {
-            match stderr_pipe {
-                Some(mut pipe) => {
-                    let mut buf = Vec::new();
-                    let _ = pipe.read_to_end(&mut buf).await;
-                    buf
-                }
-                None => Vec::new(),
-            }
-        };
-
-        let (stdout_bytes, stderr_bytes, status) =
-            tokio::join!(read_stdout, read_stderr, child.wait());
+        let (stdout_bytes, stderr_bytes, status) = tokio::join!(
+            read_pipe_to_end(stdout_pipe, &spec.program, "stdout"),
+            read_pipe_to_end(stderr_pipe, &spec.program, "stderr"),
+            child.wait()
+        );
         let status = status.map_err(|e| Error::WaitFailed {
             program: spec.program.clone(),
             detail: e.to_string(),
@@ -369,6 +350,32 @@ async fn run_tokio_command(
             Ok(output)
         }
         Err(e) => Err(e),
+    }
+}
+
+/// Drain a child stdout or stderr pipe to EOF, logging read errors instead of
+/// silently discarding them.
+async fn read_pipe_to_end<R: tokio::io::AsyncRead + Unpin>(
+    pipe: Option<R>,
+    program: &str,
+    stream: &str,
+) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+
+    match pipe {
+        Some(mut pipe) => {
+            let mut buf = Vec::new();
+            if let Err(e) = pipe.read_to_end(&mut buf).await {
+                tracing::warn!(
+                    program = %program,
+                    stream,
+                    error = %e,
+                    "failed to read child pipe"
+                );
+            }
+            buf
+        }
+        None => Vec::new(),
     }
 }
 
@@ -489,8 +496,6 @@ async fn run_tokio_limited(
         program: spec.program.clone(),
         detail: e.to_string(),
     })?;
-    write_stdin(&mut child, spec).await?;
-
     let counter = Arc::new(AtomicUsize::new(0));
 
     let stdout_pipe = child.stdout.take();
@@ -526,13 +531,12 @@ async fn run_tokio_limited(
             });
 
             tokio::select! {
-                biased;
                 n = &mut stdout_read => {
                     match n {
                         Ok(0) | Err(_) => { stdout_pipe = None; }
                         Ok(n) => {
                             let prev = counter.fetch_add(n, Ordering::AcqRel);
-                            if prev + n > cap {
+                            if prev.saturating_add(n) > cap {
                                 return DrainOutcome::Breach;
                             }
                             stdout_buf.extend_from_slice(&sbuf[..n]);
@@ -544,7 +548,7 @@ async fn run_tokio_limited(
                         Ok(0) | Err(_) => { stderr_pipe = None; }
                         Ok(n) => {
                             let prev = counter.fetch_add(n, Ordering::AcqRel);
-                            if prev + n > cap {
+                            if prev.saturating_add(n) > cap {
                                 return DrainOutcome::Breach;
                             }
                             stderr_buf.extend_from_slice(&ebuf[..n]);
@@ -559,6 +563,9 @@ async fn run_tokio_limited(
     // Whichever fires first wins: breach or timeout kill+reap, a finished
     // drain waits for the child's status.
     let race = async {
+        if let Err(e) = write_stdin(&mut child, spec).await {
+            return RaceOutcome::StdinFailed(e);
+        }
         let mut drain = Box::pin(drain);
         let mut wait = Box::pin(child.wait());
         // Both arms resolve the race on their own, so a single `select!`
@@ -659,6 +666,7 @@ async fn run_tokio_limited(
                 detail: e.to_string(),
             })
         }
+        RaceOutcome::StdinFailed(e) => Err(e),
     }
 }
 
@@ -695,6 +703,8 @@ enum RaceOutcome {
     Exited((Vec<u8>, Vec<u8>), Option<i32>),
     /// Waiting on the child failed.
     WaitFailed(std::io::Error),
+    /// Writing stdin failed (child already killed and reaped).
+    StdinFailed(Error),
 }
 
 #[cfg(feature = "stream")]
@@ -737,16 +747,17 @@ async fn run_streaming_command(
 
     // Emit Started. Redact args when the spec requests it so a streamed
     // invocation never delivers secret flag values to the sink.
-    sink.on_event(CommandEvent::Started {
-        program: spec.program.clone(),
-        args: crate::display::redacted_args_vec(spec),
-    })
-    .await?;
-
-    // Write stdin through the shared helper so a write failure kill-and-reaps
-    // the child before StdinFailed is returned, exactly like the captured
-    // paths (the documented contract of Error::StdinFailed).
-    write_stdin(&mut child, spec).await?;
+    if let Err(e) = sink
+        .on_event(CommandEvent::Started {
+            program: spec.program.clone(),
+            args: crate::display::redacted_args_vec(spec),
+        })
+        .await
+    {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Err(e);
+    }
 
     // Bounded `read(&mut [u8; N])` (not `read_line`): a newline-free stream
     // cannot buffer unbounded memory before the cap triggers. `select!`
@@ -781,6 +792,10 @@ async fn run_streaming_command(
     let exec = async {
         use tokio::io::AsyncReadExt;
 
+        // Write stdin inside the timeout so large payloads to a hung child
+        // cannot bypass the configured timeout.
+        write_stdin(&mut child, spec).await?;
+
         let cap = spec.effective_output_limit();
         let mut observed: usize = 0;
         let mut stdout_bytes = Vec::new();
@@ -804,7 +819,6 @@ async fn run_streaming_command(
         loop {
             while stdout_reader.is_some() && !stderr_closed {
                 tokio::select! {
-                    biased;
                     n = stdout_reader.as_mut().expect("some").read(&mut sbuf) => {
                         match n {
                             Ok(0) | Err(_) => { stdout_reader = None; }

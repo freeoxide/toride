@@ -505,8 +505,13 @@ pinned at 0 vs counting relocatable entries).
 
 ## 8. Next steps
 
-Items 3-9 and 14 are done on `feat/home-hygiene-followups`. Items 1, 2,
-10, 11, 12 and 13 remain genuinely open, as listed below.
+Items 3-9 and 14 are done on `feat/home-hygiene-followups`. Items 2 and 10-12
+have been decided and implemented (`ConfigHint.title` renders next to hint
+content, Settings `findings_count` stays pinned at `0`, and `toride-fs`
+provides create-only `write_xdg_exports`, dry-run/consent-gated
+`plan_relocation`/`apply_relocation`/`rollback_relocation`, and opt-in
+`AuditOptions` with sizes, ignore list, and `NON_DOT_RULES`). The remaining
+open items (1 and 13) are consolidated in [remaining-work.md](remaining-work.md).
 
 **Before merge / still open (hardware and human decisions)**
 

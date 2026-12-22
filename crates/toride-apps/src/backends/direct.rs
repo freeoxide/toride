@@ -203,14 +203,16 @@ impl DirectBackend {
         })
     }
 
-    /// Delete the recorded install-dir binary, and nothing else: the path
-    /// is canonicalized, must resolve inside the backend's own install
-    /// dir, and must be a regular file. An absent target is a successful
-    /// no-op (the facade post-verifies absence regardless).
+    /// Delete the recorded install-dir binary, and nothing else: if the
+    /// path is a symlink inside the install dir, unlink the symlink
+    /// itself without touching its target; otherwise canonicalize the
+    /// path, require it to resolve to a regular file inside the install
+    /// dir, and remove it. An absent target is a successful no-op (the
+    /// facade post-verifies absence regardless).
     fn remove_binary(&self, bin_path: &str) -> Result<UninstallOutcome> {
         let target = Utf8PathBuf::from(bin_path);
-        let canonical = match std::fs::canonicalize(target.as_std_path()) {
-            Ok(canonical) => canonical,
+        let metadata = match std::fs::symlink_metadata(target.as_std_path()) {
+            Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(UninstallOutcome {
                     detail: format!("`{bin_path}` was already absent"),
@@ -232,6 +234,57 @@ impl DirectBackend {
                 ),
             }
         })?;
+        if metadata.file_type().is_symlink() {
+            let parent = target.as_std_path().parent().ok_or_else(|| {
+                Error::DirectUninstallFailed {
+                    path: bin_path.to_owned(),
+                    reason: format!(
+                        "it does not live in the install dir {}: only the canonicalized \
+                         install-dir binary is removed",
+                        self.install_dir
+                    ),
+                }
+            })?;
+            let canonical_parent = std::fs::canonicalize(parent).map_err(|error| {
+                Error::DirectUninstallFailed {
+                    path: bin_path.to_owned(),
+                    reason: error.to_string(),
+                }
+            })?;
+            if canonical_parent != dir {
+                return Err(Error::DirectUninstallFailed {
+                    path: bin_path.to_owned(),
+                    reason: format!(
+                        "it does not live in the install dir {}: only the canonicalized \
+                         install-dir binary is removed",
+                        self.install_dir
+                    ),
+                });
+            }
+            std::fs::remove_file(target.as_std_path()).map_err(|error| {
+                Error::DirectUninstallFailed {
+                    path: bin_path.to_owned(),
+                    reason: error.to_string(),
+                }
+            })?;
+            return Ok(UninstallOutcome {
+                detail: format!("removed `{bin_path}`"),
+            });
+        }
+        let canonical = match std::fs::canonicalize(target.as_std_path()) {
+            Ok(canonical) => canonical,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(UninstallOutcome {
+                    detail: format!("`{bin_path}` was already absent"),
+                });
+            }
+            Err(error) => {
+                return Err(Error::DirectUninstallFailed {
+                    path: bin_path.to_owned(),
+                    reason: error.to_string(),
+                });
+            }
+        };
         if canonical.parent() != Some(dir.as_path()) {
             return Err(Error::DirectUninstallFailed {
                 path: bin_path.to_owned(),

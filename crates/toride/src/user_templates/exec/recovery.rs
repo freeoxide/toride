@@ -25,7 +25,12 @@ fn io(e: impl ToString) -> TemplateError {
     TemplateError::Io(e.to_string())
 }
 
-pub(super) fn lock(paths: &ExecPaths) -> Result<fs::File, TemplateError> {
+/// Acquire the shared workflow lock so template runs, rollbacks, and standalone
+/// installs do not mutate the manifest or packages concurrently.
+///
+/// # Errors
+/// Fails if the state directory cannot be created or another workflow holds the lock.
+pub fn lock(paths: &ExecPaths) -> Result<fs::File, TemplateError> {
     fs::create_dir_all(&paths.state_dir).map_err(io)?;
     let file = fs::OpenOptions::new()
         .read(true)
@@ -119,6 +124,313 @@ fn manager(method: &InstallMethod) -> Option<&'static str> {
     }
 }
 
+/// Kind of reviewed change detected by [`migration_plan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MigrationKind {
+    /// Requested version pin differs from the recorded version.
+    VersionChange,
+    /// Template specifies a different backend than the recorded install.
+    BackendChange,
+    /// Direct recipe points to a different URL or checksum than recorded.
+    DirectArtifactChange,
+}
+
+/// One explicit, data-aware migration item produced without mutating state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MigrationItem {
+    /// Workflow step key.
+    pub key: String,
+    /// Package name.
+    pub package: String,
+    /// Category of migration required.
+    pub kind: MigrationKind,
+    /// Previously recorded backend label, if any.
+    pub current_backend: Option<String>,
+    /// Backend requested by the template.
+    pub requested_backend: String,
+    /// Previously recorded version, if any.
+    pub current_version: Option<String>,
+    /// Requested version pin, if any.
+    pub requested_version: Option<String>,
+    /// Actionable guidance emphasizing backup and manual review.
+    pub guidance: String,
+}
+
+/// Compute explicit, read-only downgrade and backend migration items by
+/// comparing the reviewed template against the apps manifest and checkpoint.
+///
+/// # Errors
+/// Fails if the saved checkpoint is unreadable or belongs to a different template ID.
+pub fn migration_plan(
+    t: &UserTemplate,
+    deps: &ExecDeps,
+    paths: &ExecPaths,
+) -> Result<Vec<MigrationItem>, TemplateError> {
+    let _ = checkpoint(t, paths)?;
+    if t.packages.is_empty() {
+        return Ok(Vec::new());
+    }
+    let apps = deps.apps()?;
+    let target = Target::host();
+    let records = apps.records();
+    let record_map: std::collections::HashMap<_, _> = records
+        .into_iter()
+        .collect();
+    let mut items = Vec::new();
+    for step in &t.workflow.steps {
+        let Kind::Package(i) = step.kind else {
+            continue;
+        };
+        let pkg = &t.packages[i];
+        let app = package_app(pkg, &target);
+        let planned =
+            toride_apps::plan_install(&app, &target, &toride_apps::InstallOptions::new())
+                .ok();
+        let requested_backend = planned
+            .as_ref()
+            .map_or_else(|| "unknown".into(), |p| p.backend.to_string());
+        let requested_version =
+            crate::user_templates::exec::package_version(&pkg.method).map(|v| v.to_string());
+        let Some(&record) = record_map.get(&app.id) else {
+            continue;
+        };
+        let current_backend = record.backend.to_string();
+        if let Some(plan) = &planned
+            && record.backend != plan.backend
+        {
+            items.push(MigrationItem {
+                key: step.key.clone(),
+                package: pkg.name.clone(),
+                kind: MigrationKind::BackendChange,
+                current_backend: Some(current_backend.clone()),
+                requested_backend: requested_backend.clone(),
+                current_version: record.version.clone(),
+                requested_version: requested_version.clone(),
+                guidance: format!(
+                    "back up data for {}, remove the {current_backend} install if desired, then approve a fresh apply via {requested_backend}",
+                    pkg.name
+                ),
+            });
+            continue;
+        }
+        if let (Some(req_ver), Some(cur_ver)) = (&requested_version, &record.version)
+            && req_ver != cur_ver
+        {
+            items.push(MigrationItem {
+                key: step.key.clone(),
+                package: pkg.name.clone(),
+                kind: MigrationKind::VersionChange,
+                current_backend: Some(current_backend),
+                requested_backend,
+                current_version: Some(cur_ver.clone()),
+                requested_version: Some(req_ver.clone()),
+                guidance: format!(
+                    "check data compatibility and back up state before changing {} from {cur_ver} to {req_ver}",
+                    pkg.name
+                ),
+            });
+        } else if let (
+            InstallMethod::Direct { url: req_url, .. },
+            NativeIds::Direct { bin_path, .. },
+        ) = (&pkg.method, &record.ids)
+            && let InstallMethod::Direct {
+                checksum: Some(checksum),
+                ..
+            } = &pkg.method
+            && !req_url.split(['?', '#']).next().is_some_and(|p| {
+                [".tar.gz", ".tar.xz", ".tgz", ".txz"]
+                    .iter()
+                    .any(|suffix| p.ends_with(suffix))
+            })
+            && !matches_digest(Path::new(bin_path), &checksum.digest)
+        {
+            items.push(MigrationItem {
+                key: step.key.clone(),
+                package: pkg.name.clone(),
+                kind: MigrationKind::DirectArtifactChange,
+                current_backend: Some(current_backend),
+                requested_backend,
+                current_version: record.version.clone(),
+                requested_version: None,
+                guidance: format!(
+                    "recorded binary for {} differs from the template's pinned checksum; verify origin before running heal or a fresh reviewed migration",
+                    pkg.name
+                ),
+            });
+        }
+    }
+    Ok(items)
+}
+
+/// Read-only live health result for one workflow step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepHealth {
+    /// Step key in the workflow graph.
+    pub key: String,
+    /// Last saved checkpoint report for the current revision, if any.
+    pub recorded: Option<Report>,
+    /// Live status observed without modifying the system.
+    pub live: Status,
+    /// Concise diagnostic explaining why a step is not complete.
+    pub diagnostic: Option<String>,
+    /// Most recent different version that previously completed, if recorded.
+    pub previous_good_version: Option<String>,
+}
+
+/// Concise, non-speculative remediation hint for a failed or unhealthy step.
+#[must_use]
+pub fn repair_hint(status: Status, prev_version: Option<&str>) -> Option<String> {
+    match status {
+        Status::Unhealthy => {
+            if let Some(prev) = prev_version {
+                Some(format!(
+                    "previous successful version {prev}. Review compatibility before pinning it in the template"
+                ))
+            } else {
+                Some("review the version pin, executable, or environment before retrying".into())
+            }
+        }
+        Status::Permission => Some("resolve permissions or authorize sudo, then resume".into()),
+        Status::Integrity => {
+            Some("checksum or signature mismatch; do not retry blindly, verify the artifact".into())
+        }
+        Status::Transient => Some("transient download failure; retry with resume".into()),
+        Status::Unavailable => {
+            Some("missing prerequisite or unsupported target; check preflight blockers".into())
+        }
+        _ => None,
+    }
+}
+
+/// Message emitted when privileged workflow steps lack cached `sudo -n` access.
+pub const SUDO_BLOCKER_MSG: &str =
+    "privileged steps need noninteractive sudo access. Authorize in this terminal before applying";
+
+/// Whether `t` contains privileged steps while running as a non-root user.
+#[must_use]
+pub fn needs_privileges(t: &UserTemplate) -> bool {
+    !process_is_root()
+        && t.workflow
+            .steps
+            .iter()
+            .any(|s| matches!(s.kind, Kind::Service(_) | Kind::System))
+}
+
+/// Probe noninteractive sudo availability once (`sudo -n -v`, 3s timeout).
+#[must_use]
+pub fn sudo_available() -> bool {
+    let spec = toride_apps::command("sudo", ["-n", "-v"]).timeout(Duration::from_secs(3));
+    toride_apps::CommandRunner::builder()
+        .build()
+        .run_checked_sync(spec)
+        .is_ok()
+}
+
+/// Check noninteractive sudo availability when the workflow has privileged steps.
+#[must_use]
+pub fn privilege_blocker(t: &UserTemplate) -> Option<String> {
+    if needs_privileges(t) && !sudo_available() {
+        Some(SUDO_BLOCKER_MSG.into())
+    } else {
+        None
+    }
+}
+
+/// Map a package manager method to the bootstrap `(via, package)` pair used on macOS.
+#[must_use]
+pub fn bootstrap_spec(method: &InstallMethod) -> Option<(&'static str, &'static str)> {
+    Some(match method {
+        InstallMethod::Homebrew { .. } => ("brew", "brew"),
+        InstallMethod::Mise { .. } => ("brew", "mise"),
+        InstallMethod::Cargo { .. } => ("brew", "rust"),
+        InstallMethod::Npm { .. } => ("brew", "node"),
+        InstallMethod::Pnpm { .. } => ("brew", "pnpm"),
+        InstallMethod::Bun { .. } => ("npm", "bun"),
+        InstallMethod::Uv { .. } => ("brew", "uv"),
+        InstallMethod::Pipx { .. } => ("brew", "pipx"),
+        _ => return None,
+    })
+}
+
+/// Inspect live step health without modifying files, packages, or checkpoints.
+///
+/// # Errors
+/// Fails if the saved checkpoint is unreadable or belongs to a different template ID.
+pub fn inspect_health(
+    t: &UserTemplate,
+    deps: &ExecDeps,
+    paths: &ExecPaths,
+) -> Result<Vec<StepHealth>, TemplateError> {
+    let state = checkpoint(t, paths)?;
+    let journal = state
+        .as_ref()
+        .filter(|s| s.journal.revision == t.workflow.revision)
+        .map(|s| &s.journal);
+    let apps = if t.packages.is_empty() {
+        None
+    } else {
+        Some(deps.apps()?)
+    };
+    let mut results = Vec::with_capacity(t.workflow.steps.len());
+    for step in &t.workflow.steps {
+        let recorded = journal.and_then(|j| j.steps.get(&step.key).cloned());
+        let previous_good_version = journal.and_then(|j| {
+            let current = recorded.as_ref().and_then(|r| r.version.as_deref());
+            j.history
+                .iter()
+                .rev()
+                .find(|event| {
+                    event.key == step.key
+                        && event.report.status == Status::Complete
+                        && event.report.version.is_some()
+                        && event.report.version.as_deref() != current
+                })
+                .and_then(|event| event.report.version.clone())
+        });
+        let (live, diagnostic) = match step.kind {
+            Kind::Package(_) => {
+                if let Some(apps) = &apps {
+                    match probe(t, step, apps, deps, Mode::Resume) {
+                        Ok(()) => (Status::Complete, None),
+                        Err(ProbeFailure::Damaged(detail)) => {
+                            (Status::Unhealthy, Some(format!("damaged: {detail}")))
+                        }
+                        Err(ProbeFailure::Unhealthy(detail)) => (Status::Unhealthy, Some(detail)),
+                    }
+                } else {
+                    (Status::Unavailable, Some("application facade unavailable".into()))
+                }
+            }
+            Kind::File(i) => {
+                let path = toride_fs::expand_path(&t.files[i].path);
+                if path.is_file() {
+                    (Status::Complete, None)
+                } else {
+                    (
+                        recorded.as_ref().map_or(Status::Unavailable, |r| r.status),
+                        Some(format!("missing file {}", path.display())),
+                    )
+                }
+            }
+            Kind::Service(_) | Kind::System => match recorded.as_ref() {
+                Some(report) => (report.status, None),
+                None => (
+                    Status::Unavailable,
+                    Some("not yet executed in this revision".into()),
+                ),
+            },
+        };
+        results.push(StepHealth {
+            key: step.key.clone(),
+            recorded,
+            live,
+            diagnostic,
+            previous_good_version,
+        });
+    }
+    Ok(results)
+}
+
 /// Local planning only. Never starts an installer or a package manager.
 pub fn blockers(t: &UserTemplate) -> Vec<String> {
     let mut problems = BTreeSet::new();
@@ -155,7 +467,17 @@ pub fn blockers(t: &UserTemplate) -> Vec<String> {
         if let Some(binary) = manager(&pkg.method)
             && toride_runner::discovery::find_binary(binary).is_err()
         {
-            problems.insert(format!("missing manager {binary} on PATH"));
+            if binary == "brew"
+                && let Some(found) = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
+                    .into_iter()
+                    .find(|p| Path::new(p).is_file())
+            {
+                problems.insert(format!(
+                    "missing manager brew on PATH (found at {found}; add it to PATH)"
+                ));
+            } else {
+                problems.insert(format!("missing manager {binary} on PATH"));
+            }
         }
         if pkg.mac_bundle.is_some() && !cfg!(target_os = "macos") {
             problems.insert(format!("{} needs macOS", pkg.name));
@@ -491,7 +813,7 @@ impl Run<'_> {
                         .push(format!("deployed {} (reload, enable, start)", svc.name));
                     persist_state(&self.state, self.paths)?;
                 }
-                apply_service_state(&manager, svc, &mut self.state, &mut self.out)?;
+                apply_service_state(&manager, svc, &mut self.state, &mut self.out, self.paths)?;
             }
         }
         Ok(Status::Complete)
@@ -547,15 +869,8 @@ fn authorize_local(t: &UserTemplate) -> Result<(), TemplateError> {
     if !problems.is_empty() {
         return Err(io(problems.join("; ")));
     }
-    if !process_is_root()
-        && t.workflow
-            .steps
-            .iter()
-            .any(|s| matches!(s.kind, Kind::Service(_) | Kind::System))
-    {
-        let spec = toride_apps::command("sudo", ["-n", "-v"]).timeout(Duration::from_secs(3));
-        toride_apps::CommandRunner::builder().build().run_checked_sync(spec)
-            .map_err(|_|io("privileged steps need noninteractive sudo access. Authorize in this terminal before applying"))?;
+    if let Some(blocker) = privilege_blocker(t) {
+        return Err(io(blocker));
     }
     Ok(())
 }
@@ -571,6 +886,29 @@ pub fn run_template(
     paths: &ExecPaths,
     mode: Mode,
 ) -> Result<ApplyOutcome, TemplateError> {
+    run_template_selected(t, ranges, deps, paths, mode, None)
+}
+
+/// Run, resume, or repair selected steps of a reviewed workflow.
+///
+/// # Errors
+/// Fails closed on unknown step names, stale checkpoints, concurrent workflows,
+/// or a failed system operation.
+pub fn run_template_selected(
+    t: &UserTemplate,
+    ranges: &CloudflareRanges,
+    deps: &ExecDeps,
+    paths: &ExecPaths,
+    mode: Mode,
+    only_steps: Option<&BTreeSet<String>>,
+) -> Result<ApplyOutcome, TemplateError> {
+    if let Some(selected) = only_steps {
+        for key in selected {
+            if !t.workflow.steps.iter().any(|s| &s.key == key) {
+                return Err(io(format!("unknown step {key}")));
+            }
+        }
+    }
     let mut ast = toride_ssh::config::ast::parse("");
     for &setting in &t.sshd {
         crate::ssh_data::apply_sshd_setting(&mut ast, setting)
@@ -606,6 +944,21 @@ pub fn run_template(
     let mut complete = BTreeSet::new();
     let mut stop = false;
     for step in &t.workflow.steps {
+        if let Some(selected) = only_steps
+            && !selected.contains(&step.key)
+        {
+            if run
+                .state
+                .journal
+                .steps
+                .get(&step.key)
+                .is_some_and(|r| r.status == Status::Complete)
+            {
+                complete.insert(step.key.clone());
+                run.out.reused.push(step.key.clone());
+            }
+            continue;
+        }
         if stop || step.needs.iter().any(|key| !complete.contains(key)) {
             run.record(step, Status::Blocked, 0)?;
             run.out.blocked.push(step.key.clone());

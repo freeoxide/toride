@@ -33,6 +33,16 @@ pub enum WriteOp {
         template: Box<UserTemplate>,
         /// Fresh apply, checkpoint resume or authorized repair.
         mode: crate::user_templates::workflow::Mode,
+        /// Optional step subset for targeted repair or resume.
+        only_steps: Vec<String>,
+    },
+    /// Bootstrap missing macOS package managers and apply the template in a
+    /// child CLI process (never replacing the TUI process with `exec`).
+    TemplateBootstrapApply {
+        /// Template id for toast routing.
+        template_id: String,
+        /// Absolute path to the reviewed `.toml` template file.
+        template_path: String,
     },
     /// Roll a previously applied template back (rules + services, plus the
     /// recorded packages when `uninstall_packages` is set — a destructive
@@ -114,6 +124,9 @@ impl WriteOp {
         match self {
             Self::SetupRow { row_id, .. } => row_id.clone(),
             Self::TemplateApply { template, .. } => format!("template:{}", template.id),
+            Self::TemplateBootstrapApply { template_id, .. } => {
+                format!("template:{template_id}")
+            }
             Self::TemplateRollback { template_id, .. } => {
                 format!("template-rollback:{template_id}")
             }
@@ -174,13 +187,15 @@ fn execute_blocking(op: WriteOp, ranges: &CloudflareRanges) -> Result<WriteOutco
                 &outcome.hints_skipped,
             )
         }
-        WriteOp::TemplateApply { template, mode } => {
-            let outcome = crate::user_templates::exec::recovery::run_template(
-                &template, ranges, &deps, &paths, mode,
-            )
-            .map_err(write_error(&tag, &template.id))?;
-            summarize_template_apply(&template.id, &outcome)
-        }
+        WriteOp::TemplateApply {
+            template,
+            mode,
+            only_steps,
+        } => run_template_apply(&tag, &template, ranges, &deps, &paths, mode, only_steps)?,
+        WriteOp::TemplateBootstrapApply {
+            template_id,
+            template_path,
+        } => run_template_bootstrap_apply(&tag, &template_id, &template_path)?,
         WriteOp::TemplateRollback {
             template_id,
             uninstall_packages,
@@ -379,6 +394,9 @@ fn summarize_setup_row(
     if let Some(first) = failed.first() {
         summary.push_str(", FAILED: ");
         summary.push_str(first);
+        if failed.len() > 1 {
+            let _ = write!(summary, " (+{} more)", failed.len() - 1);
+        }
     }
     if let Some(path) = hints_written.first() {
         let _ = write!(
@@ -400,10 +418,79 @@ fn summarize_setup_row(
     }
 }
 
+fn run_template_apply(
+    tag: &str,
+    template: &UserTemplate,
+    ranges: &CloudflareRanges,
+    deps: &ExecDeps,
+    paths: &ExecPaths,
+    mode: crate::user_templates::workflow::Mode,
+    only_steps: Vec<String>,
+) -> Result<WriteOutcome, WriteOpError> {
+    let subset: Option<std::collections::BTreeSet<String>> = if only_steps.is_empty() {
+        None
+    } else {
+        Some(only_steps.into_iter().collect())
+    };
+    let outcome = crate::user_templates::exec::recovery::run_template_selected(
+        template,
+        ranges,
+        deps,
+        paths,
+        mode,
+        subset.as_ref(),
+    )
+    .map_err(write_error(tag, &template.id))?;
+    Ok(summarize_template_apply(&template.id, &outcome))
+}
+
+fn run_template_bootstrap_apply(
+    tag: &str,
+    template_id: &str,
+    template_path: &str,
+) -> Result<WriteOutcome, WriteOpError> {
+    if !cfg!(target_os = "macos") {
+        return Err(WriteOpError {
+            message: format!("{template_id}: manager bootstrap is only available on macOS"),
+            tag: tag.to_string(),
+        });
+    }
+    let exe = std::env::current_exe().map_err(|e| WriteOpError {
+        message: format!("{template_id}: cannot locate toride binary: {e}"),
+        tag: tag.to_string(),
+    })?;
+    let output = std::process::Command::new(exe)
+        .args(["apply", template_path, "--yes", "--bootstrap"])
+        .output()
+        .map_err(|e| WriteOpError {
+            message: format!("{template_id}: bootstrap failed to start: {e}"),
+            tag: tag.to_string(),
+        })?;
+    if output.status.success() {
+        Ok(WriteOutcome {
+            summary: format!("{template_id}: bootstrapped managers and applied"),
+            ok: true,
+        })
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("bootstrap exited unsuccessfully");
+        Ok(WriteOutcome {
+            summary: format!("{template_id}: bootstrap FAILED: {detail}"),
+            ok: false,
+        })
+    }
+}
+
 fn summarize_template_apply(
     id: &str,
     outcome: &crate::user_templates::ApplyOutcome,
 ) -> WriteOutcome {
+    use std::fmt::Write as _;
+
     let mut summary = format!(
         "{id}: {} package(s), {} rule(s), {} file(s), {} service step(s)",
         outcome.packages_installed.len() + outcome.packages_present.len(),
@@ -415,8 +502,16 @@ fn summarize_template_apply(
         summary.push_str(", blocked: ");
         summary.push_str(&outcome.blocked.join(", "));
     }
+    if !outcome.warnings.is_empty() {
+        summary.push_str(", warnings: ");
+        summary.push_str(&outcome.warnings.join("; "));
+    }
     if let Some(first) = outcome.packages_failed.first() {
-        summary = format!("package FAILED: {first} ({summary})");
+        let mut failed = format!("package FAILED: {first}");
+        if outcome.packages_failed.len() > 1 {
+            let _ = write!(failed, " (+{} more)", outcome.packages_failed.len() - 1);
+        }
+        summary = format!("{failed} ({summary})");
     }
     WriteOutcome {
         summary,
@@ -451,6 +546,13 @@ fn summarize_template_rollback(
             ", {} package(s) left installed",
             outcome.packages_left.len()
         );
+    }
+    if let Some(first) = outcome.service_failures.first() {
+        summary.push_str(", service FAILED: ");
+        summary.push_str(first);
+        if outcome.service_failures.len() > 1 {
+            let _ = write!(summary, " (+{} more)", outcome.service_failures.len() - 1);
+        }
     }
     WriteOutcome {
         summary,
@@ -639,5 +741,43 @@ mod tests {
             ..crate::user_templates::RollbackOutcome::default()
         };
         assert!(!summarize_template_rollback("tpl", &outcome, true).ok);
+    }
+
+    #[test]
+    fn summarize_template_rollback_includes_service_failures_and_count() {
+        let outcome = crate::user_templates::RollbackOutcome {
+            service_failures: vec!["stop a: boom".to_string(), "stop b: denied".to_string()],
+            ..crate::user_templates::RollbackOutcome::default()
+        };
+        let res = summarize_template_rollback("tpl", &outcome, false);
+        assert!(!res.ok);
+        assert!(res.summary.contains("service FAILED: stop a: boom (+1 more)"));
+    }
+
+    #[test]
+    fn summarize_template_apply_includes_warnings_and_extra_failed_count() {
+        let outcome = crate::user_templates::ApplyOutcome {
+            packages_failed: vec!["a: boom".to_string(), "b: timeout".to_string()],
+            warnings: vec!["embedded ranges".to_string()],
+            ..crate::user_templates::ApplyOutcome::default()
+        };
+        let res = summarize_template_apply("tpl", &outcome);
+        assert!(!res.ok);
+        assert!(res.summary.contains("package FAILED: a: boom (+1 more)"));
+        assert!(res.summary.contains("warnings: embedded ranges"));
+    }
+
+    #[test]
+    fn summarize_setup_row_includes_extra_failed_count() {
+        let res = summarize_setup_row(
+            "row",
+            &[],
+            &[],
+            &["a: boom".to_string(), "b: fail".to_string(), "c: err".to_string()],
+            &[],
+            &[],
+        );
+        assert!(!res.ok);
+        assert!(res.summary.contains("FAILED: a: boom (+2 more)"));
     }
 }

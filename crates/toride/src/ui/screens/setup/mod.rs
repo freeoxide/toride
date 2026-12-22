@@ -91,7 +91,11 @@ fn action_text(action: &InstallAction) -> String {
         // reads what a hint would write before approving the row.
         InstallAction::Hint(hint) => {
             let bytes = hint.content.trim_end_matches('\n').replace('\n', "\\n");
-            format!("config hint {}: {bytes}", hint.path)
+            if hint.title.is_empty() {
+                format!("config hint {}: {bytes}", hint.path)
+            } else {
+                format!("config hint {} ({}): {bytes}", hint.path, hint.title)
+            }
         }
         InstallAction::Manual { instructions } => format!("manual: {instructions}"),
         InstallAction::Unit { name, .. } => format!("deploy unit {name}"),

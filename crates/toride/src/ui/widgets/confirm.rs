@@ -8,8 +8,7 @@ use crossterm::event::{KeyCode, MouseEvent};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout},
-    text::Line,
-    widgets::Paragraph,
+    widgets::{Paragraph, Wrap},
 };
 
 use crate::ui::components::{ButtonRow, interactive_button::InteractiveButton};
@@ -114,26 +113,67 @@ impl ConfirmModal {
     /// Render the confirmation modal overlay.
     pub fn render(&mut self, frame: &mut Frame, p: Palette, title: &'static str) {
         let viewport = Viewport::from_area(frame.area());
+        let inner_width = self.width.min(frame.area().width).saturating_sub(2).max(1);
+        let msg_lines = wrapped_line_count(&self.message, inner_width);
+        let needed_height = msg_lines.saturating_add(6);
+        let height = self.height.max(needed_height);
 
         Modal::new(title)
-            .dimensions(self.width, self.height)
+            .dimensions(self.width, height)
             .render(frame, p, |frame, content_area| {
+                let msg_height = msg_lines.min(content_area.height.saturating_sub(2)).max(1);
                 let [_, msg_area, _, keys_area, _] = Layout::vertical([
                     Constraint::Fill(1),
-                    Constraint::Length(1),
+                    Constraint::Length(msg_height),
                     Constraint::Length(1),
                     Constraint::Length(1),
                     Constraint::Fill(1),
                 ])
                 .areas(content_area);
 
-                let msg = Line::from(self.message.as_str()).centered();
-                frame.render_widget(Paragraph::new(msg), msg_area);
+                frame.render_widget(
+                    Paragraph::new(self.message.as_str())
+                        .centered()
+                        .wrap(Wrap { trim: false }),
+                    msg_area,
+                );
 
                 let buf = frame.buffer_mut();
                 self.buttons.render(buf, keys_area, p, viewport);
             });
     }
+}
+
+fn wrapped_line_count(text: &str, width: u16) -> u16 {
+    let w = usize::from(width.max(1));
+    let mut lines = 0usize;
+    for part in text.split('\n') {
+        let mut line_len = 0usize;
+        let mut has_word = false;
+        for word in part.split_whitespace() {
+            let word_len = word.chars().count();
+            if !has_word {
+                lines += word_len.div_ceil(w).max(1);
+                line_len = word_len % w;
+                if line_len == 0 {
+                    line_len = w;
+                }
+                has_word = true;
+            } else if line_len + 1 + word_len <= w {
+                line_len += 1 + word_len;
+            } else {
+                lines += word_len.div_ceil(w).max(1);
+                line_len = word_len % w;
+                if line_len == 0 {
+                    line_len = w;
+                }
+            }
+        }
+        if !has_word {
+            lines += 1;
+        }
+    }
+    u16::try_from(lines.max(1)).unwrap_or(u16::MAX)
 }
 
 #[cfg(test)]
@@ -259,6 +299,24 @@ mod tests {
         assert!(
             output.contains("Delete id_ed25519?"),
             "message visible: {output}"
+        );
+    }
+
+    #[test]
+    fn render_wraps_long_message_without_clipping_trailing_disclosure() {
+        use crate::ui::theme::CHARM;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut modal = ConfirmModal::new(
+            "apply template 'hardened'? edits /etc/ssh/sshd_config (privileged) (needs sudo -n)",
+        )
+        .dimensions(44, 7);
+        let mut terminal = Terminal::new(TestBackend::new(60, 16)).unwrap();
+        terminal.draw(|f| modal.render(f, CHARM, "Confirm")).unwrap();
+        let output = terminal.backend().to_string();
+        assert!(
+            output.contains("(needs") && output.contains("sudo -n)"),
+            "wrapped message must preserve trailing disclosure: {output}"
         );
     }
 }

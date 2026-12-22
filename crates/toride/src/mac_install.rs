@@ -31,6 +31,18 @@ fn valid_token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-+@._".contains(&b))
 }
 
+fn valid_brew_token(token: &str) -> bool {
+    if valid_token(token) {
+        return true;
+    }
+    let mut parts = token.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(owner), Some(tap), Some(name), None)
+            if valid_token(owner) && valid_token(tap) && valid_token(name)
+    )
+}
+
 fn tools_ready() -> bool {
     Command::new("/usr/bin/xcode-select")
         .arg("-p")
@@ -330,7 +342,7 @@ fn resolve_with_options(
     );
     ensure!(!token.starts_with('-') && !token.is_empty(), "{USAGE}");
     if matches!(method, "brew" | "cask") {
-        ensure!(valid_token(token), "{USAGE}");
+        ensure!(valid_brew_token(token), "{USAGE}");
         return Ok(managed_package(method, token, None)?);
     }
     let (name, version) = match token.rsplit_once('@') {
@@ -476,6 +488,10 @@ pub(super) fn run() -> Result<()> {
     if brew_kind.is_some() {
         runner.run_checked_sync(toride_apps::command("brew", ["config"]))?;
     }
+    let _workflow_lock = toride::user_templates::ExecPaths::system()
+        .map(|paths| toride::user_templates::exec::recovery::lock(&paths))
+        .transpose()
+        .map_err(|e| eyre!("cannot lock package operations: {e}"))?;
     let mut apps = AppsBlocking::new(Apps::builder().runner(runner).detect_backends()?.build()?);
 
     if let Some((_, record)) = apps.records().into_iter().find(|(id, _)| **id == app.id) {
@@ -520,6 +536,22 @@ fn cask_tokens_exclude_options_and_paths() {
     assert!(valid_token("google-chrome"));
     for bad in ["", "--force", "../foo", "x;y", "a b"] {
         assert!(!valid_token(bad));
+    }
+    assert!(valid_brew_token("google-chrome"));
+    assert!(valid_brew_token("kunobi-ninja/kunobi/kache"));
+    assert!(valid_brew_token("hashicorp/tap/terraform"));
+    for bad in [
+        "",
+        "--force",
+        "../foo",
+        "a/b",
+        "a/b/c/d",
+        "/a/b/c",
+        "a//b/c",
+        "a/-b/c",
+        "a/b/x;y",
+    ] {
+        assert!(!valid_brew_token(bad));
     }
 }
 

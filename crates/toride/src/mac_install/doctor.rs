@@ -1,9 +1,16 @@
 use super::{AdminPrompt, bootstrap, brew, extract_host, provision, remote, tools_ready};
 use color_eyre::eyre::{Result, ensure, eyre};
-use std::{env, path::Path, process::Command};
+use std::{
+    env,
+    path::Path,
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
 
 const USAGE: &str =
     "Usage: toride doctor [--host SSH_HOST] [--fix] [--admin-prompt gui|terminal|stdin]";
+const BREW_CONFIG_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct DoctorReport {
     tools_ok: bool,
@@ -13,10 +20,26 @@ struct DoctorReport {
 }
 
 fn check_brew_runtime(binary: &Path) -> bool {
-    Command::new(binary)
+    let Ok(mut child) = Command::new(binary)
         .arg("config")
-        .output()
-        .is_ok_and(|o| o.status.success())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + BREW_CONFIG_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 fn inspect() -> DoctorReport {
@@ -116,6 +139,11 @@ pub(super) fn run() -> Result<()> {
         apply_fixes(&report, auth)?;
         report = inspect();
         print_report(&report);
+        if !report.brew_on_path {
+            eprintln!(
+                "Note: Homebrew is still not on PATH for this shell; open a new shell or reload your shell profile."
+            );
+        }
         ensure!(
             report.tools_ok && report.brew_path.is_some() && report.brew_runtime_ok,
             "doctor --fix could not resolve all issues"

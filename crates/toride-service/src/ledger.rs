@@ -113,11 +113,6 @@ impl LedgerDocument {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct VersionProbe {
-    version: u32,
-}
-
 /// Append-only record store backed by one JSON document.
 #[derive(Debug, Clone)]
 pub struct ActionLedger {
@@ -183,15 +178,18 @@ impl ActionLedger {
             }
             Err(e) => return Err(e.into()),
         };
-        let probe: VersionProbe =
+        let value: serde_json::Value =
             serde_json::from_str(&raw).map_err(|e| LedgerError::Corrupt(e.to_string()))?;
-        if probe.version != SCHEMA_VERSION {
+        let version = value
+            .get("version")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| LedgerError::Corrupt("missing or invalid schema version".to_owned()))?;
+        if version != u64::from(SCHEMA_VERSION) {
             return Err(LedgerError::Corrupt(format!(
-                "schema version {probe_version} is not the supported version {SCHEMA_VERSION}",
-                probe_version = probe.version
+                "schema version {version} is not the supported version {SCHEMA_VERSION}"
             )));
         }
-        serde_json::from_str(&raw).map_err(|e| LedgerError::Corrupt(e.to_string()))
+        serde_json::from_value(value).map_err(|e| LedgerError::Corrupt(e.to_string()))
     }
 }
 

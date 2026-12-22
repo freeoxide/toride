@@ -48,14 +48,15 @@ registry-http, mise bootstrap and static xz2. Homebrew is detected at runtime.
 
 ## Remaining coverage
 
-Check backend availability during preview. Distinguish a missing installation
-from an SSH PATH issue and offer explicit setup before retrying. The mise
-bootstrap feature does not provision Homebrew. Direct DMG artifacts are
-unsupported by the planner.
+Backend availability is now checked during `toride plan` and in the TUI
+Templates preflight (`blockers()`), distinguishing a missing `brew` install
+from an existing `/opt/homebrew/bin/brew` or `/usr/local/bin/brew` that is
+missing from `PATH`. `toride doctor` and `toride install --host` handle remote
+preflight and authorization, and `b` in the TUI Templates detail view runs
+`toride apply --yes --bootstrap` in a child CLI process on macOS. Direct DMG
+artifacts remain unsupported by the planner.
 
-Repeat on a host with Homebrew visible to the SSH process. Require a successful
-Toride apply, a verified Chrome bundle, an apps-manifest entry, and a second
-apply reporting already present. Test rollback on a disposable host.
+Still open items are tracked in [remaining-work.md](remaining-work.md).
 
 ## Dynamic build retry
 

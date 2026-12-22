@@ -91,19 +91,26 @@ where
         .map_err(|e| Error::LockFailed(format!("cannot open lock file {}: {e}", path.display())))?;
 
     let mut lock = fd_lock::RwLock::new(file);
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now().checked_add(timeout);
     let _guard = loop {
         match lock.try_write() {
             Ok(guard) => break guard,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
-                    return Err(Error::LockFailed(format!(
-                        "timed out after {} ms waiting for lock on {}",
-                        timeout.as_millis(),
-                        path.display()
-                    )));
-                }
-                std::thread::sleep(LOCK_RETRY_INTERVAL.min(timeout));
+                let sleep_for = match deadline {
+                    Some(deadline) => {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return Err(Error::LockFailed(format!(
+                                "timed out after {} ms waiting for lock on {}",
+                                timeout.as_millis(),
+                                path.display()
+                            )));
+                        }
+                        LOCK_RETRY_INTERVAL.min(remaining)
+                    }
+                    None => LOCK_RETRY_INTERVAL,
+                };
+                std::thread::sleep(sleep_for);
             }
             Err(e) => {
                 return Err(Error::LockFailed(format!(
@@ -288,5 +295,15 @@ mod tests {
         let result = with_lock_timeout(&uncontended, Duration::from_secs(5), || Ok(9))
             .expect("acquisition after release should succeed");
         assert_eq!(result, 9);
+    }
+
+    #[test]
+    fn with_lock_timeout_handles_max_duration_without_panic() {
+        let dir = TempDir::new().expect("temp dir creation should succeed");
+        let lock_path = dir.path().join("max.lock");
+
+        let result = with_lock_timeout(&lock_path, Duration::MAX, || Ok(11))
+            .expect("huge timeout must not panic on Instant overflow");
+        assert_eq!(result, 11);
     }
 }

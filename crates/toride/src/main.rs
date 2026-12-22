@@ -24,7 +24,7 @@ fn main() -> Result<()> {
     if let Some(verb) = std::env::args().nth(1)
         && matches!(
             verb.as_str(),
-            "plan" | "apply" | "resume" | "health" | "heal"
+            "plan" | "apply" | "resume" | "health" | "heal" | "migrate"
         )
     {
         return workflow_cli::run(&verb);

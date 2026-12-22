@@ -1177,9 +1177,30 @@ pub struct FileWriteOutcome {
 ///
 /// [`TemplateError::Fs`] when the destination cannot be created or written.
 pub fn write_file_step(path: &str, content: &str) -> Result<FileWriteOutcome, TemplateError> {
-    use std::io::ErrorKind;
+    use std::io::{ErrorKind, Write};
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     let expanded = toride_fs::expand_path(path);
+    if expanded.exists() {
+        return Ok(FileWriteOutcome {
+            path: expanded,
+            written: false,
+        });
+    }
+    let parent = expanded
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_name = format!(
+        ".toride-tmp-{}-{seq}-{}",
+        std::process::id(),
+        expanded
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+    );
+    let tmp_path = parent.join(tmp_name);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1187,24 +1208,29 @@ pub fn write_file_step(path: &str, content: &str) -> Result<FileWriteOutcome, Te
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = match options.open(&expanded) {
-        Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-            return Ok(FileWriteOutcome {
-                path: expanded,
-                written: false,
-            });
-        }
-        Err(e) => return Err(TemplateError::Fs(toride_fs::Error::Io(e))),
+    let mut file = options
+        .open(&tmp_path)
+        .map_err(toride_fs::Error::Io)
+        .map_err(TemplateError::Fs)?;
+    let write_res = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(TemplateError::Fs(toride_fs::Error::Io(e)));
+    }
+    let outcome = match std::fs::hard_link(&tmp_path, &expanded) {
+        Ok(()) => Ok(FileWriteOutcome {
+            path: expanded,
+            written: true,
+        }),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(FileWriteOutcome {
+            path: expanded,
+            written: false,
+        }),
+        Err(e) => Err(TemplateError::Fs(toride_fs::Error::Io(e))),
     };
-    std::io::Write::write_all(&mut file, content.as_bytes())
-        .map_err(toride_fs::Error::Io)
-        .map_err(TemplateError::Fs)?;
-    file.sync_all()
-        .map_err(toride_fs::Error::Io)
-        .map_err(TemplateError::Fs)?;
-    Ok(FileWriteOutcome {
-        path: expanded,
-        written: true,
-    })
+    let _ = std::fs::remove_file(&tmp_path);
+    outcome
 }

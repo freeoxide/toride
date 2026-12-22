@@ -112,7 +112,9 @@ fn fsync_dir_best_effort(_dir: &Path) {}
 /// that mode, `rename(2)` preserves it, and a safety-net `chmod` after the
 /// rename enforces it. If that post-rename `chmod` fails, the write is rolled
 /// back: the pre-rename bytes are restored when `path` was an existing
-/// regular file (with its original mode), and `path` is removed otherwise.
+/// readable regular file (with its original mode), `path` is removed when it
+/// did not exist before the rename, and an existing symlink, non-regular, or
+/// unreadable entry is left untouched.
 /// The `chmod` error is still returned, but the old content is never lost.
 ///
 /// On non-Unix platforms there is no POSIX mode concept, so `perms` cannot be
@@ -177,27 +179,40 @@ pub fn atomic_write_bytes_with_perms(path: &Path, content: &[u8], perms: u32) ->
     Ok(())
 }
 
-/// Content and mode of an existing regular file at the target path, captured
-/// before the rename so a failed post-rename `chmod` can restore it.
+/// Pre-rename state of the target path, captured without following symlinks
+/// so a failed post-rename `chmod` knows whether it is safe to restore or
+/// remove the path.
 #[cfg(unix)]
-struct PreRename {
-    bytes: Vec<u8>,
-    mode: u32,
+#[derive(Debug)]
+enum PreRename {
+    /// No entry existed at the target path before the rename.
+    Missing,
+    /// A readable regular file existed at the target path.
+    File { bytes: Vec<u8>, mode: u32 },
+    /// An entry existed (symlink, non-regular file, or unreadable), so
+    /// rollback must neither remove it nor overwrite it as a regular file.
+    Unrestorable,
 }
 
 #[cfg(unix)]
-fn snapshot_pre_rename(path: &Path) -> Option<PreRename> {
+fn snapshot_pre_rename(path: &Path) -> PreRename {
     use std::os::unix::fs::MetadataExt as _;
 
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PreRename::Missing,
+        Err(_) => return PreRename::Unrestorable,
+    };
+    if !meta.file_type().is_file() {
+        return PreRename::Unrestorable;
     }
-    let bytes = fs::read(path).ok()?;
-    Some(PreRename {
-        bytes,
-        mode: meta.mode() & 0o777,
-    })
+    match fs::read(path) {
+        Ok(bytes) => PreRename::File {
+            bytes,
+            mode: meta.mode() & 0o777,
+        },
+        Err(_) => PreRename::Unrestorable,
+    }
 }
 
 /// Apply the safety-net `chmod` through `set_perms`; on failure restore the
@@ -209,7 +224,7 @@ fn snapshot_pre_rename(path: &Path) -> Option<PreRename> {
 fn enforce_mode_with_rollback(
     path: &Path,
     perms: u32,
-    before: Option<PreRename>,
+    before: PreRename,
     set_perms: impl FnOnce(&Path, u32) -> std::io::Result<()>,
 ) -> Result<()> {
     if let Err(e) = set_perms(path, perms) {
@@ -220,15 +235,21 @@ fn enforce_mode_with_rollback(
 }
 
 #[cfg(unix)]
-fn restore_pre_rename(path: &Path, before: Option<PreRename>) {
+fn restore_pre_rename(path: &Path, before: PreRename) {
     let restore = || -> Result<()> {
         match before {
-            Some(pre) => {
-                atomic_write_bytes_with_mode(path, &pre.bytes, pre.mode)?;
-                real_chmod(path, pre.mode)?;
+            PreRename::File { bytes, mode } => {
+                atomic_write_bytes_with_mode(path, &bytes, mode)?;
+                real_chmod(path, mode)?;
             }
-            None => {
+            PreRename::Missing => {
                 fs::remove_file(path)?;
+            }
+            PreRename::Unrestorable => {
+                tracing::error!(
+                    path = %path.display(),
+                    "cannot restore pre-rename entry after a chmod failure (existing entry was unreadable, a symlink, or non-regular)"
+                );
             }
         }
         Ok(())
@@ -264,6 +285,20 @@ fn create_temp_file(parent: &Path, _mode: u32) -> std::io::Result<tempfile::Name
     tempfile::Builder::new().tempfile_in(parent)
 }
 
+/// Resolve the parent directory for `path`, normalizing the empty parent that
+/// `Path::parent` returns for bare relative filenames (e.g. `output.txt`) to
+/// `"."`.
+fn resolve_parent(path: &Path) -> Result<&Path> {
+    match path.parent() {
+        Some(p) if p.as_os_str().is_empty() => Ok(Path::new(".")),
+        Some(p) => Ok(p),
+        None => Err(Error::AtomicWriteFailed {
+            path: path.display().to_string(),
+            reason: "path has no parent directory".to_owned(),
+        }),
+    }
+}
+
 /// Private core: write `content` atomically, creating the temp file with the
 /// explicit `mode` on Unix so the final inode lands with the correct
 /// permissions via rename(2) (which preserves mode), fsyncing for durability
@@ -273,10 +308,7 @@ fn create_temp_file(parent: &Path, _mode: u32) -> std::io::Result<tempfile::Name
 /// Shared by [`atomic_write_bytes`] (mode 0o600) and
 /// [`atomic_write_with_perms`] (caller-supplied mode).
 fn atomic_write_bytes_with_mode(path: &Path, content: &[u8], mode: u32) -> Result<()> {
-    let parent = path.parent().ok_or_else(|| Error::AtomicWriteFailed {
-        path: path.display().to_string(),
-        reason: "path has no parent directory".to_owned(),
-    })?;
+    let parent = resolve_parent(path)?;
 
     // Create the temp file with the EXPLICIT requested mode up front on Unix
     // so the final inode -- reachable the instant the rename completes --
@@ -438,7 +470,11 @@ mod tests {
 
         fs::write(&path, "old content").expect("initial write should succeed");
         let old_mode = fs::metadata(&path).expect("metadata").mode() & 0o777;
-        let before = snapshot_pre_rename(&path).expect("snapshot must capture the old file");
+        let before = snapshot_pre_rename(&path);
+        assert!(
+            matches!(before, PreRename::File { .. }),
+            "snapshot must capture the old file"
+        );
 
         atomic_write_bytes_with_mode(&path, b"new content", 0o600)
             .expect("write and rename should succeed");
@@ -451,7 +487,7 @@ mod tests {
         let failing_chmod = |_path: &Path, _perms: u32| -> std::io::Result<()> {
             Err(std::io::Error::other("injected chmod failure"))
         };
-        let outcome = enforce_mode_with_rollback(&path, 0o600, Some(before), failing_chmod);
+        let outcome = enforce_mode_with_rollback(&path, 0o600, before, failing_chmod);
 
         let err = outcome.expect_err("the injected chmod failure must surface");
         assert!(
@@ -479,7 +515,10 @@ mod tests {
         let path = dir.path().join("fresh.conf");
 
         let before = snapshot_pre_rename(&path);
-        assert!(before.is_none(), "no file existed before the rename");
+        assert!(
+            matches!(before, PreRename::Missing),
+            "no file existed before the rename"
+        );
 
         atomic_write_bytes_with_mode(&path, b"new content", 0o600)
             .expect("write and rename should succeed");
@@ -487,12 +526,52 @@ mod tests {
         let failing_chmod = |_path: &Path, _perms: u32| -> std::io::Result<()> {
             Err(std::io::Error::other("injected chmod failure"))
         };
-        let outcome = enforce_mode_with_rollback(&path, 0o600, None, failing_chmod);
+        let outcome = enforce_mode_with_rollback(&path, 0o600, before, failing_chmod);
 
         assert!(outcome.is_err(), "the injected chmod failure must surface");
         assert!(
             !path.exists(),
             "a write whose chmod failed must not leave the new file behind"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn snapshot_pre_rename_treats_symlink_as_unrestorable_without_removing_on_rollback() {
+        let dir = TempDir::new().expect("temp dir creation should succeed");
+        let target = dir.path().join("target.conf");
+        let link = dir.path().join("link.conf");
+        fs::write(&target, "original").expect("target write should succeed");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink creation should succeed");
+
+        let before = snapshot_pre_rename(&link);
+        assert!(
+            matches!(before, PreRename::Unrestorable),
+            "symlinks must not be followed or classified as restorable files"
+        );
+
+        let failing_chmod = |_path: &Path, _perms: u32| -> std::io::Result<()> {
+            Err(std::io::Error::other("injected chmod failure"))
+        };
+        let outcome = enforce_mode_with_rollback(&link, 0o600, before, failing_chmod);
+        assert!(outcome.is_err(), "the injected chmod failure must surface");
+        assert!(
+            fs::symlink_metadata(&link)
+                .expect("link metadata")
+                .file_type()
+                .is_symlink(),
+            "rollback must not remove or replace an unrestorable symlink"
+        );
+        assert_eq!(
+            fs::read_to_string(&target).expect("target readable"),
+            "original"
+        );
+    }
+
+    #[test]
+    fn resolve_parent_normalizes_bare_relative_filename_to_dot() {
+        let parent = resolve_parent(Path::new("output.txt"))
+            .expect("bare relative filename should resolve to '.'");
+        assert_eq!(parent, Path::new("."));
     }
 }
